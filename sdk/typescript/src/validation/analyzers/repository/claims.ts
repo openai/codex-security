@@ -36,6 +36,7 @@ import {
 export type { Claim, VerifiedUse, VerifiedDisposition };
 import { z } from "zod";
 import { parse as parseToml } from "smol-toml";
+import { lockfileParser } from "../../../locked-packages.js";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
 import { dependencyRecordHash } from "../../record-hash.js";
 import {
@@ -108,16 +109,20 @@ export const investigationSchema = z.strictObject({
 export type Proposal = z.infer<typeof investigationSchema>;
 
 /** Only returned content can support a claim. Requests and protocol metadata never do. */
-function containsReplyQuote(record: DependencyEvidenceRecord, quote: string) {
+function containsReplyQuote(
+  record: DependencyEvidenceRecord,
+  matches: (text: string) => boolean,
+) {
   const { result } = record;
-  if (isCommandEvidence(record)) return record.result.output?.includes(quote);
+  if (isCommandEvidence(record))
+    return record.result.output && matches(record.result.output);
   // Caller-imported replies have not passed through the live MCP success check.
   if (result["isError"] === true || result["is_error"] === true) return false;
-  if (containsJsonQuote(readReceiptPayload(result, null), quote)) return true;
+  if (containsJsonQuote(readReceiptPayload(result, null), matches)) return true;
   const matchesText = (block: unknown) =>
     isRecord(block) &&
     typeof block["text"] === "string" &&
-    block["text"].includes(quote);
+    matches(block["text"]);
   const matchesResource = (reply: unknown) =>
     isRecord(reply) &&
     Array.isArray(reply["contents"]) &&
@@ -139,20 +144,18 @@ function containsReplyQuote(record: DependencyEvidenceRecord, quote: string) {
   });
 }
 
-function containsJsonQuote(data: unknown, quote: string) {
+function containsJsonQuote(data: unknown, matches: (text: string) => boolean) {
   if (data == null) return false;
   // A string value can contain quotes or newlines escaped by its JSON encoding.
   function hasString(value: unknown): boolean {
-    if (typeof value === "string") return value.includes(quote);
+    if (typeof value === "string") return matches(value);
     if (Array.isArray(value) || isRecord(value))
       return Object.values(value).some(hasString);
     return false;
   }
   return (
     hasString(data) ||
-    [JSON.stringify(data), JSON.stringify(data, null, 2)].some((encoded) =>
-      encoded.includes(quote),
-    )
+    [JSON.stringify(data), JSON.stringify(data, null, 2)].some(matches)
   );
 }
 
@@ -288,7 +291,8 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
       const label = value["package"] ?? value["name"];
       if (
         typeof version === "string" &&
-        (named || (typeof label === "string" && exact.test(label)))
+        // npm aliases install a different package under the requested key.
+        (typeof label === "string" ? exact.test(label) : named)
       )
         resolved.push(version);
       for (const [field, child] of Object.entries(value)) collect(child, field);
@@ -301,8 +305,21 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
       // Cargo and Poetry use TOML. A JSON excerpt may be a single member.
       if (/^\s*name\s*=/mu.test(text)) collect(parseToml(text));
       else if (text.startsWith('"')) collect(JSON.parse(`{${text}}`));
-      else if (start >= 0 && end > start)
-        collect(JSON.parse(text.slice(start, end + 1)));
+      else if (start >= 0 && end > start) {
+        const json = text.slice(start, end + 1);
+        const data: unknown = JSON.parse(json);
+        // A complete npm lock can include workspaces and a legacy graph.
+        // Only its installed entries identify registry releases.
+        if (
+          pkg.ecosystem === "npm" &&
+          isRecord(data) &&
+          "lockfileVersion" in data
+        )
+          return lockfileParser("package-lock.json")!(json)
+            .filter((pin) => pin.name === pkg.name)
+            .map((pin) => pin.version);
+        collect(data);
+      }
     } catch {
       // Partial excerpts can still contain inline pins.
     }
@@ -346,6 +363,26 @@ async function bindFindingEvidence<T extends FindingInput>(
     fail(
       "A coverage disposition requires original source, recorded evidence, or a current approved premise.",
     );
+  // A quoted version used to rule out a finding must be a complete token
+  // in the returned content, including within any selected receipt row.
+  function matchQuote({
+    quote,
+    supports,
+  }: FindingInput["observations"][number]) {
+    if (
+      "verdict" in use &&
+      use.verdict === "ruled_out" &&
+      use.version &&
+      quote.includes(use.version) &&
+      supports.some(
+        (s) => s === "running" || s === "affected_copy" || s === "exclusion",
+      )
+    ) {
+      const token = identifier(quote);
+      return (text: string) => token.test(text);
+    }
+    return (text: string) => text.includes(quote);
+  }
   const observations = use.observations.map((ref) => {
     if (
       ref.server === investigationServer &&
@@ -359,7 +396,7 @@ async function bindFindingEvidence<T extends FindingInput>(
       !record ||
       record.server !== ref.server ||
       record.tool !== ref.tool ||
-      !containsReplyQuote(record, ref.quote)
+      !containsReplyQuote(record, matchQuote(ref))
     )
       fail(
         `Cite a quote from the recorded reply for ${ref.server}/${ref.tool}.`,
@@ -522,7 +559,7 @@ async function bindFindingEvidence<T extends FindingInput>(
           records.get(row.receiptId)!,
           row.selection,
         );
-        return containsJsonQuote(selected, observation.quote);
+        return containsJsonQuote(selected, matchQuote(observation));
       })
       .map(selectedReceiptKey);
     if (!evidenceKeys.length)
@@ -659,35 +696,44 @@ export async function validateDraftFinding(
     name: component,
     ecosystem: embedded ? undefined : scope.ecosystem,
   };
-  if (capture)
-    verifyAttribution(capture, boundReceipts, {
-      ...use,
-      pkg,
-      revision,
-      evidence,
-    });
-  if (running.length && use.version) {
+  const selected = use.version;
+  let versionVerified = false;
+  if (selected && (running.length || use.verdict === "ruled_out")) {
     const versions = packageVersions(pkg);
     const deployed = running.flatMap((quote) => versions(quote));
-    // Build pins can fill an omitted version, but cannot override a running copy.
+    // An exclusion can cite the pin itself, but cannot override a selected build.
+    const refs = [...evidence, ...observations];
+    const support =
+      use.verdict !== "ruled_out" ||
+      refs.some((ref) => ref.supports.includes("affected_copy"))
+        ? "affected_copy"
+        : "exclusion";
     const copies = deployed.length
       ? deployed
-      : [...evidence, ...observations].flatMap((ref) => {
-          if (!ref.supports.includes("affected_copy")) return [];
+      : refs.flatMap((ref) => {
+          if (!ref.supports.includes(support)) return [];
           return "quote" in ref
             ? versions(ref.quote)
             : versions(ref.excerpt, ref.path);
         });
-    const selected = use.version;
-    if (
-      !copies.some(
-        (v) => v === selected || v.replace(/^(?:v|==)(?=\d)/u, "") === selected,
-      )
-    )
+    const matches = (v: string) =>
+      v === selected || v.replace(/^(?:v|==)(?=\d)/u, "") === selected;
+    if (running.length && !copies.some(matches))
       fail(
         "Cite the package and selected version in the running build or its affected_copy evidence. Use an exact package@version pin or the complete resolved lockfile entry.",
       );
+    // Ruling out this use by version requires an unambiguous selection.
+    versionVerified = copies.length > 0 && copies.every(matches);
   }
+  const verified = capture
+    ? verifyAttribution(capture, boundReceipts, {
+        ...use,
+        pkg,
+        revision,
+        evidence,
+        versionVerified,
+      })
+    : versionVerified;
   const facts = new Set(evidence.flatMap((ref) => ref.supports));
   if (
     use.verdict !== "ruled_out" &&
@@ -750,10 +796,12 @@ export async function validateDraftFinding(
         ),
       ),
     );
-    if (
-      !facts.has("exclusion") ||
-      (!(affectedVersion === false && !embedded) && !supported)
-    )
+    const fixed =
+      !embedded &&
+      affectedVersion === false &&
+      verified &&
+      (!running.length || versionVerified);
+    if (!facts.has("exclusion") || !(supported || fixed))
       fail(
         "Ruling out a use needs a verified fixed dependency selection or an exclusion citation for a disproved advisory condition.",
       );

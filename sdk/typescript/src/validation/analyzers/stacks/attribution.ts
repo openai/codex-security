@@ -21,7 +21,7 @@ import {
 type CapturedUse = Pick<
   VerifiedUse,
   "revision" | "evidence" | "proof" | "version" | "verdict" | "place"
-> & { pkg: ResolvedSink["pkg"] };
+> & { pkg: ResolvedSink["pkg"]; versionVerified: boolean };
 
 function matchesFrameVersion(
   { pkg, version }: CapturedUse,
@@ -147,6 +147,7 @@ function sinkError(
 }
 
 // Dispositions cite the capture. Uses also cite a frame and its pinned caller.
+// Only matching frames can confirm or contradict a version-based exclusion.
 export function verifyAttribution(
   { item, receiptId, index }: Capture,
   selections: BoundReceiptSelection[],
@@ -205,15 +206,37 @@ export function verifyAttribution(
     fail(
       `The selected frame does not match this use: ${id}. ${[...mismatches.values()].join(". ")}`,
     );
-  if (!index.sinks.size) return;
+  if (!index.sinks.size) {
+    if (use.verdict !== "ruled_out") return;
+    // A caller cannot narrow the requested sinks. With neither a filter nor
+    // a named operation, conflicting copies cannot prove a fixed version.
+    const operations =
+      index.packet.endpointScope?.sinks ??
+      (use.proof.sink && [use.proof.sink.function]);
+    let found = false;
+    for (const [i, frame] of stack.frames.entries()) {
+      if (operations && !operations.includes(frame.name)) continue;
+      if (frame.package && !matchesPackage(use.pkg, frame.package)) continue;
+      if (
+        !indices.has(i) ||
+        mismatches.has(i) ||
+        (!frame.package?.version && !use.versionVerified)
+      )
+        return false;
+      found = true;
+    }
+    return found;
+  }
 
   const matches = [...item.sinkMatches, ...item.leads];
   if (!matches.length) fail(`No matching sink or lead for observation ${id}.`);
   const singleOccurrence = new Set(matches.map((m) => m.rawIndex)).size === 1;
+  const fallback =
+    use.verdict === "ruled_out" && !use.versionVerified ? null : use.version;
   const errors: string[] = [];
   for (const { sinkId, rawIndex } of matches) {
     const sink = index.sinks.get(sinkId);
-    const version = stack.frames[rawIndex]!.package?.version ?? use.version;
+    const version = stack.frames[rawIndex]!.package?.version ?? fallback;
     const issue = !indices.has(rawIndex)
       ? "cite the matching frame and its caller"
       : (mismatches.get(rawIndex) ??
@@ -223,4 +246,8 @@ export function verifyAttribution(
     if (issue) errors.push(`Sink ${sinkId}, frame ${rawIndex}: ${issue}`);
   }
   if (errors.length) fail(`Observation ${id}. ${errors.join(". ")}`);
+  return (
+    use.versionVerified ||
+    matches.every(({ rawIndex }) => stack.frames[rawIndex]!.package?.version)
+  );
 }

@@ -42,6 +42,7 @@ import {
   reportedDeployment,
   reportedUse,
   validateDraftFinding,
+  verifyProposedUse,
   type Claim,
   type Proposal,
 } from "../src/validation/analyzers/repository/claims";
@@ -1727,6 +1728,126 @@ test("the reviewer corrects an omitted direct access citation without repeating 
   expect(html).not.toContain("only in request");
 });
 
+test("a fixed-version exclusion must match the cited dependency copy", async () => {
+  await using f = await fixture({
+    "package-lock.json":
+      '{"packages":{"node_modules/fixture-parser":{"version":"1.0.0"},"node_modules/helper":{"version":"2.0.0"}}}',
+    "workspace/package-lock.json":
+      '{"lockfileVersion":3,"packages":{"fixture-parser":{"version":"2.0.0"},"node_modules/fixture-parser":{"link":true,"resolved":"fixture-parser"}}}',
+    "installed/package-lock.json":
+      '{"lockfileVersion":3,"packages":{"node_modules/alias":{"name":"fixture-parser","version":"2.0.0"}}}',
+    "alias/package-lock.json":
+      '{"packages":{"node_modules/fixture-parser":{"name":"helper","version":"2.0.0"}}}',
+    "fixed.lock": "fixture-parser@2.0.0",
+  });
+  const advisory = {
+    id: "parser",
+    url: "https://example.org/parser",
+    affected: [
+      {
+        package: f.pkg,
+        ranges: [
+          { type: "SEMVER", events: [{ introduced: "0" }, { fixed: "2.0.0" }] },
+        ],
+      },
+    ],
+  };
+  const { positive, records } = deploymentFor(f, "example");
+  const quote = `Deployed example at ${f.revision} with fixture-parser@2.0.0.`;
+  const record = returnedEvidence("running", quote);
+  const observed = {
+    ...positive.observations[0]!,
+    quote,
+    sha256: record.sha256,
+  };
+  const verify = (use: typeof f.use) =>
+    verifyProposedUse(
+      {
+        ...context(f.path, f.scope, [...records, record]),
+        advisoryDetails: [advisory],
+      },
+      use,
+    );
+  const app = { ...f.use.evidence[0]!, supports: ["exclusion" as const] };
+  const vulnerable = f.use.evidence[1]!;
+  const patched = { ...vulnerable, path: "fixed.lock" };
+  const incidental = { ...patched, supports: app.supports };
+  const excluded = {
+    ...f.use,
+    verdict: "ruled_out" as const,
+    version: "2.0.0",
+    reason: "The build selects the fixed version.",
+    evidence: [app],
+    remainingQuestions: [],
+  };
+  for (const pins of [
+    [],
+    [vulnerable],
+    [vulnerable, incidental],
+    [vulnerable, patched],
+    [{ ...vulnerable, path: "alias/package-lock.json" }],
+    [{ ...incidental, path: "workspace/package-lock.json" }],
+    [{ ...vulnerable, path: "workspace/package-lock.json" }],
+  ])
+    await expect(
+      verify({ ...excluded, evidence: [app, ...pins] }),
+    ).rejects.toThrow("verified fixed");
+  for (const pin of [
+    patched,
+    incidental,
+    { ...patched, path: "installed/package-lock.json" },
+  ])
+    await verify({ ...excluded, evidence: [app, pin] });
+  await verify({
+    ...excluded,
+    verdict: "unknown",
+    remainingQuestions: ["Which version did the build select?"],
+  });
+  await verify({
+    ...excluded,
+    observations: [{ ...observed, supports: ["affected_copy"] }],
+  });
+
+  const deployed = `Deployed example at ${f.revision}`;
+  await verify({
+    ...excluded,
+    evidence: [app, incidental],
+    observations: [{ ...observed, quote: deployed }],
+  });
+
+  // The release candidate is still affected. A quote cannot drop its suffix.
+  const partial = quote.slice(0, -1);
+  const candidate = returnedEvidence("running", partial + "-rc.1");
+  records.push(candidate);
+  await expect(
+    verify({
+      ...excluded,
+      observations: [{ ...observed, quote: partial, sha256: candidate.sha256 }],
+    }),
+  ).rejects.toThrow("quote");
+  await verify({
+    ...excluded,
+    observations: [{ ...observed, quote: partial }],
+  });
+
+  const running = positive.observations[0]!;
+  await verify({
+    ...excluded,
+    evidence: [app, vulnerable],
+    observations: [observed],
+  });
+  await expect(
+    verify({ ...excluded, evidence: [app, patched], observations: [running] }),
+  ).rejects.toThrow("selected version");
+  await expect(
+    verify({ ...excluded, observations: [running, observed] }),
+  ).rejects.toThrow("verified fixed");
+  await verify({
+    ...positive,
+    observations: [...positive.observations, observed],
+  });
+});
+
 test("a reviewed exclusion cannot contradict the cited advisory conditions", async () => {
   await using f = await fixture({
     "app.js":
@@ -1769,6 +1890,12 @@ test("a reviewed exclusion cannot contradict the cited advisory conditions", asy
     "disproved necessary condition",
   );
   expect((await verify(unbound)).verdict).toBe("ruled_out");
+  // The mode alone disproves the condition, even without a verified version.
+  await validateDraftFinding({
+    ...context(f.path, scope),
+    use: { ...unbound, proof, version: "2.0.0" },
+    affectedVersion: false,
+  });
 });
 
 test("an operational failure records earlier checks and leaves the remaining advisories pending", async () => {
