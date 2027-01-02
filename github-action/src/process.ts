@@ -81,8 +81,8 @@ export async function runProcess(executable: string, args: readonly string[], op
     const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => { timedOut = true; stop(); }, options.timeoutMs);
     timer?.unref();
     const interrupt = (): void => { interrupted = true; stop(); };
-    process.once('SIGINT', interrupt);
-    process.once('SIGTERM', interrupt);
+    process.on('SIGINT', interrupt);
+    process.on('SIGTERM', interrupt);
     options.signal?.addEventListener('abort', interrupt, { once: true });
     for (const name of ['stdout', 'stderr'] as const) child[name].on('data', (chunk: Buffer) => {
       buffers[name].push(chunk);

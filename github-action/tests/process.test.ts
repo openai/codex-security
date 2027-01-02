@@ -164,6 +164,18 @@ test('AbortSignal stops a running child', async () => {
   assert.equal(result.interrupted, true);
 });
 
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  test(`repeated ${signal} stays handled until process cleanup finishes`, async () => {
+    const listeners = process.listenerCount(signal);
+    const running = runProcess(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {cwd: tmpdir(), env: {}});
+    process.emit(signal);
+    const handled = process.emit(signal);
+    assert.equal((await running).interrupted, true);
+    assert.equal(handled, true);
+    assert.equal(process.listenerCount(signal), listeners);
+  });
+}
+
 test('process launch rejects relative and missing executables', async t => {
   const cwd = await testDirectory(t);
   await assert.rejects(runProcess('node', [], { cwd, env: {} }), /absolute/);

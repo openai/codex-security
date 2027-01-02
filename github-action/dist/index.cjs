@@ -99731,8 +99731,8 @@ async function runProcess(executable, args, options) {
       interrupted = true;
       stop();
     };
-    process.once("SIGINT", interrupt);
-    process.once("SIGTERM", interrupt);
+    process.on("SIGINT", interrupt);
+    process.on("SIGTERM", interrupt);
     options.signal?.addEventListener("abort", interrupt, { once: true });
     for (const name of ["stdout", "stderr"]) child[name].on("data", (chunk) => {
       buffers[name].push(chunk);
