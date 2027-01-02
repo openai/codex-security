@@ -270,22 +270,20 @@ async function activeSonarConnection(sonar: SonarCommand) {
       `Sonar CLI is not connected (${String(auth["status"])}). Run 'sonar auth login'.`,
     );
   const url = URL.parse(requiredText(auth["server"], "Sonar server"));
-  const server = url?.origin;
   if (
-    !server ||
-    url?.href !== server + "/" ||
+    !url ||
     ![
-      "https://sonarcloud.io",
-      "https://sonarqube.us",
-      "https://sonarqube.au",
-    ].includes(server) ||
+      "https://sonarcloud.io/",
+      "https://sonarqube.us/",
+      "https://sonarqube.au/",
+    ].includes(url.href) ||
     !auth["org"]
   )
     throw new CodexSecurityError(
       "Connect the Sonar CLI to a SonarQube Cloud organization with 'sonar auth login'.",
     );
   const organization = requiredText(auth["org"], "Sonar organization");
-  return { server, organization };
+  return { server: url.origin, organization };
 }
 
 async function latestAnalysisBase(
