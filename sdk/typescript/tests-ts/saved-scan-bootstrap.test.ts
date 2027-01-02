@@ -29,6 +29,7 @@ import {
   savedScanWorkbench,
 } from "../src/saved-scan-bootstrap.js";
 import { inspectTrustedExecutable } from "../src/trusted-executable.js";
+import { FindingWorkflow } from "../src/finding-workflow.js";
 import { resolveCompletedScan } from "../src/saved-scan.js";
 import { runWorkbench } from "../src/runtime.js";
 import { SqliteFindingsStore } from "../src/server/sqlite-store.js";
@@ -44,7 +45,7 @@ import type { FindingsDocument, Finding } from "../src/models.js";
 import type { CodexReview } from "../src/deduplication/codex-review.js";
 import { screeningPairSlot } from "../src/deduplication/deduplication-reviewer.js";
 import { git } from "./git-fixture.js";
-import { PLUGIN_ROOT } from "./plugin-root.js";
+import { legacyFindings, PLUGIN_ROOT } from "./plugin-root.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { rejecting } from "./support/errors.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
@@ -231,17 +232,12 @@ function addDetachedWorktree(repository: string, linked: string) {
   git(repository, "worktree", "add", "--quiet", "--detach", linked);
 }
 
-const origin = "https://git.bücher.example/team/components.git";
-function cloneWithMatchingOrigin(repository: string, clone: string) {
+function cloneLocally(repository: string, origin: string, cloneOrigin: string) {
+  const clone = join(dirname(repository), "clone");
   git(repository, "remote", "add", "origin", origin);
   git(repository, "clone", "--quiet", repository, clone);
-  git(
-    clone,
-    "remote",
-    "set-url",
-    "origin",
-    "git@GIT.BÜCHER.EXAMPLE:team/components.git",
-  );
+  git(clone, "remote", "set-url", "origin", cloneOrigin);
+  return clone;
 }
 async function commitComponents(repository: string, ...dirs: string[]) {
   for (const dir of dirs) {
@@ -793,9 +789,21 @@ for (const history of ["scan", "workspace"] as const) {
   );
 }
 
+const windows = process.platform === "win32";
+async function untrustedTool(
+  directory: string,
+  tool: string,
+  forward?: string,
+) {
+  if (!windows) return probe(join(directory, tool), forward);
+  // Selecting a malformed executable makes the real workbench call fail.
+  await writeFile(join(directory, tool + ".exe"), "invalid executable");
+  return undefined;
+}
+
 const nodeCaller =
   "Node discovery protects nested and aliased binaries in the caller's PATH";
-posix(nodeCaller, async () => {
+test(nodeCaller, async () => {
   const input = process.env["CODEX_SECURITY_NODE_CALLER_FIXTURE"];
   if (input !== undefined) {
     const { environment, repository, finding } = JSON.parse(input);
@@ -808,13 +816,18 @@ posix(nodeCaller, async () => {
     expect(neighbors.finding.findingId).toBe(finding);
     return;
   }
-  const f = await pair();
-  const seeded = await deduplicateScanInternal(
-    f.first,
-    { embedding: f.embedding },
-    { environment: f.environment, reviewer: f.reviewer },
+  const f = await workspace();
+  const { scanId, registered } = (await f.register(f.repository))[0]!;
+  const { findings } = await legacyFindings();
+  const local = new LocalDeduplication(
+    f.environment,
+    { allRepositories: true },
+    f.repository,
+    undefined,
+    undefined,
+    models().embedding,
   );
-  const scanId = f.first;
+  await local.prepare(findings, String(registered["targetId"]));
   const caller = join(f.root, "caller");
   const nested = join(caller, "bin");
   const linked = join(f.root, "linked");
@@ -823,12 +836,13 @@ posix(nodeCaller, async () => {
   await mkdir(linked);
   await mkdir(trusted);
   const node = nodeCommand().command;
-  await symlink(node, join(trusted, "node"));
+  const name = windows ? "node.exe" : "node";
+  await symlink(node, join(trusted, name), "file");
   const markers = [
-    await probe(join(caller, "node"), node),
-    await probe(join(nested, "node"), node),
+    await untrustedTool(caller, "node", node),
+    await untrustedTool(nested, "node", node),
   ];
-  await symlink(join(nested, "node"), join(linked, "node"));
+  await symlink(join(nested, name), join(linked, name), "file");
   const environment = {
     ...f.environment,
     XDG_CACHE_HOME: join(f.root, "empty-cache"),
@@ -842,28 +856,31 @@ posix(nodeCaller, async () => {
     CODEX_SECURITY_NODE_CALLER_FIXTURE: JSON.stringify({
       environment,
       repository: f.repository,
-      finding: seeded.duplicateGroups[0]![0]!,
+      finding: findings[0]!.findingId,
     }),
   };
   runTestInSubprocess(import.meta.path, nodeCaller, fixture, caller);
   await mkdir(join(caller, ".git"));
   runTestInSubprocess(import.meta.path, nodeCaller, fixture, nested);
-  for (const marker of markers) expect(existsSync(marker)).toBe(false);
+  for (const marker of markers)
+    if (marker) expect(existsSync(marker)).toBe(false);
 });
 
 test("latest and workflow isolate tools inside unrelated saved history", async () => {
-  const f = await pair(true);
+  const f = await workspace(true);
   const workflowId = "scoped-bootstrap";
-  await deduplicateScanInternal(
-    f.first,
-    { workflowId, embedding: f.embedding },
-    { environment: f.environment, reviewer: f.reviewer },
-  );
   const unrelated = join(f.root, "other");
   git(f.root, "clone", "-q", f.repository, unrelated);
   const target = join(unrelated, "component");
   await commitComponents(unrelated, target);
-  await f.scan(target);
+  const scans = await f.complete([f.repository, f.repository, target]);
+  const { scanId, scanDir } = scans[0]!;
+  const latest = scans[1]!.scanId;
+  await new FindingWorkflow(workflowId, f.environment).bind({
+    repositoryPath: f.repository,
+    scanId,
+    scanDir,
+  });
   async function workflow(environment: NodeJS.ProcessEnv = {}) {
     const workbench = await f.workbench(
       { workflowId },
@@ -876,20 +893,20 @@ test("latest and workflow isolate tools inside unrelated saved history", async (
     );
     return result["workflow"];
   }
-  expect(await f.select("latest")).toBe(f.second);
-  expect(await workflow()).toMatchObject({ scanId: f.first });
-  if (process.platform === "win32") return;
+  expect(await f.select("latest")).toBe(latest);
+  expect(await workflow()).toMatchObject({ scanId });
   await rm(target, { recursive: true });
-  const marker = await probe(join(unrelated, "node"));
+  const marker = await untrustedTool(unrelated, "node");
   const discover = { PATH: unrelated + delimiter + f.environment.PATH };
-  expect(await f.select("latest", f.repository, discover)).toBe(f.second);
+  expect(await f.select("latest", f.repository, discover)).toBe(latest);
+  if (!marker) return; // The remaining case needs POSIX directory permissions.
   expect(existsSync(marker)).toBe(false);
   const blocked = join(f.root, "private");
   await mkdir(blocked);
   using db = f.open();
   db.query(
     "UPDATE scans SET status='failed',target_path=?,target_id=NULL WHERE id=?",
-  ).run(join(blocked, "target"), f.second);
+  ).run(join(blocked, "target"), latest);
   await chmod(blocked, 0);
   try {
     await expect(workflow(discover)).rejects.toThrow(unknownBoundary);
@@ -898,7 +915,7 @@ test("latest and workflow isolate tools inside unrelated saved history", async (
       ["finding-workflow"],
       JSON.stringify({ id: workflowId, action: "get" }),
     );
-    expect(result.workflow).toMatchObject({ scanId: f.first });
+    expect(result.workflow).toMatchObject({ scanId });
     expect(existsSync(marker)).toBe(false);
   } finally {
     await chmod(blocked, 0o700);
@@ -1055,10 +1072,10 @@ test("latest deduplication reuses directory embeddings from an earlier registrat
   expect(direct).toMatchObject({
     scanId: first!.scanId,
     deduplicationStatus: "completed",
-    duplicateGroups: [
-      expect.arrayContaining([original.findings[0]!.findingId]),
-    ],
   });
+  expect(direct.duplicateGroups).toEqual([
+    expect.arrayContaining([original.findings[0]!.findingId]),
+  ]);
   const dedupe = () =>
     deduplicateScanInternal("latest", { onEmbeddingUsage }, deps);
   expect(await dedupe()).toEqual(direct);
@@ -1242,19 +1259,18 @@ posix(
 
 test("latest keeps literal SCP paths separate from escaped SSH paths", async () => {
   const f = await workspace(true);
-  const clone = join(f.root, "clone");
-  cloneWithMatchingOrigin(f.repository, clone);
-  const setOrigin = (dir: string, url: string) =>
-    git(dir, "remote", "set-url", "origin", url);
-  setOrigin(f.repository, "ssh://example.test/team%2Frepo.git");
-  setOrigin(clone, "git@example.test:team%2Frepo.git");
+  const clone = cloneLocally(
+    f.repository,
+    "ssh://example.test/team%2Frepo.git",
+    "git@example.test:team%2Frepo.git",
+  );
   const [local, other] = await f.complete([f.repository, clone]);
   const state = join(f.root, "history-before-upgrade");
   await createLegacyWorkbench(state, 87, f.databasePath);
   const latest = () =>
     f.select("latest", f.repository, { CODEX_SECURITY_STATE_DIR: state });
   expect(await latest()).toBe(local!.scanId);
-  setOrigin(clone, "git@example.test:team/repo.git");
+  git(clone, "remote", "set-url", "origin", "git@example.test:team/repo.git");
   expect(await latest()).toBe(other!.scanId);
 });
 
@@ -1280,18 +1296,13 @@ test.each([true, false])(
   },
 );
 
-test("latest matches a clone with a bracketed SCP-style IPv6 origin", async () => {
+test("latest matches an unscanned clone with an equivalent SCP-style IPv6 origin", async () => {
   const f = await workspace(true);
-  const clone = join(f.root, "clone");
-  cloneWithMatchingOrigin(f.repository, clone);
-  for (const repo of [f.repository, clone])
-    git(
-      repo,
-      "remote",
-      "set-url",
-      "origin",
-      "git@[2001:db8::1]:org/project.git",
-    );
+  const clone = cloneLocally(
+    f.repository,
+    "git@[2001:db8::1]:org/project.git",
+    "git@[2001:0db8::1]:org/project.git",
+  );
   const id = await f.scan();
   expect(await f.select("latest", clone)).toBe(id);
 });
@@ -1302,21 +1313,26 @@ test("latest enforces component scope across linked worktrees and same-origin cl
   await commitComponents(f.repository, a, join(f.repository, "b"));
   const linked = join(f.root, "linked");
   addDetachedWorktree(f.repository, linked);
-  const clone = join(f.root, "clone");
-  cloneWithMatchingOrigin(f.repository, clone);
+  const origin = "https://git.bücher.example/team/components.git";
+  const clone = cloneLocally(
+    f.repository,
+    origin,
+    "git@GIT.BÜCHER.EXAMPLE:team/components.git",
+  );
   const [local, remote] = await f.complete([
     a,
     join(clone, "a"),
     ...[f.repository, linked, clone].map((root) => join(root, "b")),
   ]);
-  const marker =
-    process.platform === "win32" ? null : await probe(join(clone, "git"));
+  const marker = await untrustedTool(clone, "git");
   expect(
     await f.select("latest", a, {
       PATH: clone + delimiter + f.environment.PATH,
     }),
   ).toBe(remote!.scanId);
   if (marker) expect(existsSync(marker)).toBe(false);
+  // Windows also searches the working directory for the fixture's git init.
+  if (windows) await rm(join(clone, "git.exe"));
   await rename(join(clone, ".git"), join(f.root, "old-metadata"));
   git(clone, "init", "-q");
   git(clone, "remote", "add", "origin", origin);
