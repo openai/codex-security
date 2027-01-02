@@ -162,7 +162,7 @@ export async function readDependencySourceCitation(
   range: SourceRange,
   signal?: AbortSignal,
 ) {
-  const { bytes, path, blob } = await readDependencyGitSource(
+  const { bytes, ...source } = await readDependencyGitSource(
     repository,
     commit,
     range.path,
@@ -171,9 +171,7 @@ export async function readDependencySourceCitation(
   const { start, end, endLine } = sourceLineOffsets(bytes, range);
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   return {
-    path,
-    commit,
-    blob,
+    ...source,
     contentSha256: hash("sha256", bytes),
     startLine: range.startLine,
     endLine,
