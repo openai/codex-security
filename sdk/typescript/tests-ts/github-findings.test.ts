@@ -469,6 +469,10 @@ test("a retained API URL cannot claim a different host than the alert's web link
     expect(alerts([row], target).excluded[0]?.reason).toContain(
       "GitHub alert API URL",
     );
+  delete row.githubHost;
+  expect(alerts([row], "local").excluded[0]?.reason).toContain(
+    "GitHub alert API URL",
+  );
 });
 
 test("GitHub API paths accept ASCII casing but not Unicode repository aliases", () => {

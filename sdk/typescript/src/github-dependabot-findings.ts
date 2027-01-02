@@ -3,6 +3,7 @@ import {
   githubClaimKey as claim,
   githubRepositoryParts,
   isGhsaId,
+  structuredGitHubId,
 } from "./github-identifiers.js";
 import { CodexSecurityError } from "./errors.js";
 import {
@@ -169,9 +170,7 @@ export function dependabotRepository({
   if (isRecord(sourceData)) checkSourceFamily(sourceData);
   if (native) checkNativeClaims(native, occurrence);
   // A caller may have stored this occurrence under an opaque ID before native imports existed.
-  const structuredId =
-    /^[^/]+\/[^/]+\/[^/]+\/(?:dependabot|code-scanning|security-advisory)\//u;
-  if ((structuredId.test(id) || id === "") && id !== occurrence.sourceId)
+  if ((structuredGitHubId.test(id) || id === "") && id !== occurrence.sourceId)
     throw new CodexSecurityError(
       "The normalized source finding ID does not match the original Dependabot alert.",
     );

@@ -11,6 +11,9 @@ export function isGhsaId(value: unknown, expected?: string): value is string {
   );
 }
 
+export const structuredGitHubId =
+  /^[^/]+\/[^/]+\/[^/]+\/(?:dependabot|code-scanning|security-advisory)\//u;
+
 export function githubRepositoryParts(
   value: string,
 ): [string, string] | undefined {
@@ -68,7 +71,7 @@ export function codeScanningLink(
     throw new Error(
       "GitHub alert URL does not match the selected repository and alert.",
     );
-  return { origin, prefix: `${host}/${name}/${alert}/` };
+  return { origin, host, prefix: `${host}/${name}/${alert}/` };
 }
 
 /** GitHub can supply an API URL alongside the browser link, or on its own. */

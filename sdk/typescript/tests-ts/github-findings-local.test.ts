@@ -145,7 +145,13 @@ test("refreshing a hostless export updates its local ID and keeps another host s
 
   const second = "other.example.test";
   f.git("remote", "add", "mirror", `https://${second}/example/project`);
-  await f.writeJson([importedAlert(), importedAlert(undefined, second)]);
+  const mirror = importedAlert(undefined, second);
+  const mismatch = normalizeGitHubCodeScanningAlerts([mirror], "local");
+  mismatch.findings[0]!.source_finding_id = original!.sourceFindingId;
+  await expect(f.prepareNormalized(mismatch)).rejects.toThrow(
+    "source finding ID",
+  );
+  await f.writeJson([importedAlert(), mirror]);
   const updated = await (await f.prepare()).import();
   expect(updated.counts).toEqual({ created: 1, updated: 1, unchanged: 0 });
   const rows = await f.read();

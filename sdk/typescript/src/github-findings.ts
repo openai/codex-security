@@ -8,6 +8,7 @@ import {
   githubRepositoryParts,
   githubSourceUrl,
   isGhsaId,
+  structuredGitHubId,
 } from "./github-identifiers.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
 import {
@@ -72,11 +73,10 @@ function codeScanningSource(
     throw new Error(
       "GitHub alert is missing the selected host. Collect it again with import github before publishing to Cloud.",
     );
-  const { origin, prefix } = codeScanningLink(url, host, name, number);
-  if (typeof host === "string")
-    checkCodeScanningApiUrl(alert["url"], host, name, number);
-  const repository = { url: `${origin}/${name}`, name };
-  return { alert, number, prefix, url, repository };
+  const link = codeScanningLink(url, host, name, number);
+  checkCodeScanningApiUrl(alert["url"], link.host, name, number);
+  const repository = { url: `${link.origin}/${name}`, name };
+  return { alert, number, prefix: link.prefix, url, repository };
 }
 
 function codeScanningFinding(
@@ -86,17 +86,10 @@ function codeScanningFinding(
   source_finding_id: string;
   evidence: unknown;
 } {
-  const { alert, number, prefix, url, repository } = codeScanningSource(
-    record,
-    target,
-  );
+  const source = codeScanningSource(record, target);
+  const { alert, number, url, repository } = source;
+  const { instance, id, ref } = codeScanningInstance(source);
   const rule = asRecord(alert["rule"]);
-  const instance = asRecord(alert["most_recent_instance"]);
-  const ref = text(instance?.["ref"]);
-  if (!ref)
-    throw new Error(
-      "GitHub code-scanning evidence requires the selected instance ref.",
-    );
   const location = asRecord(instance?.["location"]);
   const tool = asRecord(alert["tool"]);
   const message = text(asRecord(instance?.["message"])?.["text"]);
@@ -116,7 +109,7 @@ function codeScanningFinding(
   ];
   const path = text(location?.["path"]);
   return {
-    source_finding_id: prefix + hash("sha256", ref),
+    source_finding_id: id,
     evidence: {
       title:
         text(rule?.["name"]) ??
@@ -149,6 +142,19 @@ function codeScanningFinding(
       },
     },
   };
+}
+
+function codeScanningInstance({
+  alert,
+  prefix,
+}: ReturnType<typeof codeScanningSource>) {
+  const instance = asRecord(alert["most_recent_instance"]);
+  const ref = text(instance?.["ref"]);
+  if (!ref)
+    throw new Error(
+      "GitHub code-scanning evidence requires the selected instance ref.",
+    );
+  return { instance, ref, id: prefix + hash("sha256", ref) };
 }
 
 function advisorySourceId(
@@ -303,7 +309,7 @@ export function checkGitHubCodeScanningRetry(
 
 /** Keep the repository from a retained collector export when SDK callers supply their own projection. */
 export function retainedGitHubRepository(
-  { evidence }: ExternalFinding,
+  { source_finding_id: id, evidence }: ExternalFinding,
   target: ExternalImportTarget,
   repositoryKey = cloudRepositoryUrlKey,
 ): string | undefined {
@@ -311,6 +317,10 @@ export function retainedGitHubRepository(
   let source;
   if (data?.["source"] === "github-code-scanning") {
     source = codeScanningSource(data, target);
+    if (structuredGitHubId.test(id) && id !== codeScanningInstance(source).id)
+      throw new CodexSecurityError(
+        "The normalized source finding ID does not match the original GitHub alert.",
+      );
   } else if (
     data?.["source"] === "github-security-advisory" &&
     data["url"] &&
