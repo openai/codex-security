@@ -154,7 +154,7 @@ export async function listGlobalFindings(
       if (search && !search.get(group.latest.id)) continue;
       selected.push({ group, status });
     }
-    const ordered = selected.sort(
+    selected.sort(
       (a, b) =>
         Number(b.status === "open") - Number(a.status === "open") ||
         severityRank(a.group.latest.severity) -
@@ -164,9 +164,9 @@ export async function listGlobalFindings(
     );
     // Reuse the sorted index inside readHistory's transaction. The caller
     // prints the final page (including an empty result) as the normal response.
-    function page(offset: number) {
-      const findings = ordered
-        .slice(offset, offset + limit)
+    for (let start = offset; ; start += limit) {
+      const findings = selected
+        .slice(start, start + limit)
         .map(({ group, status }) => {
           const { latest, decision } = group;
           const item = JSON.parse(
@@ -201,19 +201,15 @@ export async function listGlobalFindings(
             updatedAt,
           };
         });
-      return {
+      const page = {
         ...empty,
-        offset,
+        offset: start,
         findings,
-        nextOffset: offset + limit < ordered.length ? offset + limit : null,
+        nextOffset: start + limit < selected.length ? start + limit : null,
       };
+      if (!emitPage || page.nextOffset === null) return page;
+      emitPage(page);
     }
-    let result = page(offset);
-    while (emitPage && result.nextOffset !== null) {
-      emitPage(result);
-      result = page(result.nextOffset);
-    }
-    return result;
   });
 }
 

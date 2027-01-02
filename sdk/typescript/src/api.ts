@@ -6374,7 +6374,7 @@ export type FindingQuery = {
 /** Global findings use the top-level reply; per-scan results use findingsPage. */
 export async function readFindingPage(
   workbench: FindingReader,
-  query: FindingQuery & { allPages?: boolean },
+  query: FindingQuery,
   lookup: boolean,
 ) {
   const { scanId, offset = 0 } = query;
@@ -6413,21 +6413,20 @@ export async function readFindingPage(
 
 export async function* findingPages(
   workbench: FindingReader,
-  query: FindingQuery,
+  query: FindingQuery & { allPages?: true },
   lookup = true,
 ): AsyncGenerator<JsonObject[] | undefined> {
   while (true) {
-    // Only the first global request can stream a bundled snapshot.
-    // External workbenches still return offsets for subsequent requests.
-    const allPages = query.scanId === undefined && query.offset === undefined;
-    const result = await readFindingPage(
-      workbench,
-      { allPages, ...query },
-      lookup,
-    );
+    const result = await readFindingPage(workbench, query, lookup);
     yield result?.findings;
     if (result?.next == null) return;
-    query = { ...query, scanId: result.selected, offset: result.next };
+    // External workbenches continue with ordinary single-page requests.
+    query = {
+      ...query,
+      allPages: undefined,
+      scanId: result.selected,
+      offset: result.next,
+    };
     lookup = false;
   }
 }
@@ -6440,6 +6439,7 @@ export async function listRepositoryFindings(
   const findings: JsonObject[] = [];
   const selector = typeof target === "string" ? { targetId: target } : target;
   for await (const page of findingPages(workbench, {
+    allPages: true,
     ...selector,
     status: status === "open" ? status : undefined,
   })) {
