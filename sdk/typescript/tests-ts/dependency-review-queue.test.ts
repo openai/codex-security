@@ -14,14 +14,8 @@ import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 test("premises share a Git read across claims and check each range independently", async () => {
   await using directory = await scopedTemporaryDirectory("premise-sources-");
   const repo = directory.path;
-  const path = "package.json";
-  const lines = [
-    "{\n",
-    '  "name": "example",\n',
-    '  "version": "1.0.0",\n',
-    '  "private": true\n',
-    "}\n",
-  ];
+  const path = "app.js";
+  const lines = ["first\n", "second\n", "last"];
   initGitFixture(repo, { [path]: lines.join("") });
   const revision = git(repo, "rev-parse", "HEAD");
   const claim = (id: string, ...numbers: number[]) => ({
@@ -42,20 +36,17 @@ test("premises share a Git read across claims and check each range independently
       new Map(),
     );
   using calls = spyOn(targets, "gitOutput");
-  const rows = await prepare(
-    claim("package", 1, 2, 3),
-    claim("visibility", 4, 5),
-  );
+  const rows = await prepare(claim("first", 1, 2), claim("second", 3));
   expect(rows.map(({ value }) => value.sources.map((s) => s.excerpt))).toEqual([
-    lines.slice(0, 3),
-    lines.slice(3),
+    lines.slice(0, 2),
+    lines.slice(2),
   ]);
   expect(calls.mock.calls.map(([, args]) => args[0])).toEqual([
     "rev-parse",
     "ls-tree",
     "cat-file",
   ]);
-  await expect(prepare(claim("invalid", 1, 6))).rejects.toThrow(
+  await expect(prepare(claim("invalid", 1, 4))).rejects.toThrow(
     /end of the Git file/,
   );
   expect(

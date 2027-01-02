@@ -160,55 +160,41 @@ function sourceLines(bytes: Buffer, range: SourceRange) {
   return { startLine: range.startLine, endLine, excerpt };
 }
 
-async function readCitationFile(
-  repository: string,
-  commit: string,
-  relativePath: string,
-  signal?: AbortSignal,
-) {
-  const { bytes, path, blob } = await readDependencyGitSource(
-    repository,
-    commit,
-    relativePath,
-    signal,
-  );
-  const contentSha256 = hash("sha256", bytes);
-  return (range: SourceRange) => ({
-    path,
-    commit,
-    blob,
-    contentSha256,
-    ...sourceLines(bytes, range),
-  });
-}
-
-export async function readDependencySourceCitation(
+export function readDependencySourceCitation(
   repository: string,
   commit: string,
   range: SourceRange,
   signal?: AbortSignal,
 ) {
-  const cite = await readCitationFile(repository, commit, range.path, signal);
-  return cite(range);
+  return createDependencyCitationReader(repository, commit, signal)(range);
 }
 
-/** Share in-flight Git reads within one batch, keeping each range check independent. */
+/** Share verified files across ranges in one submission at a pinned commit. */
 export function createDependencyCitationReader(
   repository: string,
+  commit: string,
   signal?: AbortSignal,
 ) {
-  const files = new Map<string, ReturnType<typeof readCitationFile>>();
-  return async (commit: string, range: SourceRange) => {
+  const files = new Map<string, ReturnType<typeof readFile>>();
+  async function readFile(path: string) {
+    const file = await readDependencyGitSource(
+      repository,
+      commit,
+      path,
+      signal,
+    );
+    return { ...file, contentSha256: hash("sha256", file.bytes) };
+  }
+  return async (range: SourceRange) => {
     const path = portableRelativePath(range.path, "Git source path");
-    const key = JSON.stringify([commit, path]);
-    let file = files.get(key);
+    let file = files.get(path);
     if (!file) {
-      file = readCitationFile(repository, commit, path, signal);
-      files.set(key, file);
+      file = readFile(path);
+      files.set(path, file);
     }
-    const cite = await file;
+    const { bytes, ...identity } = await file;
     signal?.throwIfAborted();
-    return cite(range);
+    return { ...identity, ...sourceLines(bytes, range) };
   };
 }
 

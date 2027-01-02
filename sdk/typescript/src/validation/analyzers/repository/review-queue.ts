@@ -266,7 +266,7 @@ export async function preparePremises(
   signal: AbortSignal,
   records: ReadonlyMap<string, DependencyEvidenceRecord>,
 ) {
-  const cite = createDependencyCitationReader(directory, signal);
+  const cite = createDependencyCitationReader(directory, revision, signal);
   return Promise.all(
     claims.map(async (c) => {
       const { sources, receiptIds, receiptSelections, dependencies } = c;
@@ -291,7 +291,7 @@ export async function preparePremises(
         receiptSelections ?? [],
         (id) => records.get(id),
       );
-      const verified = await Promise.all(sources.map((s) => cite(revision, s)));
+      const verified = await Promise.all(sources.map(cite));
       return {
         id: "premise:" + c.id.replace(/^premise:/u, ""),
         expectedRevision: c.expectedRevision,

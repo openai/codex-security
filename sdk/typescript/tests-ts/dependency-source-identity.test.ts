@@ -22,14 +22,15 @@ test("citation batches read each commit and path independently", async () => {
   git(repo, "-c", "core.autocrlf=false", "commit", "-qam", "update");
   const after = git(repo, "rev-parse", "HEAD");
   const controller = new AbortController();
-  const cite = createDependencyCitationReader(repo, controller.signal);
+  const cite = createDependencyCitationReader(repo, after, controller.signal);
+  const citeBefore = createDependencyCitationReader(repo, before);
   const range = { path, startLine: 1, endLine: 1 };
   using calls = spyOn(targets, "gitOutput");
   const citations = await Promise.all([
-    cite(after, range),
-    cite(before, range),
-    cite(after, { path: "./app.js", startLine: 2, endLine: 2 }),
-    cite(after, { ...range, path: "other.js" }),
+    cite(range),
+    citeBefore(range),
+    cite({ path: "./app.js", startLine: 2, endLine: 2 }),
+    cite({ ...range, path: "other.js" }),
   ]);
   expect(citations.map((s) => s.excerpt)).toEqual([
     "after\n",
@@ -38,7 +39,7 @@ test("citation batches read each commit and path independently", async () => {
     "other\n",
   ]);
   controller.abort(new Error("stop reading"));
-  await expect(cite(after, range)).rejects.toThrow("stop reading");
+  await expect(cite(range)).rejects.toThrow("stop reading");
   for (const command of ["rev-parse", "ls-tree", "cat-file"])
     expect(
       calls.mock.calls.filter(([, args]) => args[0] === command),
