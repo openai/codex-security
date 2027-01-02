@@ -1035,6 +1035,12 @@ Existing directories keep their permissions. New output directories on Windows
 inherit permissions from their parent. On Unix, new output directories are
 private to you by default.
 
+For `scan`, use `--patch`, `--validate` or `--archive-existing` to enable
+the option. To disable it, use `--patch=false`, `--validate=false` or
+`--archive-existing=false`. Attach boolean values with `=`. A separate
+`true` or `false`, conflicting repeated values, or two different
+`--validate=NAME` providers cause an error before the scan starts.
+
 `--archive-existing` moves earlier output to a sibling directory with a unique
 suffix, such as `results.previous-ab12cd34` for an output directory named
 `results`. If adding the suffix exceeds the filesystem's filename limit on POSIX,

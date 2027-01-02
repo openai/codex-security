@@ -28,6 +28,7 @@ export const stagedModules = [
   "multi-pass/workers",
   "multi-pass/workspace",
   "preflight-helpers",
+  "project-config-data",
   "record-lines",
   "repository-origin",
   "scan-archive-path",

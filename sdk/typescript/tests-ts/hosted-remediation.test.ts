@@ -190,6 +190,7 @@ test("static verification keeps the CLI verdict and rejects contradictory well-f
     { ...check, status: "not_run" },
   ]) {
     const result = await verify("fixed", [
+      { status: "not_run" }, // An incomplete sibling cannot mask a real failure.
       { ...check, status: "passed" },
       contradictoryCheck,
     ]);

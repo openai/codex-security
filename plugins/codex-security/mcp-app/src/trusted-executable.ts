@@ -24,19 +24,31 @@ export async function resolveTrustedExecutable(
     resolve(protectedRoot),
   );
   const protectedPath = (path: string) => isWithin(root, path);
+  let resolver: ((file: string) => string | null) | undefined;
+  async function resolveAlias(file: string) {
+    if (!resolver) {
+      const { protectedHostPathResolver } =
+        await import("./helpers/inventory-git.ts");
+      resolver = protectedHostPathResolver(process.cwd(), [root]);
+    }
+    return resolver(file);
+  }
   const entries = await trustedDirectories(
     searchPath(environment),
     protectedPath,
+    resolveAlias,
   );
   const { executable, path } = await findExecutable(
     name,
     entries,
     protectedPath,
+    resolveAlias,
   );
   if (executable === null) return null;
   const sanitizedEnvironment = { ...environment };
   for (const key of Object.keys(sanitizedEnvironment))
     if (key.toUpperCase() === "PATH") delete sanitizedEnvironment[key];
-  sanitizedEnvironment["PATH"] = path;
+  sanitizedEnvironment["PATH"] =
+    !path && process.platform !== "win32" ? "/dev/null" : path;
   return { executable, environment: sanitizedEnvironment };
 }

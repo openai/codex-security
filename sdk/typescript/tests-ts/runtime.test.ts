@@ -226,6 +226,11 @@ describe("plugin runtime preparation", () => {
     expect(bundledPluginCandidates(join(root, "mcp", "server.mjs"))).toEqual([
       root,
     ]);
+    expect(
+      bundledPluginCandidates(
+        pathToFileURL(join(root, "mcp", "helpers.mjs")).href,
+      ),
+    ).toEqual([root]);
     expect(bundledPluginCandidates(join(root, "other", "server.mjs"))).toEqual(
       [],
     );

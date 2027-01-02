@@ -230,10 +230,10 @@ export function providerEntry(config: Readonly<JsonObject>, id: unknown) {
 }
 
 function bedrockPricingRegion(
-  provider: JsonValue | undefined,
+  provider: JsonObject | undefined,
   environment: Readonly<Record<string, string | undefined>>,
 ): string | null {
-  const baseUrl = isObject(provider) ? provider["base_url"] : undefined;
+  const baseUrl = provider?.["base_url"];
   if (typeof baseUrl === "string") {
     // Codex sends inference to an explicit endpoint even when aws.region differs.
     const host = URL.parse(baseUrl)?.hostname ?? "";
@@ -243,7 +243,7 @@ function bedrockPricingRegion(
       )?.[1] ?? null
     );
   }
-  const aws = isObject(provider) ? provider["aws"] : undefined;
+  const aws = provider?.["aws"];
   const region = isObject(aws) ? aws["region"] : undefined;
   return (
     (typeof region === "string" && region.trim()) ||
@@ -263,8 +263,7 @@ export function scanPricingContext(
   const resolved = selectedScanProfile(config)
     ? resolveCodexProfile(config)
     : config;
-  const providers = resolved["model_providers"];
-  const provider = isObject(providers) ? providers[selected] : undefined;
+  const provider = providerEntry(resolved, selected);
   if (isBedrockProvider(selected)) {
     return {
       provider: "amazon-bedrock",
@@ -276,9 +275,7 @@ export function scanPricingContext(
   const baseUrl =
     selected === "openai"
       ? resolved["openai_base_url"]
-      : isObject(provider)
-        ? provider["base_url"]
-        : undefined;
+      : provider?.["base_url"];
   if (baseUrl == null)
     return selected === "gcp" ? { provider: "gcp" } : undefined;
 
@@ -741,8 +738,7 @@ export async function loadCodexConfig(
   if (config.codexOverrides !== undefined && !isObject(config.codexOverrides)) {
     throw new ConfigurationError("codexOverrides must be an object.");
   }
-  validateOverrideKeys(config.codexOverrides ?? {});
-  const overrides = structuredClone(config.codexOverrides ?? {});
+  const overrides = cloneOverrides(config.codexOverrides);
   prepareOverrides(overrides);
   const nativeProfile = await readCodexFileProfile(overrides, profileHome);
   if (purpose === "scan") {
@@ -958,13 +954,23 @@ function validateNativeMultiAgentV2Overrides(overrides: JsonObject): void {
   }
 }
 
+// YAML aliases can share a profile or its features. Normalize each profile
+// independently so edits to one cannot change a sibling or the root policy.
+function cloneOverrides(source: JsonObject = {}): JsonObject {
+  validateOverrideKeys(source);
+  const profiles = source["profiles"];
+  if (!isObject(profiles)) return structuredClone(source);
+  const layer = structuredClone({ ...source, profiles: {} });
+  layer.profiles = deepMerge({}, profiles);
+  return layer;
+}
+
 // Resolve providers within a source and discard policies replaced by the CLI.
 export function nativeOverrideLayer(
   source: JsonObject = {},
   higher: JsonObject = {},
 ): JsonObject {
-  validateOverrideKeys(source);
-  const layer = structuredClone(source);
+  const layer = cloneOverrides(source);
   function normalize(table: JsonObject, override?: JsonValue) {
     normalizeProviderTables(table);
     if (

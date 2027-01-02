@@ -45,6 +45,7 @@
 /src/json-keys.ts
 /src/json-lines.js
 /src/json-lines.d.ts
+/src/project-config-data.ts
 /src/multi-pass/contracts.ts
 /src/multi-pass/controller.ts
 /src/multi-pass/environment.ts

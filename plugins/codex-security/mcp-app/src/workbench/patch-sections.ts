@@ -1,4 +1,5 @@
 import { hash } from "node:crypto";
+import { decodeGitPathBytes, quotedGitPath } from "../git-worktree";
 
 // Git can report success for a prefix of a patch. Parse the headers and
 // hunk lengths independently so every advertised file is accounted for.
@@ -6,29 +7,12 @@ const missing =
   "The remediation patch omits file content. Generate a complete binary diff with Git's --binary option.";
 const submodule =
   "A remediation patch cannot update Git submodules. Regenerate without gitlink changes.";
-const quoted = /"((?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*)"/;
-const quotedStart = new RegExp("^" + quoted.source + "(?= )");
-const quotedEnd = new RegExp(" " + quoted.source + "$");
-const escapeCodes: Record<string, string> = {
-  a: "\x07",
-  b: "\b",
-  f: "\f",
-  n: "\n",
-  r: "\r",
-  t: "\t",
-  v: "\v",
-};
-
+const quotedStart = new RegExp("^" + quotedGitPath.source + "(?= )");
+const quotedEnd = new RegExp(" " + quotedGitPath.source + "$");
 function decode(name: string) {
   const [value = ""] = name.split("\t", 1);
   return value.startsWith('"') && value.endsWith('"')
-    ? value
-        .slice(1, -1)
-        .replace(/\\([0-3][0-7]{2}|.)/g, (_, code: string) =>
-          code.length === 3
-            ? String.fromCharCode(parseInt(code, 8))
-            : (escapeCodes[code] ?? code),
-        )
+    ? decodeGitPathBytes(value.slice(1, -1))
     : value;
 }
 function stripped(value: string) {

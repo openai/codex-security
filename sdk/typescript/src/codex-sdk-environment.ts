@@ -20,9 +20,13 @@ export async function nativeCodexLaunch(
 ) {
   const environment = inherited
     ? bundledCodexSdkEnvironment(command, definedEnvironment(inherited))
-    : Object.keys(process.env).some(isHostCredential)
+    : process.env["PATH"] === "" ||
+        Object.keys(process.env).some(isHostCredential)
       ? definedEnvironment(process.env)
       : undefined;
+  // When there are no bundled tools an empty POSIX PATH searches the cwd.
+  if (process.platform !== "win32" && environment?.["PATH"] === "")
+    environment["PATH"] = "/dev/null";
   const campaign = campaignExecutable(command, environment ?? process.env);
   if (!campaign) return { command, environment };
   const selected = await campaign;
@@ -57,7 +61,11 @@ export function bundledCodexSdkEnvironment(
       dirname(dirname(realpathSync.native(command))),
       "codex-path",
     );
-    if (!statSync(toolsDirectory).isDirectory()) return environment;
+    if (
+      toolsDirectory.includes(delimiter) ||
+      !statSync(toolsDirectory).isDirectory()
+    )
+      return environment;
   } catch {
     return environment;
   }

@@ -7,7 +7,11 @@ import {
 } from "./exclusion-alias.js";
 import type { ResolvedTarget } from "./target-schema.js";
 import { localToolEnvironment } from "./codex-sdk-environment.js";
-import { worktreeConfig } from "./git-worktree.js";
+import {
+  decodeGitPathBytes,
+  quotedGitPath,
+  worktreeConfig,
+} from "./git-worktree.js";
 import { normalizedScanRelativePath } from "./contract-values.js";
 import { isNonEmptyString } from "./value.js";
 import { isUtf8 } from "node:buffer";
@@ -544,6 +548,8 @@ export async function gitMetadataDirectories(
   return [...roots, ...(await gitObjectDirectories(roots, signal, options))];
 }
 
+const quotedAlternate = new RegExp("^" + quotedGitPath.source, "u");
+
 function gitAlternatePaths(contents: string): string[] {
   const text = contents.split("\0", 1)[0]!;
   const paths: string[] = [];
@@ -553,36 +559,11 @@ function gitAlternatePaths(contents: string): string[] {
     let end = newline === -1 ? text.length : newline;
     let path = text.slice(offset, end);
     if (path.startsWith("#")) path = "";
-    const quoted = /^"(?:[^"\\]|\\[\s\S])*"/u.exec(text.slice(offset))?.[0];
-    if (quoted !== undefined) {
-      try {
-        // Git uses C-quoted bytes; JSON handles the shared escapes after conversion.
-        path = JSON.parse(
-          quoted.replace(
-            /\\(?:[0-3][0-7]{2}|[\s\S])|[\u0000-\u001f]/gu,
-            (escape) => {
-              if (/^\\[btnfr\\"]$/u.test(escape)) return escape;
-              const byte =
-                escape[0] !== "\\"
-                  ? escape.charCodeAt(0)
-                  : escape === "\\a"
-                    ? 7
-                    : escape === "\\v"
-                      ? 11
-                      : /^\\[0-3][0-7]{2}$/u.test(escape)
-                        ? Number.parseInt(escape.slice(1), 8)
-                        : undefined;
-              if (byte === undefined)
-                throw new SyntaxError("Invalid Git path escape.");
-              return `\\u${byte.toString(16).padStart(4, "0")}`;
-            },
-          ),
-        ) as string;
-        end = offset + quoted.length;
-      } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error;
-        // Git treats malformed quoting as an unquoted pathname.
-      }
+    // Git treats malformed quoting as an unquoted pathname.
+    const quoted = quotedAlternate.exec(text.slice(offset));
+    if (quoted) {
+      path = decodeGitPathBytes(quoted[1]!);
+      end = offset + quoted[0].length;
     }
     if (path !== "") {
       try {

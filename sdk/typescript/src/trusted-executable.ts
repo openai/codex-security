@@ -188,6 +188,7 @@ export async function inspectTrustedExecutable(
   candidate: string,
   environment: Readonly<Record<string, string | undefined>>,
   protectedRoot: string | readonly string[],
+  launcher?: "local" | "hosted",
 ): Promise<InspectedExecutable> {
   const selectedRoots = await Promise.all(
     (typeof protectedRoot === "string" ? [protectedRoot] : protectedRoot).map(
@@ -214,13 +215,16 @@ export async function inspectTrustedExecutable(
         ? searchPath(process.env)
         : "/usr/bin:/bin"
       : undefined);
-  const entries = await trustedDirectories(path, isProtected);
+  let resolver: ((file: string) => string | null) | undefined;
+  const resolveAlias = async (file: string) =>
+    (resolver ??= await trustedHostPathResolver(process.cwd(), roots))(file);
+  const entries = await trustedDirectories(path, isProtected, resolveAlias);
 
   let view: ToolPathView | undefined;
   if (campaign) {
     // Workers inherit this PATH across process boundaries. Keep the links until
     // every row, including its pending child processes, has settled.
-    const path = entries.join(delimiter);
+    const path = [...entries.keys()].join(delimiter);
     const cwd = process.cwd();
     const key = JSON.stringify([cwd, extra, path]);
     view = campaign.views.get(key);
@@ -236,10 +240,8 @@ export async function inspectTrustedExecutable(
     candidate,
     entries,
     isProtected,
-    (view ?? patch?.view)?.allows,
-    campaign && windows && candidate === "git"
-      ? ["node.exe", "rg.exe", "rg.com"]
-      : [],
+    resolveAlias,
+    { allows: (view ?? patch?.view)?.allows, launcher, campaign: !!campaign },
   );
   let { executable } = selected;
   const sanitizedEnvironment = { ...environment };
@@ -250,9 +252,7 @@ export async function inspectTrustedExecutable(
   const filteredPath = (windows ? undefined : view?.path) ?? selected.path;
   // An empty POSIX PATH searches the current directory.
   sanitizedEnvironment["PATH"] =
-    (campaign || patch?.view) && process.platform !== "win32" && !filteredPath
-      ? "/dev/null"
-      : filteredPath;
+    !windows && !filteredPath ? "/dev/null" : filteredPath;
   // Only the Git whose installation we checked may run after the turn.
   if (
     candidate === "git" &&

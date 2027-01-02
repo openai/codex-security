@@ -1,7 +1,13 @@
 import { git } from "./git-fixture.js";
 import { execFileSync } from "node:child_process";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  join,
+  toNamespacedPath,
+} from "node:path";
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { DEFAULT_DEPENDENCIES, scanPreflightCodexConfig } from "../src/api.js";
 import { resolveBundledCodexExecutable } from "../src/codex-sdk-environment.js";
@@ -623,6 +629,19 @@ test.each(["daybreak_blue", "standard"] as const)(
 async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
   const repository = await temporaryDirectory();
   const { root, ...dependencies } = await scanFixture();
+  const environment: Record<string, string> = { ...dependencies.environment };
+  const hostPath = environment["PATH"] ?? environment["Path"];
+  const mixed = await temporaryDirectory();
+  const git = Bun.which("git")!;
+  // A local launch may pin this Git, but workers must not search the
+  // same directory for a Node launcher pointing into the scan target.
+  const windows = process.platform === "win32";
+  const gitAlias = join(mixed, windows ? "git.exe" : "git");
+  const node = windows ? "node.exe" : "node";
+  await symlink(git, gitAlias, "file");
+  await writeFile(join(repository, node), "checkout-owned");
+  await symlink(join(repository, node), join(mixed, node), "file");
+  environment["PATH"] = [repository, mixed, hostPath].join(delimiter);
   const prompt = join(repository, "prompt.md");
   await writeFile(prompt, "Test scan.");
   const worker = join(import.meta.dir, "fixtures/stored-daybreak-workers.mjs");
@@ -650,7 +669,7 @@ async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
       createCodex: codexFactory(rejecting("Unexpected parent turn")),
       prepareRuntime: async () => ({
         ...preparedRuntime(home),
-        environment: dependencies.environment,
+        environment,
         configPath: join(home, "scan.toml"),
       }),
       canRunDirectDeepScan: () => true,
@@ -679,6 +698,17 @@ async function checkDirectWorkers(program: "daybreak_blue" | "standard") {
           program,
           daybreakFeatures: { api_key_model_discovery: false },
         };
+        for (const { launch } of [fresh, resumed]) {
+          expect(toNamespacedPath(launch.executable)).toBe(
+            toNamespacedPath(preflightCommand.command),
+          );
+          const directories = launch.path
+            .split(delimiter)
+            .map(toNamespacedPath);
+          expect(directories).not.toContain(toNamespacedPath(repository));
+          expect(directories).not.toContain(toNamespacedPath(mixed));
+          expect(toNamespacedPath(launch.git)).toBe(toNamespacedPath(gitAlias));
+        }
         expect(fresh.threadId).toBeString();
         expect(fresh).toMatchObject({ ...expected, resumed: false });
         expect(resumed).toMatchObject({

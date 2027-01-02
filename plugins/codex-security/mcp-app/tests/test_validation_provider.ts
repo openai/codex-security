@@ -702,6 +702,27 @@ test("batch transport failure is supplemental, not a scan completion failure", a
   assert.match(String(result?.report), /offline/);
 });
 
+test("plugin adapter resolves a second AWS launcher through the bundled helper", async (t) => {
+  const root = await validationRoot(t);
+  const repository = join(root, "repository");
+  const bin = join(root, "bin");
+  const aliases = join(root, "aliases");
+  await Promise.all([mkdir(repository), mkdir(bin), mkdir(aliases)]);
+  const name = process.platform === "win32" ? "aws.exe" : "aws";
+  const aws = join(bin, name);
+  await writeFile(aws, "", { mode: 0o755 });
+  await symlink(aws, join(aliases, name), "file");
+  const { prepareContinuumAws } = await importSource(
+    join(runtime, "src/continuum-aws.ts"),
+  );
+  const launch = await prepareContinuumAws(repository, {
+    HOME: root,
+    USERPROFILE: root,
+    PATH: [bin, aliases].join(delimiter),
+  });
+  assert.equal(launch.executable, aws);
+});
+
 test(
   "plugin adapter resumes a receipt-backed scan with a fake AWS process",
   { skip: process.platform === "win32" },
@@ -740,7 +761,12 @@ esac
 `,
       );
       await chmod(aws, 0o755);
-      process.env.PATH = bin + delimiter + oldPath;
+      // A second AWS installation can be an alias. Inspecting it must
+      // still find the helper bundled with the plugin adapter.
+      const aliases = join(root, "aliases");
+      await mkdir(aliases);
+      await symlink(aws, join(aliases, "aws"));
+      process.env.PATH = [bin, aliases, oldPath].join(delimiter);
       const { runWorkbench } = await importSource("src/workbench-client.ts");
       const { createScanArtifactContext } = await importSource(
         "src/artifact-context.ts",

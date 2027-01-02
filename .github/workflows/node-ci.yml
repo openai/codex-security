@@ -709,7 +709,7 @@ jobs:
         run: >-
           node --experimental-strip-types --test
           --test-reporter=./.github/scripts/require_native_report.mts
-          --test-name-pattern="^(root and scoped inventories|deep gitlink scopes|scoped inventories include|inventory keeps a competing|Git returns only requested|diff selection and normalization|explicit completion retries|model-authored supplemental)"
+          --test-name-pattern="^(root and scoped inventories|deep gitlink scopes|scoped inventories include|inventory keeps a competing|Git returns only requested|diff selection and normalization|explicit completion retries|model-authored supplemental|plugin adapter resolves a second AWS launcher)"
           plugins/codex-security/mcp-app/tests/test_inventory_paths.ts
           plugins/codex-security/mcp-app/tests/test_artifact_discovery.ts
           plugins/codex-security/mcp-app/tests/test_validation_provider.ts

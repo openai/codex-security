@@ -31,7 +31,10 @@ import {
   type ProjectConfigInput,
   type ProjectScope,
 } from "./project-config-schema.js";
-import { assertUniqueJsonKeys } from "./json-keys.js";
+import {
+  checkProjectConfigGraph,
+  parseProjectConfigData,
+} from "./project-config-data.js";
 import { asRecord, isRecord } from "./record.js";
 import { resolveInputPath } from "./runtime.js";
 import { resolveLeadSources } from "./scan-leads.js";
@@ -147,6 +150,11 @@ export function resolveProjectConfig(
   input: ProjectConfigInput,
   directory = process.cwd(),
 ): ResolvedProjectConfig {
+  try {
+    checkProjectConfigGraph(input);
+  } catch (error) {
+    throw new ConfigurationError(errorMessage(error), { cause: error });
+  }
   requireProjectConfig(input);
   return resolveScanSettings(
     { input, directory: resolve(directory) },
@@ -170,6 +178,10 @@ export async function readProjectConfig(
   file: string,
   directory = process.cwd(),
 ): Promise<ProjectConfigSource> {
+  if (!file.isWellFormed() || (!isAbsolute(file) && !directory.isWellFormed()))
+    throw new ConfigurationError(
+      "Project configuration path must be valid UTF-8.",
+    );
   let path: string = resolveInputPath(file, directory);
   const extension = projectConfigExtension(path);
   let text: string;
@@ -187,17 +199,7 @@ export async function readProjectConfig(
   }
   let value: unknown;
   try {
-    if (extension === ".json") {
-      const json = text.replace(/^\uFEFF/u, "");
-      value = JSON.parse(json);
-      assertUniqueJsonKeys(json);
-    } else {
-      const { parseDocument } = await import("yaml");
-      const document = parseDocument(text, { prettyErrors: false });
-      if (document.errors.length > 0) throw document.errors[0];
-      // Keep YAML's expansion guard while allowing repeated native profiles.
-      value = document.toJS({ maxAliasCount: 10_000 });
-    }
+    value = await parseProjectConfigData(text, extension);
   } catch (error) {
     throw new ConfigurationError(
       `Cannot parse project configuration at ${path}: ${errorMessage(error)}`,

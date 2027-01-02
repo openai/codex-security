@@ -2,8 +2,9 @@ import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, isAbsolute, resolve } from "node:path";
 import Ajv, { type ValidateFunction } from "ajv";
-import { parseDocument } from "yaml";
 import { DEEP_SCAN_SETTINGS, hoursConflict } from "../deep-scan-settings.js";
+import { decodeUtf8 } from "../helpers/utf8.js";
+import { parseProjectConfigData } from "../project-config-data.js";
 import schema from "./project-config.schema.json";
 import type { ValidationProviderConfiguration } from "#validation-runtime";
 
@@ -41,6 +42,11 @@ export async function readSelectedProjectConfig(
       ? file.replaceAll("\\", "/")
       : file;
   const selected = spelling.replace(/^~(?=$|[/\\])/, () => homedir());
+  if (
+    !selected.isWellFormed() ||
+    (!isAbsolute(selected) && !canonicalTarget.isWellFormed())
+  )
+    throw new Error("Project configuration path must be valid UTF-8.");
   const extension = extname(selected).toLowerCase();
   if (![".json", ".yaml", ".yml"].includes(extension)) {
     throw new Error(
@@ -52,16 +58,11 @@ export async function readSelectedProjectConfig(
     requested = resolve(canonicalTarget, selected);
   // Preserve POSIX symlink traversal before a subsequent "..".
   else if (!isAbsolute(selected)) requested = `${canonicalTarget}/${selected}`;
-  const path = await realpath(requested);
-  const text = await readFile(path, "utf8");
+  const path = decodeUtf8(await realpath(requested, { encoding: "buffer" }));
+  const text = decodeUtf8(await readFile(path));
   let value: unknown;
   try {
-    if (extension === ".json") value = JSON.parse(text.replace(/^\uFEFF/u, ""));
-    else {
-      const document = parseDocument(text, { prettyErrors: false });
-      if (document.errors.length > 0) throw document.errors[0];
-      value = document.toJS({ maxAliasCount: 10_000 });
-    }
+    value = await parseProjectConfigData(text, extension);
   } catch (error) {
     throw new Error(
       `Cannot parse project configuration at ${path}: ${error instanceof Error ? error.message : String(error)}`,

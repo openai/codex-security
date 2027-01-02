@@ -58,6 +58,7 @@ import { scanSkillConfig } from "./scan-skill-paths.js";
 import { resolveScanCyberAccessProgram } from "./scan-cyber-access.js";
 import { asRecord, isRecord } from "./record.js";
 import { parseUniqueJson } from "./json-keys.js";
+import { searchPath } from "./executable-path.js";
 import {
   FindingPatchSchema,
   hasPatchEvidence,
@@ -480,7 +481,7 @@ interface PreparedSession {
   apiKey: string | null;
   scanEnvironment: ProcessEnvironment;
   authentication: ScanAuthentication;
-  nativeChatGptLogin?: boolean;
+  requestAccountAdvisory?: boolean;
   approvalPolicy: "never" | "on-request";
 }
 
@@ -799,6 +800,7 @@ type LocalScanInputs = {
   stateDirectory: string;
   leads?: ScanLeads;
   prompts: Awaited<ReturnType<typeof resolveScanPrompts>>;
+  policyConfig?: JsonObject;
   retryRecipe?: JsonObject;
 } & (
   | { mode: "standard"; deepScanConfiguration?: never }
@@ -1214,6 +1216,7 @@ export class CodexSecurity {
             inputs.repository,
           ...(knowledgeBase?.protectedRoots ?? []),
         ],
+        "local",
       );
       const workbench = this.#dependencies.runWorkbench ?? runWorkbench;
       const workbenchOptions: WorkbenchCommandOptions = {
@@ -1766,7 +1769,7 @@ export class CodexSecurity {
         onEvent: (event) => {
           throwIfPatchAborted(signal, repository);
           if (isThreadStarted(event)) tracker?.start(event.thread_id);
-          reportActivities(options, scanActivitiesFromEvent(event, repository));
+          reportActivities(options, event, repository);
         },
         onReconnect: reconnectObserver(options),
       });
@@ -1853,7 +1856,6 @@ export class CodexSecurity {
       this.#dependencies.hostedScan === undefined &&
       options.rubricPath !== undefined &&
       options.severityRubric === undefined &&
-      inputs.retryRecipe === undefined &&
       options.resumeScanId === undefined
     ) {
       await readSeverityRubricFile(
@@ -1870,11 +1872,13 @@ export class CodexSecurity {
       );
       await knowledgeBase.cleanup();
     }
-    const configuration = await mergedCodexConfig(
-      this.config,
-      configuredCodexHome(this.#dependencies.environment),
-      localScan ? "scan" : undefined,
-    );
+    const configuration =
+      inputs.policyConfig ??
+      (await mergedCodexConfig(
+        this.config,
+        configuredCodexHome(this.#dependencies.environment),
+        localScan ? "scan" : undefined,
+      ));
     if (localScan)
       scanApprovalPolicy(configuration, notifyObserver(options, "onWarning"));
     const model = scanModelConfiguration(configuration);
@@ -1885,7 +1889,7 @@ export class CodexSecurity {
     validateScanCostLimit(
       options.maxCostUsd,
       model.model,
-      scanPricingContext(configuration, this.#dependencies.environment),
+      scanPricingContext(resolved, this.#dependencies.environment),
     );
     const archiveDir =
       options.archiveExisting === true
@@ -1929,6 +1933,7 @@ export class CodexSecurity {
     repository: string,
     options: SecurityPolicyOptions = {},
   ): Promise<SecurityPolicyPreflight> {
+    options = snapshotPolicyOptions(options);
     this.#requireOpen();
     const target = await resolveSecurityPolicyTarget(
       repository,
@@ -1963,6 +1968,7 @@ export class CodexSecurity {
     repository: string,
     options: SecurityPolicyOptions = {},
   ): Promise<SecurityPolicyDraft> {
+    options = snapshotPolicyOptions(options);
     return await this.#trackOperation(
       () => this.#generatePolicy(repository, options),
       { command: "policy", repository, options, deferPersistence: "paths" },
@@ -2234,7 +2240,7 @@ export class CodexSecurity {
           signal.throwIfAborted();
           try {
             return parseSecurityPolicyStageResult(
-              JSON.parse(turn.finalResponse),
+              parseUniqueJson(turn.finalResponse),
             );
           } catch (error) {
             throw new CodexSecurityError(
@@ -2469,10 +2475,6 @@ export class CodexSecurity {
         approvalPolicy,
       } = session;
       const gitEnvironment = scanGitEnvironment(session, options.auth);
-      let git: InspectedExecutable = {
-        executable: null,
-        environment: gitEnvironment,
-      };
       const hosted = this.#dependencies.hostedScan !== undefined;
       session.toolRoots = [
         ...new Set([
@@ -2482,19 +2484,12 @@ export class CodexSecurity {
           requestedOutput ?? join(stateDirectory, "scans"),
         ]),
       ];
-      for (const root of session.toolRoots) {
-        git = await inspectTrustedExecutable("git", git.environment, root);
-        if (this.#dependencies.hostedScan !== undefined) {
-          // Match the hosted MCP launchers' PATH-based tool lookups.
-          for (const command of process.platform === "win32"
-            ? ["node"]
-            : ["dirname", "node"]) {
-            git.environment = (
-              await inspectTrustedExecutable(command, git.environment, root)
-            ).environment;
-          }
-        }
-      }
+      const git = await inspectTrustedExecutable(
+        "git",
+        gitEnvironment,
+        session.toolRoots,
+        hosted ? "hosted" : "local",
+      );
       checkOpen();
       // Markerless plugins require a Node lookup. Check the version and
       // collect every untrusted root before probing, and keep output intact.
@@ -4018,23 +4013,9 @@ export class CodexSecurity {
             "\nFinish in this turn. Wait for outstanding reviews and draft saves, then submit the full record_codex_security_scan_draft with complete:true, even with zero findings. Before returning, verify scan-manifest.json and findings.json exist and scan.complete is not false (omitted is valid). If a later save reopened the draft, review the new work and save again. Preserve unresolved items and leave blocked reviews incomplete.";
         if (excludePaths.length)
           prompt += `\nExclude these literal repository-relative paths and all their descendants from review: ${promptExclusions}. Exclusions take precedence over requested paths. Pass the same exclusions to every reviewer and worker. You may read excluded files as supporting context, but the affected operation must be in scope. Do not report findings located only in excluded paths. Inventory helpers apply the host-supplied exclusions automatically.`;
-        if (
-          standard &&
-          !isBedrockProvider(modelProvider) &&
-          authentication.method === "stored_credentials"
-        ) {
-          const fileStore =
-            resolveCodexProfile(effectiveConfig)[
-              "cli_auth_credentials_store"
-            ] === "file";
-          if (
-            session.nativeChatGptLogin ??
-            (!fileStore || authentication.credentialType !== "api_key")
-          ) {
-            prompt +=
-              "\nCall get_codex_security_daybreak_access once if the host provides it for a connected ChatGPT account. Skip the advisory for a known non-ChatGPT login or an unavailable tool. Report fresh granted programs. For fresh not_granted access, warn that protected results may not be displayable and link the enrollment URL or https://chatgpt.com/cyber. Otherwise continue silently.";
-          }
-        }
+        if (standard && session.requestAccountAdvisory)
+          prompt +=
+            "\nCall get_codex_security_daybreak_access once if the host provides it for a connected ChatGPT account. Skip the advisory for a known non-ChatGPT login or an unavailable tool. Report fresh granted programs. For fresh not_granted access, warn that protected results may not be displayable and link the enrollment URL or https://chatgpt.com/cyber. Otherwise continue silently.";
         if (
           process.platform === "win32" &&
           mode === "standard" &&
@@ -5468,6 +5449,18 @@ export class CodexSecurity {
       );
     }
     const profile = session.parentProfile ?? runtime.providerProfile;
+    // With no inherited directories the bundled SDK supplies its own tools.
+    // Native and pinned launches may have no tools to prepend. Keep their
+    // empty-search sentinel so a shell cannot search the checkout.
+    if (
+      sdkEnvironment["PATH"] === "/dev/null" &&
+      codexPathOverride === undefined &&
+      !profile &&
+      mode !== "deep" &&
+      searchPath(execution) === undefined &&
+      bundledCodexSdkEnvironment(resolveCodexCommand({}).command, {})["PATH"]
+    )
+      sdkEnvironment["PATH"] = "";
     const codexOptions: CodexOptions & { nativeProfile?: string } = {
       ...(codexPathOverride === undefined
         ? {}
@@ -5488,13 +5481,7 @@ export class CodexSecurity {
   }
 
   async #prepareSession(
-    {
-      protectedRoot,
-      protectedRoots = [protectedRoot],
-    }: {
-      protectedRoot: string;
-      protectedRoots?: readonly string[];
-    },
+    { protectedRoots, policyConfig }: LocalScanInputs,
     options: Pick<
       ScanOptions,
       | "auth"
@@ -5567,11 +5554,12 @@ export class CodexSecurity {
     try {
       const ambientHome = configuredCodexHome(environment);
       const requestedConfig = resolveCommandAuthConfig(
-        await mergedCodexConfig(
-          this.config,
-          ambientHome,
-          scanMode ? "scan" : undefined,
-        ),
+        policyConfig ??
+          (await mergedCodexConfig(
+            this.config,
+            ambientHome,
+            scanMode ? "scan" : undefined,
+          )),
         ambientHome,
       );
       const requested = resolveCodexProfile(requestedConfig);
@@ -5779,10 +5767,7 @@ export class CodexSecurity {
         sessionConfig,
         credentialPaths,
         modelProvider,
-        pricingContext: scanPricingContext(
-          effectiveConfig,
-          runtime.environment,
-        ),
+        pricingContext: scanPricingContext(resolvedConfig, runtime.environment),
         providerEnvKey,
         hostAuth,
         nativeProviderEnvironment:
@@ -5802,7 +5787,12 @@ export class CodexSecurity {
         apiKey,
         scanEnvironment: helperEnvironment,
         authentication,
-        nativeChatGptLogin,
+        requestAccountAdvisory:
+          !isBedrockProvider(modelProvider) &&
+          authentication.method === "stored_credentials" &&
+          (nativeChatGptLogin ??
+            (resolvedConfig["cli_auth_credentials_store"] !== "file" ||
+              authentication.credentialType !== "api_key")),
         approvalPolicy,
       };
     } catch (error) {
@@ -5873,12 +5863,13 @@ export class CodexSecurity {
   ): Promise<
     LocalScanInputs & { policyPaths: string[]; gitMetadataPaths: string[] }
   > {
-    policyCodexConfig(
-      await mergedCodexConfig(
-        this.config,
-        configuredCodexHome(this.#dependencies.environment),
-      ),
+    // Keep the profile we validate. A second read could select changed
+    // settings between policy validation and preview or runtime preparation.
+    const policyConfig = await mergedCodexConfig(
+      this.config,
+      configuredCodexHome(this.#dependencies.environment),
     );
+    requirePolicyConfigKeys(resolveCodexProfile(policyConfig));
     const sources = await inspectSecurityPolicySources(target, signal);
     const protectedRoots = [
       ...new Set([
@@ -5900,6 +5891,7 @@ export class CodexSecurity {
         protectedRoots,
       )),
       policyPaths: sources.policyPaths,
+      policyConfig,
       gitMetadataPaths: [
         ...new Set([...protectedRoots.slice(1), ...sources.gitMetadataPaths]),
       ],
@@ -6566,8 +6558,12 @@ function reconnectObserver(
 
 function reportActivities(
   options: Pick<ScanOptions, "onActivity" | "onObserverError">,
-  activities: readonly ScanActivity[],
+  event: Readonly<Record<string, unknown>>,
+  repository: string,
+  observed?: readonly ScanActivity[],
 ) {
+  if (!options.onActivity) return;
+  const activities = observed ?? scanActivitiesFromEvent(event, repository);
   for (const activity of activities)
     notifyObserver(options, "onActivity")(activity);
 }
@@ -6611,10 +6607,15 @@ export async function runScanEvents(
             }
           }
         }
-        const activities = options.activityObservations?.verifyDirectory
+        const observed = options.activityObservations?.verifyDirectory
           ? await options.activityObservations.primary(activityThreadId, event)
-          : scanActivitiesFromEvent(event, options.expectation.repository);
-        reportActivities(options, activities);
+          : undefined;
+        reportActivities(
+          options,
+          event,
+          options.expectation.repository,
+          observed,
+        );
         options.onProgressItem?.(event);
         const { onProgress } = options;
         if (onProgress || options.onWorkerStatus) {
@@ -7578,6 +7579,7 @@ function notifyObserver<Name extends ScanObserverName>(
   type Arguments = Parameters<NonNullable<(typeof options)[Name]>>;
   const observer = options[observerName] as
     ((...args: Arguments) => void | Promise<void>) | undefined;
+  if (observer == null) return () => {};
   const onObserverError = options.onObserverError;
   // The scan retains these values for later decisions, reports and results.
   const snapshot =
@@ -7591,7 +7593,7 @@ function notifyObserver<Name extends ScanObserverName>(
     observerName === "onTelemetry";
   return (...args: Arguments): void => {
     void Promise.resolve()
-      .then(() => observer?.(...(snapshot ? structuredClone(args) : args)))
+      .then(() => observer(...(snapshot ? structuredClone(args) : args)))
       .catch((error: unknown) => onObserverError?.(observerName, error))
       .catch(() => {});
   };
@@ -7784,6 +7786,26 @@ function filesystemPermissions(
     ] = "deny";
   }
   return filesystem;
+}
+
+function snapshotPolicyOptions(options: SecurityPolicyOptions) {
+  // Read the public properties once, including getters on a caller's prototype.
+  return {
+    auth: options.auth,
+    knowledgeBasePaths: options.knowledgeBasePaths?.slice(),
+    outputDir: options.outputDir,
+    maxCostUsd: options.maxCostUsd,
+    signal: options.signal,
+    path: options.path,
+    onAuthentication: options.onAuthentication,
+    onOutputDirReady: options.onOutputDirReady,
+    onCost: options.onCost,
+    onTelemetry: options.onTelemetry,
+    onWarning: options.onWarning,
+    onObserverError: options.onObserverError,
+    onStage: options.onStage,
+    answerQuestions: options.answerQuestions,
+  };
 }
 
 function rethrowPolicyOutputError(error: unknown): never {

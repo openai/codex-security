@@ -293,6 +293,11 @@ describe("project configuration input contract", () => {
       /latin1\.json.*UTF-8/,
     ],
     ["duplicate.yaml", "scan: {}\nscan: {}\n", "Map keys must be unique"],
+    [
+      "duplicate-alias.yaml",
+      "scan:\n  &k max_time_minutes: 1\n  *k : 2\n",
+      'Map keys must be unique: "max_time_minutes"',
+    ],
     ["stream.yaml", "scan: {}\n---\nscan: {}\n", "multiple documents"],
     ["invalid.ts", "{}", "must be a .yaml, .yml, or .json"],
     ["unknown.yaml", "scan:\n  workres: 2\n", "Unknown key workres"],

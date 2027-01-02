@@ -1,5 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
-import { access, realpath, stat } from "node:fs/promises";
+import { isUtf8 } from "node:buffer";
+import { access, lstat, realpath, stat } from "node:fs/promises";
 import {
   basename,
   delimiter,
@@ -96,14 +97,34 @@ export function searchEntries(path = "") {
   return [...new Set(entries)];
 }
 
+type ResolveAlias = (file: string) => Promise<string | null>;
+
+// A missing tool is fine. A lossy path could name a different executable.
+async function toolRealpath(file: string, resolveAlias?: ResolveAlias) {
+  if (!file.isWellFormed()) return null;
+  const bytes = await realpath(file, { encoding: "buffer" }).catch(
+    () => undefined,
+  );
+  if (bytes) return isUtf8(bytes) ? bytes.toString() : null;
+  // A checkout can supply the target of a dangling launcher link later.
+  if (
+    resolveAlias &&
+    (await lstat(file).catch(() => undefined))?.isSymbolicLink() &&
+    (await resolveAlias(file)) === null
+  )
+    return null;
+  return undefined;
+}
+
 export async function trustedDirectories(
   path: string | undefined,
   isProtected: (path: string) => boolean,
+  resolveAlias: ResolveAlias,
 ) {
-  const entries = new Set<string>();
+  const entries = new Map<string, string>();
   for (const entry of searchEntries(path)) {
-    const canonical = await realpath(entry).catch(() => null);
-    if (canonical === null || isProtected(canonical)) continue;
+    const canonical = await toolRealpath(entry);
+    if (!canonical || isProtected(canonical)) continue;
     // A directory containing the separator can be on PATH through a safe alias.
     // Keep that absolute spelling so joining the entries cannot split its name.
     const directory = canonical.includes(delimiter)
@@ -111,20 +132,26 @@ export async function trustedDirectories(
         ? entry
         : `${process.cwd()}${sep}${entry}`
       : canonical;
-    if (!directory.includes(delimiter) && !isProtected(directory))
-      entries.add(directory);
+    if (directory.includes(delimiter) || isProtected(directory)) continue;
+    if (directory !== canonical && (await resolveAlias(directory)) === null)
+      continue;
+    entries.set(directory, canonical);
   }
-  return [...entries];
+  return entries;
 }
 
 // Check every search directory, even after selecting an executable. A later
 // link into the checkout can still make the PATH inherited by children unsafe.
 export async function findExecutable(
   candidate: string,
-  entries: readonly string[],
+  entries: ReadonlyMap<string, string>,
   isProtected: (path: string) => boolean,
-  allows?: (path: string) => boolean,
-  alsoCheck: readonly string[] = [],
+  resolveAlias: ResolveAlias,
+  options: {
+    allows?: (path: string) => boolean;
+    launcher?: "local" | "hosted";
+    campaign?: boolean;
+  } = {},
 ) {
   const pathLike = candidate.includes("/") || candidate.includes("\\");
   // execFile cannot launch batch files, but their symlink targets still affect PATH trust.
@@ -138,10 +165,20 @@ export async function findExecutable(
         ? [extname(candidate) === "" ? ".exe" : ""]
         : [".exe", ".com", ".bat", ".cmd", ""];
   const primary = suffixes.map((suffix) => candidate + suffix);
-  const names = [...primary, ...alsoCheck];
+  const { allows, launcher, campaign } = options;
+  const names = [...primary];
+  if (launcher) {
+    for (const suffix of suffixes) names.push("node" + suffix);
+    if (launcher === "hosted" && !windows) names.push("dirname");
+  }
+  if (campaign && windows && candidate === "git") {
+    if (!launcher) names.push("node.exe");
+    names.push("rg.exe", "rg.com");
+  }
   let executable: string | null = null;
-  const safe = new Set(entries);
-  for (const entry of pathLike ? [""] : entries) {
+  const safe = new Set(entries.keys());
+  for (const entry of pathLike ? [""] : entries.keys()) {
+    let selected: string | undefined;
     // PATH lookup traverses links before "..". join() would collapse it first.
     const prefix = entry && !entry.endsWith(sep) ? entry + sep : entry;
     for (const name of names) {
@@ -151,16 +188,30 @@ export async function findExecutable(
         safe.delete(entry);
         continue;
       }
-      const canonical = await realpath(file).catch(() => null);
-      if (!canonical) continue;
-      if (
+      const canonical = await toolRealpath(
+        file,
+        allows ? undefined : resolveAlias,
+      );
+      if (canonical === undefined) continue;
+      const parent = pathLike ? await toolRealpath(dirname(file)) : undefined;
+      if (pathLike && !parent) continue;
+      const invocation = parent ? join(parent, basename(file)) : file;
+      const unsafe =
+        canonical === null ||
         isProtected(canonical) ||
-        (blocked && allows?.(canonical) === false)
-      ) {
-        safe.delete(entry);
-        continue;
+        (blocked && allows?.(canonical) === false);
+      const unsafeAlias =
+        !allows &&
+        invocation !== canonical &&
+        (await resolveAlias(invocation)) === null;
+      if (unsafe || unsafeAlias) {
+        if (parent) {
+          for (const [alias, target] of entries)
+            if (target === parent) safe.delete(alias);
+        } else safe.delete(entry);
+        if (unsafe || !pathLike) continue;
       }
-      if (executable || !primary.includes(name)) continue;
+      if (selected || executable || !primary.includes(name)) continue;
       if (
         windows &&
         (!/\.(exe|com)$/iu.test(name) || /\.(bat|cmd)$/iu.test(canonical))
@@ -170,17 +221,22 @@ export async function findExecutable(
         await access(canonical, windows ? constants.F_OK : constants.X_OK);
         if (!(await stat(canonical)).isFile()) continue;
         // Preserve virtualenv launchers unless the alias is inside a checkout.
-        const invocation = pathLike
-          ? join(await realpath(dirname(file)), basename(file))
-          : file;
-        executable =
-          pathLike && (blocked || isProtected(file) || isProtected(invocation))
+        selected =
+          pathLike &&
+          (blocked ||
+            unsafeAlias ||
+            isProtected(file) ||
+            isProtected(invocation))
             ? canonical
             : invocation;
       } catch {
         continue;
       }
     }
+    // Hosted helpers use PATH, so all sibling names must pass before
+    // selecting Git. Local launches can pin a trusted executable directly.
+    if (selected && (launcher !== "hosted" || safe.has(entry)))
+      executable = selected;
   }
   return { executable, path: [...safe].join(delimiter) };
 }

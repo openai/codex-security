@@ -1100,17 +1100,14 @@ export async function codexSecurityHasStoredFileCredentials(
   return true;
 }
 
-export function requirePrivateCredentialFile(
-  metadata: Pick<Stats, "mode" | "uid">,
-  path: string,
-  effectiveUid = process.geteuid?.(),
-): void {
+function requirePrivateCredentialFile(metadata: Stats, path: string): void {
   if (process.platform === "win32") return;
   if ((metadata.mode & 0o077) !== 0) {
     throw new OutputDirectoryError(
       `Codex Security stored authentication must not be accessible to other users: ${path}`,
     );
   }
+  const effectiveUid = process.geteuid?.();
   if (effectiveUid !== undefined && metadata.uid !== effectiveUid) {
     throw new OutputDirectoryError(
       `Codex Security stored authentication must be owned by the current user: ${path}`,
@@ -1247,7 +1244,7 @@ export async function preparePersistentOutputRoot(
 ): Promise<string> {
   requireModelSafeOutputDir(stateDirectory);
   await mkdir(stateDirectory, { recursive: true, mode: 0o700 });
-  let root = await realpath(stateDirectory);
+  let root = await realOutputPath(stateDirectory);
   for (const directory of [category, safePrefix(repositoryName)]) {
     root = join(root, directory);
     await mkdir(root, { recursive: true, mode: 0o700 });
@@ -1566,6 +1563,8 @@ export async function resolveScanOutputPath(
   validateTraversalLink?: (path: string) => void,
 ): Promise<string> {
   try {
+    if (!outputDirectory.isWellFormed())
+      throw invalidOutputPath(outputDirectory);
     const requested = resolveInputPath(outputDirectory);
     // Inspect links before collapsing a missing parent followed by "..".
     if (requested.split(sep).includes(".."))
@@ -1613,7 +1612,10 @@ export async function validateOutputDir(
     }
 
     const parent = await nearestOutputParent(path);
-    const canonical = resolve(await realpath(parent), relative(parent, path));
+    const canonical = resolve(
+      await realOutputPath(parent),
+      relative(parent, path),
+    );
     requireModelSafeOutputDir(canonical);
     await requireSecureOutputAncestry(canonical);
     return canonical;
@@ -1670,11 +1672,16 @@ export async function validateDirectoryLinks(
       if (protectFile && basename(directory) === "..")
         validateLocation(await realToolPath(dirname(directory)));
       if ((await lstat(directory).catch(nullIfMissingFile))?.isSymbolicLink()) {
-        const parent = await realpath(
+        const parent = await realOutputPath(
           await resolveParentTraversal(dirname(directory)),
         );
         validateLocation(join(parent, basename(directory)));
-        directories.push(resolveTargetPath(await readlink(directory), parent));
+        directories.push(
+          resolveTargetPath(
+            await readPathUtf8(directory, invalidOutputPath, readlink),
+            parent,
+          ),
+        );
       }
       directory = dirname(directory);
     }
@@ -1855,6 +1862,7 @@ export function requireModelSafeOutputDir(path: string): void {
 export async function canonicalizeModelSafePath(
   input: string,
 ): Promise<string> {
+  if (!input.isWellFormed()) throw invalidOutputPath(input);
   const path = resolve(expandHome(input));
   requireModelSafeOutputDir(path);
   const canonical = await canonicalConfigPath(path);
@@ -2007,7 +2015,7 @@ async function prepareOutputDirectory(
   );
   if (path === null) {
     requireModelSafeOutputDir(temporaryRoot);
-    const canonicalRoot = await realpath(temporaryRoot);
+    const canonicalRoot = await realOutputPath(temporaryRoot);
     requireModelSafeOutputDir(canonicalRoot);
     validateLocation?.(canonicalRoot);
     const prefix = `codex-security-${safePrefix(repositoryName)}`;
@@ -2097,7 +2105,7 @@ export async function validatePreparedOutputDir(
 
 async function checkedOutputPath(path: string): Promise<string> {
   await requireSecureOutputAncestry(path);
-  const canonical = await realpath(path);
+  const canonical = await realOutputPath(path);
   if (canonical !== path) await requireSecureOutputAncestry(canonical);
   return canonical;
 }
@@ -2613,11 +2621,15 @@ export async function resolvePluginSource(
       return { root: await bundledPluginRoot() };
     }
 
+    if (!pluginPath.isWellFormed())
+      throw new PluginBootstrapError(
+        "The selected plugin path is not valid UTF-8.",
+      );
     const path = resolve(expandHome(pluginPath));
     const metadata = await lstat(path).catch(() => null);
     if (metadata?.isFile() && extname(path).toLowerCase() === ".zip") {
       const digest = pinZip ? createHash("sha256") : undefined;
-      const archive = digest ? await realpath(path) : path;
+      const archive = digest ? await realToolPath(path) : path;
       const root = await extractValidatedPluginZip(
         archive,
         join(workspace, "extracted-plugin"),
@@ -2750,7 +2762,7 @@ export async function createMarketplace(
 ): Promise<string> {
   try {
     throwIfAborted(signal);
-    const root = await realpath(pluginRoot);
+    const root = await realToolPath(pluginRoot);
     const marketplace = join(codexHome, "sdk-marketplace");
     const pluginDestination = join(marketplace, "plugins", PLUGIN_NAME);
     await copyPluginTree(root, pluginDestination, signal);
@@ -2827,7 +2839,10 @@ export async function sdkNodeSearchPath(
     { PATH: fallback },
     roots,
   );
-  return inspected.environment["PATH"] ?? "";
+  // The launcher appends only nonempty fallback lists. /dev/null is
+  // needed only in PATH itself to prevent current-directory searches.
+  const path = inspected.environment["PATH"];
+  return path === "/dev/null" ? "" : (path ?? "");
 }
 
 async function pluginRuntimeProjection(
@@ -2918,13 +2933,11 @@ export function resolveCodexCommand(
   return { command: resolveBundledCodexExecutable() };
 }
 
-// A symlink may target raw POSIX bytes. Decoding them lossily can select a
-// different executable with a literal replacement character in its name.
-export async function realToolPath(path: string): Promise<string> {
-  const bytes = await realpath(path, { encoding: "buffer" });
-  if (!isUtf8(bytes))
-    throw new ConfigurationError("The selected tool path is not valid UTF-8.");
-  return bytes.toString();
+export function realToolPath(path: string): Promise<string> {
+  return readPathUtf8(
+    path,
+    () => new ConfigurationError("The selected tool path is not valid UTF-8."),
+  );
 }
 
 export async function codexExecutableReadPaths(
@@ -2966,7 +2979,7 @@ export async function bootstrapPlugin(
     signal?: AbortSignal;
   } = {},
 ): Promise<PluginInstall> {
-  const root = await realpath(pluginRoot);
+  const root = await realToolPath(pluginRoot);
   const { name, version } = await pluginMetadata(root);
   const projection = await pluginRuntimeProjection(root, options.signal).catch(
     (error: unknown) => {
@@ -3360,10 +3373,10 @@ function pluginContentsMatch(
       if (checkMode && (mode & 0o111) !== (installed.mode & 0o111))
         return false;
       const [selected, actual] = await Promise.all([
-        fromSource ? readFile(source, { signal }) : projected!.contents,
+        projected?.contents ?? readFile(source, { signal }),
         readFile(destination, { signal }),
       ]);
-      return (projected?.contents ?? selected).equals(actual);
+      return selected.equals(actual);
     }
     if ((metadata && !metadata.isDirectory()) || !installed.isDirectory())
       return false;
@@ -3879,8 +3892,9 @@ async function discoverPluginRoot(root: string): Promise<string> {
 }
 
 async function validatePluginRoot(root: string): Promise<string> {
-  await pluginMetadata(root);
-  return await realpath(root);
+  const path = await realToolPath(root);
+  await pluginMetadata(path);
+  return path;
 }
 
 export async function copyPluginTree(

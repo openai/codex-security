@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { windowsSandbox } from "./windows-sandbox.js";
+import { isUtf8 } from "node:buffer";
 import { lfsSnapshot, worktreeConfig } from "./git-worktree.js";
 import { DEFAULT_REVIEW_RUNS, reviewRunsOption } from "./severity-review.js";
 import { resolvedTargetSchema } from "./target-schema.js";
@@ -89,7 +90,6 @@ import {
   mkdtemp,
   open,
   readFile,
-  readdir,
   readlink,
   realpath,
   rm,
@@ -294,6 +294,7 @@ import { runHostedScanProtocol } from "./hosted-scan-protocol.js";
 import { runHostedRemediationProtocol } from "./hosted-remediation-protocol.js";
 import { patchRunCommands } from "./multi-pass/steps-cli.js";
 import {
+  filesMatchPatchStatus,
   hasValidationAssessment,
   parseFindingVerifications,
   parsePatchEntries,
@@ -584,6 +585,8 @@ import {
   resolveTargetPath,
   nullIfMissingFile,
   pathAncestors,
+  readTargetDirectory,
+  targetNameBytes,
   requireCleanSubmodules,
   enclosingGitWorktreeRoot,
   enclosingGitWorktreeRoots,
@@ -793,6 +796,9 @@ const SHOW_COST_OPTION = optInFlag(
   "Show the estimated cost in USD when available. Setting a cost limit enables this option.",
 );
 const EXECUTION_FLAGS = new Set([
+  "--patch",
+  "--archive-existing",
+  "--validate",
   "--dry-run",
   "--mock",
   "--external-sandbox",
@@ -2056,6 +2062,7 @@ interface CliDependencies {
     repository: string,
     options?: {
       trim?: boolean;
+      exactPatchPaths?: boolean;
       environment?: NodeJS.ProcessEnv;
       input?: string;
       lfsOptions?: readonly string[];
@@ -2126,13 +2133,18 @@ export const runRepositoryCommand: CliDependencies["runRepositoryCommand"] =
       // Private indexes can compare LFS pointers even without checkout config.
       if (options?.lfsOptions) prefix.push(...options.lfsOptions);
     }
-    const result = execFile(executable.executable, [...prefix, ...args], child);
+    const result = execFile(executable.executable, [...prefix, ...args], {
+      ...child,
+      encoding: options?.exactPatchPaths ? "buffer" : "utf8",
+    });
     if (options?.input !== undefined) {
       result.child.stdin?.on("error", () => {});
       result.child.stdin?.end(options.input);
     }
     const { stdout } = await result;
-    return options?.trim === false ? stdout : stdout.trim();
+    const output =
+      typeof stdout === "string" ? stdout : decodePatchPaths(stdout);
+    return options?.trim === false ? output : output.trim();
   };
 
 /** @internal Verify the checkout using the same Git as patch commands. */
@@ -3813,7 +3825,7 @@ export async function main(
   const literalArgs = separator < 0 ? [] : argv.slice(separator + 1);
   if (separator >= 0) argv = argv.slice(0, separator);
   // Keep the bare boolean form from consuming the repository positional.
-  let validationProviderOverride: string | undefined;
+  const validationProviders = new Map<string, string>();
   argv = argv.map((argument) => {
     if (
       !argument.startsWith("--validate=") ||
@@ -3821,9 +3833,11 @@ export async function main(
       argument === "--validate=false"
     )
       return argument;
-    validationProviderOverride = argument.slice("--validate=".length);
+    const name = argument.slice("--validate=".length);
+    validationProviders.set(name.trim().toLowerCase(), name);
     return "--validate";
   });
+  const [validationProviderOverride] = validationProviders.values();
   const inspection = argv.some((arg) => INSPECTION_FLAGS.includes(arg));
   const actionFlags = argv.filter(
     (arg) => arg === "--mcp" || arg === "--update",
@@ -7063,17 +7077,17 @@ export async function main(
         outputDir:
           "New or empty artifact directory outside the enclosing Git worktree (default: Codex Security state; CODEX_SECURITY_STATE_DIR).",
         archiveExisting: ARCHIVE_EXISTING_OPTION.describe(
-          "Archive existing results in the output directory set by --output-dir or configuration.",
+          "Archive existing results in the output directory set by --output-dir or configuration. Use --archive-existing=false to disable.",
         ),
         ...RUNTIME_OPTION_SCHEMAS,
         failOnSeverity: FailureSeveritySchema.optional().describe(
           "Exit 1 if findings at or above LEVEL remain after optional patching.",
         ),
         patch: optInFlag(
-          `Patch and verify findings after a scan without a cost limit. Unless a model is set, prefer ${PREFERRED_PATCH_MODEL} when compatible.`,
+          `Patch and verify findings after a scan without a cost limit. Use --patch=false to disable. Unless a model is set, prefer ${PREFERRED_PATCH_MODEL} when compatible.`,
         ),
         validate: optInFlag(
-          "Validate after sealing the scan. Uses the configured provider, or the existing Codex validator. --validate=NAME overrides the provider.",
+          "Validate after sealing the scan. Uses the configured provider, or the existing Codex validator. --validate=NAME overrides the provider. Use --validate=false to disable.",
         ),
         patchSeverity: FailureSeveritySchema.optional().describe(
           "Patch threshold (default: low); requires --patch. Interactive runs can select findings.",
@@ -9418,7 +9432,7 @@ export async function main(
             patchBase,
             dependencies,
             diffOptions,
-            suppliedScope,
+            { paths: suppliedScope },
           ).catch(comparisonFailed);
           patchResult = {
             ...(selected ? patchResult : { repository }),
@@ -10177,6 +10191,8 @@ export async function main(
         return "--filter-output must select path for init.";
     }
     if (command === "scan" && !inspection) {
+      if (validationProviders.size > 1)
+        return "Conflicting values for --validate.";
       if (frameworkFlags.filters.length) {
         return "--filter-output is not supported for scan results.";
       }
@@ -12146,23 +12162,30 @@ async function capturePatchChanges(
   base: string | Map<string, string>,
   dependencies: CliDependencies,
   diffOptions: readonly string[],
-  paths?: readonly string[],
+  options: {
+    paths?: readonly string[];
+    finalTree?: string;
+    verify?: boolean;
+  } = {},
 ): Promise<{ files: string[]; git?: { base: string; head: string } }> {
   if (base instanceof Map) {
     const head = await snapshotPatchDirectory(repository);
-    const files = [...new Set([...base.keys(), ...head.keys()])]
-      .filter((path) => base.get(path) !== head.get(path))
-      .sort();
-    return { files };
+    const files: string[] = [];
+    for (const [path, value] of base)
+      if (head.get(path) !== value) files.push(path);
+    for (const path of head.keys()) if (!base.has(path)) files.push(path);
+    return { files: files.sort() };
   }
-  const head = await snapshotPatchTree(repository, dependencies);
+  const head =
+    options.finalTree ?? (await snapshotPatchTree(repository, dependencies));
   const files = await patchTreePaths(
     repository,
     dependencies,
     base,
     head,
     diffOptions,
-    paths,
+    options.paths,
+    options.verify,
   );
   return { files, git: { base, head } };
 }
@@ -12174,6 +12197,7 @@ async function patchTreePaths(
   head: string,
   diffOptions: readonly string[] = ["--no-renames"],
   paths: readonly string[] = [],
+  exactPatchPaths = false,
 ) {
   const output = await dependencies.runRepositoryCommand(
     "git",
@@ -12189,7 +12213,7 @@ async function patchTreePaths(
       ...paths,
     ],
     repository,
-    { trim: false },
+    { trim: false, exactPatchPaths },
   );
   return output.split("\0").filter(Boolean);
 }
@@ -12217,6 +12241,15 @@ async function snapshotPatchState(
   return snapshotPatchTree(repository, dependencies);
 }
 
+// A raw filename can decode to the name of an unrelated, untouched file.
+function decodePatchPaths(bytes: Buffer): string {
+  if (!isUtf8(bytes))
+    throw new CodexSecurityError(
+      "Cannot verify patch paths with invalid UTF-8. Review the working tree before retrying.",
+    );
+  return bytes.toString("utf8");
+}
+
 async function fileSha256(path: string): Promise<string> {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path) as AsyncIterable<Buffer>) {
@@ -12231,16 +12264,20 @@ async function snapshotPatchDirectory(
 ): Promise<Map<string, string>> {
   const files = new Map<string, string>();
   const visit = async (directory: string): Promise<void> => {
-    for (const entry of await readdir(join(repository, directory), {
-      withFileTypes: true,
-    })) {
-      if (entry.name === ".git" || entry.name === ".svn") continue;
-      const path = directory ? `${directory}/${entry.name}` : entry.name;
+    for (const entry of await readTargetDirectory(
+      join(repository, directory),
+    )) {
+      const name = decodePatchPaths(targetNameBytes(entry.name));
+      if (name === ".git" || name === ".svn") continue;
+      const path = directory ? `${directory}/${name}` : name;
       const absolute = join(repository, path);
       if (entry.isDirectory()) {
         await visit(path);
       } else if (entry.isSymbolicLink()) {
-        files.set(path, `link:${await readlink(absolute)}`);
+        files.set(
+          path,
+          `link:${await readlink(absolute, { encoding: "hex" })}`,
+        );
       } else if (entry.isFile()) {
         const digest = await fileSha256(absolute);
         files.set(path, `${(await lstat(absolute)).mode & 0o111}:${digest}`);
@@ -12811,17 +12848,18 @@ async function runFindingPatches(
   const reviewed: {
     finding: Finding;
     patch: FindingPatch;
-    base: PatchBase;
+    base: string | [string, string | undefined][];
     tree?: string;
     paths: Set<string>;
     overlap: boolean;
   }[] = [];
-  async function localChanges(base: PatchBase) {
+  async function localChanges(base: PatchBase, finalTree?: string) {
     const { files } = await capturePatchChanges(
       repository,
       base,
       dependencies,
       ["--relative", "--no-renames"],
+      { finalTree, verify: true },
     );
     return new Set(files.map((file) => resolve(repository, file)));
   }
@@ -12944,12 +12982,17 @@ async function runFindingPatches(
     }
 
     let verified = new Set<string>();
-    if (patch.status === "no_change" && changed) {
-      patch = failed("The patch reported no change, but files changed.");
+    if (patch.status === "no_change") {
+      if (changed)
+        patch = failed("The patch reported no change, but files changed.");
+      else if (!filesMatchPatchStatus(patch.status, patch.files))
+        patch = failed(
+          "The patch reported no change but listed changed files.",
+        );
     } else if (patch.status === "verified") {
       if (!changed) {
         patch = failed("No patch was applied; 0 files changed.");
-      } else if (patch.files.length === 0) {
+      } else if (!filesMatchPatchStatus(patch.status, patch.files)) {
         patch = failed(
           "The verified patch did not identify any changed files.",
         );
@@ -12994,7 +13037,14 @@ async function runFindingPatches(
     reviewed.push({
       finding,
       patch,
-      base,
+      // Directory snapshots need only the original values of verified paths.
+      base:
+        typeof base === "string"
+          ? base
+          : Array.from(verified, (file) => {
+              const path = relative(repository, file).replaceAll(sep, "/");
+              return [path, base.get(path)];
+            }),
       tree: changes instanceof Set ? undefined : changes.after,
       paths: verified,
       overlap: false,
@@ -13026,13 +13076,24 @@ async function runFindingPatches(
 
   async function finishBatch() {
     // A second verified turn can restore an earlier file while changing others.
+    let tree: string | undefined;
+    let directory: Map<string, string> | undefined;
     for (const { patch, base, paths, overlap } of reviewed) {
       if (!overlap || patch.status !== "verified") continue;
-      const remaining =
-        publication && typeof base === "string"
+      let restored: boolean;
+      if (typeof base === "string") {
+        const remaining = publication
           ? await publication.diff(base, publication.tree)
-          : await localChanges(base);
-      if (!paths.isSubsetOf(remaining))
+          : await localChanges(
+              base,
+              (tree ??= await snapshotPatchTree(repository, dependencies)),
+            );
+        restored = !paths.isSubsetOf(remaining);
+      } else {
+        const head = (directory ??= await snapshotPatchDirectory(repository));
+        restored = base.some(([path, before]) => head.get(path) === before);
+      }
+      if (restored)
         invalidatePatch(
           patch,
           "A verified file was restored to its pre-patch state.",
@@ -14160,6 +14221,9 @@ async function runSkill(
   let overrides = options.skillOverrides
     ? structuredClone(options.skillOverrides)
     : skillOverrides(configuration);
+  // Reuse an automatic model selection on subsequent patch and verification turns.
+  if (configuration.model !== undefined)
+    overrides["model"] ??= configuration.model;
   Object.assign(overrides, options.scanOverrides);
   const { model, reasoningEffort } = scanModelConfiguration(
     await mergedCodexConfig({ codexOverrides: overrides }),
@@ -14347,9 +14411,9 @@ async function runSkill(
         configure(`daybreak=${inlineToml(overrides["daybreak"])}`);
       for (const [key, value] of Object.entries(options.daybreakFeatures ?? {}))
         configure(`features.${key}=${inlineToml(value)}`);
-      for (const value of configuration.codex)
-        if (value.startsWith("analytics.") || value.startsWith("analytics="))
-          configure(value);
+      const analytics = overrides["analytics"];
+      if (isJsonObject(analytics) && analytics["enabled"] !== undefined)
+        configure(`analytics.enabled=${inlineToml(analytics["enabled"])}`);
       if (options.otel !== undefined)
         configure(`otel=${inlineToml(options.otel)}`);
       if (provider !== undefined)
@@ -15679,7 +15743,7 @@ async function executeScan(
         showCost,
         model: effectiveModel,
         pricingContext: scanPricingContext(
-          effectiveConfiguration,
+          resolvedConfiguration,
           dependencies.environment,
         ),
         ...(arguments_.maxCostUsd === undefined
@@ -16721,21 +16785,20 @@ async function executeScan(
       patchStatus = await runFindingPatches(
         selected,
         patches,
-        {
-          codex: [
-            ...(explicitScanModel || implicitDaybreak
-              ? [`model=${quoteTomlString(effectiveModel.model)}`]
-              : []),
-            `model_reasoning_effort=${quoteTomlString(effectiveModel.reasoningEffort)}`,
-            `daybreak=${inlineToml(resolvedConfiguration["daybreak"] ?? false)}`,
-            ...(isJsonObject(analytics) && analytics["enabled"] !== undefined
-              ? [`analytics.enabled=${JSON.stringify(analytics["enabled"])}`]
-              : []),
-          ],
-        },
+        { codex: [] },
         errorOutput,
         snapshots.dependencies,
         {
+          skillOverrides: {
+            ...(explicitScanModel || implicitDaybreak
+              ? { model: effectiveModel.model }
+              : {}),
+            model_reasoning_effort: effectiveModel.reasoningEffort,
+            daybreak: resolvedConfiguration["daybreak"] ?? false,
+            ...(isJsonObject(analytics) && analytics["enabled"] !== undefined
+              ? { analytics: { enabled: analytics["enabled"] } }
+              : {}),
+          },
           ...providerOptions,
           scanOverrides,
           requestMetadata: codexSecurityRequestContext(resolvedConfiguration, {
@@ -17716,16 +17779,21 @@ function parseCodexOverrideValues(
     ) {
       throw new CodexSecurityError("Invalid --codex key");
     }
-    let parsed: unknown;
+    let document;
     try {
-      parsed = parseToml(`value = ${literal}`, {
+      document = parseToml(`value = ${literal}`, {
         integersAsBigInt: "asNeeded",
-      })["value"];
+      });
     } catch {
       throw new CodexSecurityError(
         "Invalid --codex TOML value. Preserve string quotes in the shell, for example: --codex \"model_reasoning_effort='high'\".",
       );
     }
+    if (Object.keys(document).length !== 1)
+      throw new CodexSecurityError(
+        "Use a separate --codex flag for each KEY=VALUE.",
+      );
+    const parsed = document["value"];
     if (!isJsonSetting(parsed))
       throw new CodexSecurityError("--codex values must be JSON-compatible.");
     let cursor = result;

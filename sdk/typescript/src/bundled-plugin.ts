@@ -6,15 +6,17 @@ import type { InvestigationHelpers } from "./validation/investigation-session.js
 import { PluginBootstrapError } from "./errors.js";
 
 export function bundledPluginCandidates(moduleUrl: string): string[] {
-  // The MCP build replaces import.meta.url with the loader's __filename.
-  if (isAbsolute(moduleUrl)) {
-    const directory = dirname(moduleUrl);
-    return ["server.mjs", "helpers.mjs"].includes(basename(moduleUrl)) &&
-      basename(directory) === "mcp"
-      ? [dirname(directory)]
-      : [];
-  }
-  const moduleDirectory = dirname(fileURLToPath(moduleUrl));
+  // The MCP loader supplies __filename. ESM adapters use a file URL for
+  // the same entrypoint, including when a tool alias needs a bundled helper.
+  const absolute = isAbsolute(moduleUrl);
+  const modulePath = absolute ? moduleUrl : fileURLToPath(moduleUrl);
+  const moduleDirectory = dirname(modulePath);
+  if (
+    basename(moduleDirectory) === "mcp" &&
+    ["server.mjs", "helpers.mjs"].includes(basename(modulePath))
+  )
+    return [dirname(moduleDirectory)];
+  if (absolute) return [];
   return [
     resolve(moduleDirectory, "_bundled_plugin"),
     resolve(moduleDirectory, "../_bundled_plugin"),
