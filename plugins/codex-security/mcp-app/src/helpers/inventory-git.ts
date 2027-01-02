@@ -374,7 +374,8 @@ function scriptPathDirectory(
   // Keep safe neighbors in their original PATH position. env and the kernel
   // then handle lookup, argument splitting and missing interpreters normally.
   let copy: string | undefined;
-  for (const path of [tmpdir(), "/tmp"]) {
+  // Patch workers can usually write to /tmp, but not to /var/tmp.
+  for (const path of [tmpdir(), "/tmp", "/var/tmp"]) {
     try {
       const parent = canonical(path);
       if (!parent.includes(delimiter) && !isProtected(parent)) {
