@@ -38,17 +38,28 @@ function registryTarball(url: unknown, pin: PackagePin) {
 // Old npm lockfiles can hold a registry tarball URL where the version
 // belongs. npm reads the release from the file name.
 function tarballRelease(key: string, url: unknown) {
-  if (typeof url !== "string" || !/^https?:\/\/[^?#]+\.tgz$/u.test(url)) return;
+  if (typeof url !== "string" || !/^https?:\/\/[^?#]+$/u.test(url)) return;
   const parsed = URL.parse(url);
   if (!parsed) return;
   // An alias uses the published name before /-/, including an encoded scope.
   parsed.pathname = parsed.pathname
     .replaceAll("%40", "@")
-    .replace(/(\/@[^/%]+)%2f(?=[^/]+\/-\/)/iu, "$1/");
+    .replace(/\/@[^/]+(?=\/(?:-|%2d)\/)/iu, (name) =>
+      name.replace(/%2f/iu, "/"),
+    );
+  // Decode only to infer a candidate. The registry check below must still
+  // verify the original escapes, separators and any directory after /-/.
+  let path: string;
+  try {
+    path = decodeURI(parsed.pathname);
+  } catch {
+    return;
+  }
+  if (!path.endsWith(".tgz")) return;
   const name =
-    /\/((?:@[^/]+\/)?[^/]+)\/-\/[^/]+$/u.exec(parsed.pathname)?.[1] ?? key;
+    /\/((?:@[^/]+\/)?[^/]+)\/-\/(?:[^/]+\/)?[^/]+$/u.exec(path)?.[1] ?? key;
   const prefix = posix.basename(name) + "-";
-  const file = posix.basename(parsed.pathname, ".tgz");
+  const file = posix.basename(path, ".tgz");
   if (!file.startsWith(prefix)) return;
   const release = {
     ecosystem: "npm" as const,

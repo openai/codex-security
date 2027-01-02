@@ -85,6 +85,15 @@ test("npm v1 reads a release from a registry tarball URL in the version", () => 
       scoped: {
         version: "https://example.org/@lib/%2e/parser/-/parser-1.0.0.tgz",
       },
+      repeated: {
+        version: "https://example.org/@lib/tool/-/@lib/tool-1.2.3.tgz",
+      },
+      conflicting: {
+        version: "https://example.org/@lib/tool/-/@fork/tool-1.2.4.tgz",
+      },
+      malformed: {
+        version: "https://example.org/%%34%30lib/tool/-/tool-1.2.5.tgz",
+      },
       ambiguous: {
         version: "https://example.org/@fork//codec/-/codec-1.0.0.tgz",
       },
@@ -102,7 +111,28 @@ test("npm v1 reads a release from a registry tarball URL in the version", () => 
     { ecosystem: "npm", name: "@lib/fetch", version: "2.6.7" },
     { ecosystem: "npm", name: "@lib/mirror", version: "1.2.3" },
     { ecosystem: "npm", name: "@lib/parser", version: "1.0.0" },
+    { ecosystem: "npm", name: "@lib/tool", version: "1.2.3" },
   ]);
+});
+
+test("npm v1 uses the same registry layouts as resolved tarballs", () => {
+  const parse = lockfileParser("package-lock.json")!;
+  for (const [name, path] of [
+    ["mod", "%6Dod/-/%6Dod-1.2.3.tgz"],
+    ["mod", "mod/-/mod-1.%32.3.tgz"],
+    ["@scope/mod", "%40scope%2Fmod/-/1.2.3/mod-1.2.3.tgz"],
+    ["@scope/mod", "@scope/mod/-/1.2.4/mod-1.2.3.tgz"],
+    ["mod", "mod/%252D/mod-1.2.3.tgz"],
+  ] as const) {
+    const url = "https://example.org/" + path;
+    const legacy = { dependencies: { alias: { version: url } } };
+    const packages = {
+      "node_modules/alias": { name, version: "1.2.3", resolved: url },
+    };
+    expect(parse(JSON.stringify(legacy)), path).toEqual(
+      parse(JSON.stringify({ packages })),
+    );
+  }
 });
 
 test.each(["package-lock.json", "npm-shrinkwrap.json"])(
