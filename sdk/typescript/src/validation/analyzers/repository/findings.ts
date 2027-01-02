@@ -125,12 +125,6 @@ type CheckOptions = Pick<DependencyAgentRequest, "directory" | "signal"> & {
   runAgent(request: DependencyAgentRequest): Promise<string>;
 };
 
-/** Git lists files under their real directory, but a caller can name a link to it. */
-async function resolveParent(path: string) {
-  const parent = dirname(path);
-  return join(await realpath(parent).catch(() => parent), basename(path));
-}
-
 export async function checkFindings(
   options: CheckOptions,
 ): Promise<FirstPartyReport> {
@@ -179,14 +173,19 @@ export async function checkFindings(
         await import("./finding-stacks.js")
       ).prepareFindingStacks(stackInput, signal, directory, artifacts)
     : undefined;
+  // Git lists inputs under their physical directories, even through aliases.
+  await Promise.all(
+    Array.from(artifacts, async (path) => {
+      const parent = await realpath(dirname(path)).catch(() => undefined);
+      if (parent) artifacts.add(join(parent, basename(path)));
+    }),
+  );
   const source = createFindingSourceCheck(
     directory,
     sourceRoot,
     target.sha,
     signal,
-    artifacts.union(
-      new Set(await Promise.all([...artifacts].map(resolveParent))),
-    ),
+    artifacts,
   );
   const changedBefore = await source.changed();
   const extra = stacks || context || knowledgeBasePath;

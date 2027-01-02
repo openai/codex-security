@@ -390,16 +390,16 @@ export async function readStackCaptures(
   const directory = selected?.isDirectory() ? input : undefined;
   const paths = directory
     ? (await readdir(directory))
-        .filter((name) => name.endsWith(".json") && !reservedNames.has(name))
+        .filter((name) => name.endsWith(".json"))
         .sort()
         .map((name) => join(directory, name))
     : await explicitFiles(input, signal, selected?.isFile());
-  if (!paths.length)
-    throw new Error("No stack capture files matched the input.");
   const captures: StackCapture[] = [];
   const localInput = isWithin(repository, input);
   for (const path of paths) {
     signal?.throwIfAborted();
+    // Include only catalogs present when the directory was selected.
+    if (directory && reservedNames.has(basename(path))) continue;
     // Glob expansion can introduce a parent segment after path resolution.
     if (localInput && !isWithin(repository, path))
       throw new Error(
@@ -411,8 +411,8 @@ export async function readStackCaptures(
     for (const capture of doc.captures) captures.push(capture);
   }
   signal?.throwIfAborted();
-  if (directory)
-    for (const name of reservedNames) paths.push(join(directory, name));
+  if (!captures.length)
+    throw new Error("No stack capture files matched the input.");
   return { directory, captures, paths };
 }
 

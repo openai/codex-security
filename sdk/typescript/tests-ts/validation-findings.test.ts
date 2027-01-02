@@ -225,20 +225,24 @@ test("input files in the checkout do not count as source changes", async () => {
     format: "codex-security.sources/v2",
     sources: [],
   });
-  const check = () =>
+  const check = (onCodex: OnCodex = respondWithAssessment) =>
     validate(
       join(linked, "findings.json"),
-      respondWithAssessment,
+      onCodex,
       "--analyzer-input",
       "stacks=" + join(linked, "capture"),
     );
   const result = await check();
   expect(result.status, result.stderr).toBe(0);
 
-  await writeFile(join(repo, "capture", "other.js"), "render();\n");
-  const changed = await check();
-  expect(changed.status).not.toBe(0);
+  // A new file is outside the selected inputs until the next run.
+  const changed = await check(async (...args) => {
+    await writeJson(join(repo, "capture", "sinks.json"), { sinks: [] });
+    return respondWithAssessment(...args);
+  });
+  expect(changed.status).toBe(2);
   expect(changed.stderr).toContain("source search scope differs");
+  expect((await check()).status).toBe(0);
 });
 
 test("the report filter returns assessment text in a committed checkout", async () => {
