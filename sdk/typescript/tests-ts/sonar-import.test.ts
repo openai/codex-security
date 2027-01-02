@@ -677,6 +677,17 @@ test.each(process.platform === "win32" ? ["link"] : ["link", "mode"])(
   },
 );
 
+test("only a fresh preview can restore a missing Sonar approval", async () => {
+  await using f = await fixture();
+  const { capture } = (await f.prepare()).info;
+  const approvals = join(f.stateDirectory, "imports", "sonar-approvals");
+  const [approval] = await readdir(approvals);
+  await rm(join(approvals, approval!));
+  await expect(f.confirm(capture)).rejects.toThrow("Review this capture again");
+  expect((await f.prepare({ capture })).info.capture).toBe(capture);
+  expect((await f.confirm(capture)).local.read).toBe(1);
+});
+
 test("identical previews reuse a capture and replay a lost Cloud response after a local update", async () => {
   await using f = await fixture();
   await (await f.prepare()).import();
