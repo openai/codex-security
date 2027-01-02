@@ -59,6 +59,11 @@ export type {
   SecurityEventInput,
   SecurityEventReview,
 } from "./review-events.js";
+export {
+  monitorSecurityEvents,
+  type MonitorSecurityEventsOptions,
+  type LiveSecurityEventReview,
+} from "./monitor-events.js";
 export type { LeadSourcePreview } from "./scan-leads.js";
 export type { DependencySourceCounts } from "./dependency-tools.js";
 export type { SeverityRubricSnapshot } from "./severity-rubric.js";

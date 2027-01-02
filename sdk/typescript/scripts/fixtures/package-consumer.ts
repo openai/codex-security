@@ -333,3 +333,11 @@ export function reviewNativeEvents(input: sdk.SecurityEventInput) {
 export function reviewCefRecords(records: string[]) {
   return sdk.reviewSecurityEvents(records);
 }
+
+export async function* monitor(
+  batches: AsyncIterable<sdk.SecurityEventInput>,
+  file: string,
+): AsyncGenerator<sdk.LiveSecurityEventReview> {
+  const { reviewEvents } = await sdk.loadProjectConfig(file);
+  yield* sdk.monitorSecurityEvents(batches, reviewEvents);
+}

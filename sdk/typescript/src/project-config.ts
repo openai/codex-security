@@ -27,6 +27,8 @@ import type { AbsolutePath } from "./config-path.js";
 import { deepScanOptions, type DeepScanSources } from "./deep-config.js";
 import {
   DEFAULT_DECISIONS_CUTOFF,
+  DEFAULT_EVENT_BATCH_SIZE,
+  DEFAULT_EVENT_MAX_WAIT_SECONDS,
   projectConfigJsonSchema,
   validationConfigConflict,
   type ProjectConfigInput,
@@ -34,7 +36,7 @@ import {
 } from "./project-config-schema.js";
 import { assertUniqueJsonKeys } from "./json-keys.js";
 import { asRecord, isRecord } from "./record.js";
-import type { ReviewSecurityEventsOptions } from "./review-events.js";
+import type { MonitorSecurityEventsOptions } from "./monitor-events.js";
 import { resolveInputPath } from "./runtime.js";
 import { resolveLeadSources } from "./scan-leads.js";
 import {
@@ -73,10 +75,16 @@ export interface ResolvedProjectConfig {
 export function projectReviewEventSettings(
   settings: NonNullable<ProjectConfigInput["review_events"]>,
 ): Pick<
-  ReviewSecurityEventsOptions,
-  "screenWithDecisions" | "decisionsCutoff"
+  MonitorSecurityEventsOptions,
+  "batchSize" | "maxWaitSeconds" | "screenWithDecisions" | "decisionsCutoff"
 > {
   return {
+    ...(settings.batch_size === undefined
+      ? {}
+      : { batchSize: settings.batch_size }),
+    ...(settings.max_wait_seconds === undefined
+      ? {}
+      : { maxWaitSeconds: settings.max_wait_seconds }),
     ...(settings.screen_with_decisions === undefined
       ? {}
       : { screenWithDecisions: settings.screen_with_decisions }),
@@ -290,6 +298,8 @@ export function projectConfigStarter(
     "# limits:",
     "#   max_cost_usd_per_scan: 10 # Optional limit per scan attempt.",
     "# review_events:",
+    `#   batch_size: ${DEFAULT_EVENT_BATCH_SIZE}`,
+    `#   max_wait_seconds: ${DEFAULT_EVENT_MAX_WAIT_SECONDS}`,
     "#   screen_with_decisions: false",
     `#   decisions_cutoff: ${DEFAULT_DECISIONS_CUTOFF}`,
     "# policy:",

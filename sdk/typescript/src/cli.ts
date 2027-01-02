@@ -231,7 +231,8 @@ import {
   isArray,
   isRecord as isJsonObject,
 } from "./record.js";
-import { readEventText } from "./event-input.js";
+import { readEventLines, readEventText } from "./event-input.js";
+import { monitorSecurityEventsInternal } from "./monitor-events.js";
 import {
   reviewSecurityEventsInternal,
   parseSecurityEventInputText,
@@ -3858,7 +3859,7 @@ export async function main(
   let exitCode = 0;
   let frameworkExit: number | undefined;
   const frameworkCapture = captureOutput();
-  let rawExportOutput = false;
+  let wroteRawOutput = false;
   let escapeFrameworkOutput = false;
   let batchedVerification = false;
   let deferredVerificationDiagnostic: string | undefined;
@@ -7455,6 +7456,11 @@ export async function main(
       mcp: false,
       alias: { config: "c" },
       options: z.object({
+        live: optInFlag(
+          "Continuously review CEF lines or JSONL batches and write JSONL results.",
+        ),
+        batchSize: ReviewEventSettingsSchema.shape.batch_size,
+        maxWaitSeconds: ReviewEventSettingsSchema.shape.max_wait_seconds,
         config: PROJECT_CONFIG_OPTION,
         screenWithDecisions:
           ReviewEventSettingsSchema.shape.screen_with_decisions,
@@ -7465,7 +7471,7 @@ export async function main(
           "Reasoning effort for full event reviews.",
         ).shape,
       }),
-      output: securityEventReviewSchema,
+      output: securityEventReviewSchema.optional(),
       async run({ options }) {
         return runFindingCommand("Event review canceled.", async (signal) => {
           const project = await selectedProjectConfig(
@@ -7475,27 +7481,74 @@ export async function main(
           const settings = projectReviewEventSettings(
             project?.input.review_events ?? {},
           );
-          const input = addAbortSignal(
+          const input = dependencies.recordsInput ?? process.stdin;
+          const reviewOptions = {
+            screenWithDecisions:
+              options.screenWithDecisions ?? settings.screenWithDecisions,
+            decisionsCutoff:
+              options.decisionsCutoff ?? settings.decisionsCutoff,
+            cyberAccessProgram: options.cyberAccessProgram,
+            model: options.model,
+            reasoningEffort: options.effort,
+            environment: dependencies.environment,
             signal,
-            dependencies.recordsInput ?? process.stdin,
-          );
-          return (
-            dependencies.reviewSecurityEvents ?? reviewSecurityEventsInternal
-          )(
-            parseSecurityEventInputText(await readEventText(input)),
-            {
-              screenWithDecisions:
-                options.screenWithDecisions ?? settings.screenWithDecisions,
-              decisionsCutoff:
-                options.decisionsCutoff ?? settings.decisionsCutoff,
-              cyberAccessProgram: options.cyberAccessProgram,
-              model: options.model,
-              reasoningEffort: options.effort,
-              environment: dependencies.environment,
-              signal,
-            },
-            "cli",
-          );
+          };
+          const review =
+            dependencies.reviewSecurityEvents ?? reviewSecurityEventsInternal;
+          if (!options.live) {
+            if (
+              options.batchSize !== undefined ||
+              options.maxWaitSeconds !== undefined
+            )
+              throw new CodexSecurityError(
+                "--batch-size and --max-wait-seconds require --live.",
+              );
+            return review(
+              parseSecurityEventInputText(
+                await readEventText(addAbortSignal(signal, input)),
+              ),
+              reviewOptions,
+              "cli",
+            );
+          }
+          wroteRawOutput = true;
+          const { transformFlag, formats } = frameworkFlags;
+          if (
+            transformFlag ||
+            formats.some((format) => !isJsonFormat(format))
+          ) {
+            throw new CodexSecurityError(
+              `${transformFlag ?? "--format"} cannot change live JSONL output. Pipe complete windows to a separate formatter.`,
+            );
+          }
+          const controller = new AbortController();
+          const outputFailed = (error: Error) => controller.abort(error);
+          const liveSignal = AbortSignal.any([signal, controller.signal]);
+          output.on?.("error", outputFailed);
+          try {
+            const results = monitorSecurityEventsInternal(
+              readEventLines(addAbortSignal(liveSignal, input)),
+              {
+                ...reviewOptions,
+                signal: liveSignal,
+                batchSize: options.batchSize ?? settings.batchSize,
+                maxWaitSeconds:
+                  options.maxWaitSeconds ?? settings.maxWaitSeconds,
+              },
+              "cli",
+              review,
+              parseSecurityEventInputText,
+            );
+            for await (const result of results) {
+              await abortable(
+                () => writeCliOutput(output, JSON.stringify(result) + "\n"),
+                liveSignal,
+              );
+            }
+          } finally {
+            output.off?.("error", outputFailed);
+            input.destroy();
+          }
         });
       },
     })
@@ -8447,9 +8500,9 @@ export async function main(
         "--source-root is only supported with --export-format sarif",
       ),
       async run({ args, options }) {
-        rawExportOutput = options.output === "-";
+        wroteRawOutput = options.output === "-";
         try {
-          if (rawExportOutput) {
+          if (wroteRawOutput) {
             if (frameworkFlags.transformFlag) {
               throw new CodexSecurityError(
                 `${frameworkFlags.transformFlag} cannot be used with raw artifact stdout. Omit it to pipe the complete artifact.`,
@@ -10673,7 +10726,7 @@ export async function main(
           Formatter.format(argumentEnvelope(message), envelopeFormat) + "\n";
     }
   }
-  if (rawExportOutput) return exitCode;
+  if (wroteRawOutput) return exitCode;
   if (
     frameworkOutput.length === 0 &&
     !(jsonFormat && frameworkFlags.tokenView?.count && exitCode === 0) &&
