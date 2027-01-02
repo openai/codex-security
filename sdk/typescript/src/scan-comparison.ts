@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { isArray, isRecord } from "./record.js";
 import { notify } from "./value.js";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   Codex,
   type CodexOptions,
@@ -43,6 +44,7 @@ import {
   scanProviderAuth,
   loadCodexConfig,
   normalizeLegacyWindowsSandboxOverride,
+  providerEntry,
   resolveCodexProfile,
   resolveCommandAuthConfig,
   scanCyberAccessConfig,
@@ -642,8 +644,7 @@ export async function withReadOnlyCodex<T>(
     const git = await inspectTrustedExecutable("git", source, componentRoot);
     source = environmentWithGit(source, git);
   }
-  const homeConfig = await readCodexHomeConfig(source, options.signal);
-  const homeExecutionConfig = resolveCodexProfile(homeConfig);
+  const homeExecutionConfig = await readReviewConfig(source, options.signal);
   normalizeLegacyWindowsSandboxOverride(homeExecutionConfig);
   // Component helpers use the scan's provider, even if the user's default
   // Codex provider differs. Standalone comparisons inherit the home selection.
@@ -738,6 +739,14 @@ export async function withReadOnlyCodex<T>(
     };
   }
   const launchHome = configuredCodexHome(environment);
+  if (model === undefined && launchHome !== home) {
+    const { model: fallback } = await readReviewConfig(
+      environment,
+      options.signal,
+      homeExecutionConfig,
+    );
+    if (typeof fallback === "string") threadOptions.model = fallback;
+  }
   // Pin renewal to the shared file in the home actually used for this launch.
   if (await hasSharedLogin(launchHome)) {
     const store = providerConfig["cli_auth_credentials_store"] ?? "file";
@@ -1486,6 +1495,38 @@ export async function comparisonEnvironment(
     return withoutProviderKeys(environment);
   }
   return environment;
+}
+
+function providerIdentity(config: JsonObject) {
+  const provider = config["model_provider"] ?? "openai";
+  const definition = providerEntry(config, provider);
+  return {
+    provider,
+    baseUrl: definition?.["base_url"],
+    wireApi: definition?.["wire_api"] ?? "responses",
+    openaiBaseUrl:
+      provider === "openai" ? config["openai_base_url"] : undefined,
+  };
+}
+
+/** @internal A stored login can inherit model settings only for the same provider and endpoint. */
+export async function readReviewConfig(
+  environment: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+  ambient?: JsonObject,
+) {
+  const selected = resolveCodexProfile(
+    await readCodexHomeConfig(environment, signal),
+  );
+  if (
+    ambient &&
+    isDeepStrictEqual(providerIdentity(ambient), providerIdentity(selected))
+  ) {
+    for (const key of ["model", "model_reasoning_effort"])
+      if (selected[key] === undefined && ambient[key] !== undefined)
+        selected[key] = ambient[key];
+  }
+  return selected;
 }
 
 function indexOccurrences(input: ScanComparisonInput) {
