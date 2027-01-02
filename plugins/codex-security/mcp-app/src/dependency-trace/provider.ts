@@ -789,24 +789,49 @@ export function localProvider(
     repository: string,
     signal: AbortSignal,
   ) {
-    function run(
+    async function run(
       args: string[],
       mode: GitMode | "grep" = "list",
       input?: string,
-      environment = tool.environment,
     ) {
-      return invoke(
-        { ...tool, environment },
-        ["--no-pager", "-c", "core.fsmonitor=false", "-C", repository, ...args],
-        tmpdir(),
-        signal,
-        mode,
-        input,
-      );
+      // Discovery only needs index names. Never expand a sparse index
+      // through the checkout's object alternates or a lazy fetch.
+      const directory = await mkdtemp(join(tmpdir(), "trace-index-"));
+      try {
+        const environment = {
+          ...tool.environment,
+          GIT_OBJECT_DIRECTORY: directory,
+          GIT_NO_LAZY_FETCH: "1",
+          // Only the boundary listing needs an empty index. A parent's
+          // tracked files can otherwise hide an embedded checkout.
+          ...(mode === "untracked" && {
+            GIT_INDEX_FILE: join(directory, "index"),
+          }),
+        };
+        return await invoke(
+          { ...tool, environment },
+          [
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "sparse.expectFilesOutsideOfPatterns=false",
+            "-C",
+            repository,
+            ...args,
+          ],
+          tmpdir(),
+          signal,
+          mode,
+          input,
+        );
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
     }
 
     // Git supplies filenames only. Contents come from the worktree.
-    async function list(
+    function list(
       selection: "--ignored" | "--others" | "untracked",
       paths: string[],
     ) {
@@ -814,25 +839,14 @@ export function localProvider(
       const args = [
         "--literal-pathspecs",
         "ls-files",
+        "--sparse",
         ...(embedded ? ["--others"] : ["--cached", selection]),
         "--exclude-standard",
         "-z",
         "--",
         ...paths,
       ];
-      if (!embedded) return run(args);
-
-      // --others hides embedded checkouts when the parent tracks files
-      // inside them. Only list boundaries with an empty index.
-      const directory = await mkdtemp(join(tmpdir(), "trace-index-"));
-      try {
-        return await run(args, "untracked", undefined, {
-          ...tool.environment,
-          GIT_INDEX_FILE: join(directory, "index"),
-        });
-      } finally {
-        await rm(directory, { recursive: true, force: true });
-      }
+      return run(args, embedded ? "untracked" : "list");
     }
 
     // Git and ripgrep can disagree about case and configured ignore files.
@@ -862,7 +876,13 @@ export function localProvider(
         boundary = join(boundary, part);
         if (boundary !== path && hasMetadata(boundary)) break;
       }
-      const query = gitlinkQuery(repository, scope, () => config.stdout, true);
+      const query = gitlinkQuery(
+        repository,
+        scope,
+        () => config.stdout,
+        true,
+        "--sparse",
+      );
       const [index, { stderr, ...untracked }, config] = await Promise.all([
         run(query.args, "gitlinks"),
         list("untracked", [checkoutPath(repository, boundary) || "."]),
