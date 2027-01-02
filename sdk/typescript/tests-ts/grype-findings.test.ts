@@ -872,6 +872,13 @@ async function expectMemberReplay(
   return stored;
 }
 
+test("a Windows archive preserves literal backslashes in its members", async () => {
+  const path = "C:/checkout/app.war";
+  const scan = (outer: string) =>
+    archiveReport(path, [{ path }], outer + "!/lib/", ["a\\b.jar", "a/b.jar"]);
+  await expectMemberReplay(scan(path), scan("\\\\?\\C:\\checkout\\app.war"));
+});
+
 test("case folding a UNC share preserves literal Java members on first save and replay", async () => {
   const path = "//host/İstanbul/app.war";
   const scan = (separator: string) =>

@@ -49,7 +49,8 @@ const memberBoundary = /!\//gu;
 
 // Syft can report an extended-length path alongside an ordinary drive or
 // UNC name. Strip only these two prefixes, before identifying the root.
-function windowsName(path: string) {
+function nativePath(path: string, windows: boolean) {
+  if (!windows) return path;
   return path
     .replaceAll("\\", "/")
     .replace(/^\/\/\?\/(?=[a-z]:\/)/iu, "")
@@ -150,7 +151,7 @@ function parseSource(source: unknown) {
   let root = local ? (text(target) ?? "") : "";
   const windows = windowsPath.test(root);
   const absoluteRoot = windows || root.startsWith("/");
-  root = filesystemPath(windows ? windowsName(root) : root);
+  root = filesystemPath(nativePath(root, windows));
   const checkout = directory && absoluteRoot;
   const fileTarget =
     type === "file" && absoluteRoot ? rootKey(root, windows) : "";
@@ -171,10 +172,6 @@ function parseSource(source: unknown) {
     }
     return name.slice(start);
   }
-  function native(value: unknown, windowsNames: boolean) {
-    const name = text(value) ?? "";
-    return windowsNames ? windowsName(name) : name;
-  }
 
   // Normalize only the filesystem part of a path. A known outer filename can
   // contain literal archive markers. Count those in the same spelling used
@@ -185,7 +182,8 @@ function parseSource(source: unknown) {
     boundary: RegExp,
     known: string[],
   ) {
-    const name = native(value, windowsNames);
+    const original = text(value) ?? "";
+    const name = nativePath(original, windowsNames);
     if (!local) return { name };
     const clean = filesystemPath(name);
     if (name.search(boundary) < 0) return { name: clean };
@@ -212,9 +210,14 @@ function parseSource(source: unknown) {
     const outer =
       clean.slice(0, clean.length - localName.length) + key.slice(0, longest);
     const literals = outer.match(boundary)?.length ?? 0;
-    const end =
-      name.matchAll(boundary).drop(literals).next().value?.index ?? name.length;
-    const member = name.slice(end);
+    const marker = name.matchAll(boundary).drop(literals).next().value;
+    const end = marker?.index ?? name.length;
+    // Windows namespace removal can shorten the outer path. The suffix
+    // length stays the same, including any literal member backslashes.
+    const offset = original.length - name.length;
+    const member = marker
+      ? marker[0] + original.slice(offset + end + marker[0].length)
+      : "";
     return {
       name: filesystemPath(name.slice(0, end)) + member,
       member: longest ? member : undefined,
@@ -229,7 +232,7 @@ function parseSource(source: unknown) {
     metadata: string,
   ) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
-    const physical = native(path, windowsNames);
+    const physical = nativePath(text(path) ?? "", windowsNames);
     let raw = unroot(local ? filesystemPath(physical) : physical);
     const boundary = java ? javaBoundary : memberBoundary;
     const known = [raw, declaredFile ?? ""];
@@ -317,9 +320,9 @@ function parseSource(source: unknown) {
         (windowsPath.test(virtual) || values.some(windowsLocation)));
     const file =
       type === "file"
-        ? fileTarget || relative(filesystemPath(native(root, windowsNames)))
+        ? fileTarget || relative(filesystemPath(nativePath(root, windowsNames)))
         : null;
-    const metadata = filesystemPath(native(virtual, windowsNames));
+    const metadata = filesystemPath(nativePath(virtual, windowsNames));
     const rows = values
       .map((value) => location(value, java, windowsNames, file, metadata))
       .filter((v) => v !== undefined);
