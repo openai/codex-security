@@ -482,15 +482,16 @@ async function extractDocx(
       const uri = namespace(name);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
-      const paragraph = elements.at(-3);
-      // A deletion in paragraph mark properties joins this paragraph to the next.
-      if (
-        wordName === "del" &&
-        parent?.wordName === "rPr" &&
-        elements.at(-2)?.wordName === "pPr" &&
-        paragraph?.wordName === "p"
-      )
-        paragraph.joinNext = true;
+      const deletedMark = wordName === "del" && parent?.wordName === "rPr";
+      const dropCap =
+        wordName === "framePr" &&
+        ["drop", "margin"].includes(wordAttribute(attributes, "dropCap", true));
+      if (deletedMark || dropCap) {
+        // The paths are p/pPr/rPr/del and p/pPr/framePr.
+        const [paragraph, properties] = elements.slice(deletedMark ? -3 : -2);
+        if (paragraph?.wordName === "p" && properties?.wordName === "pPr")
+          paragraph.joinNext = true;
+      }
       const ignored =
         parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
@@ -515,21 +516,13 @@ async function extractDocx(
         placeholders[placeholders.length - 1] = isEnabled(
           wordAttribute(attributes, "val"),
         );
-      const grandparent = elements.at(-3);
+      const run = elements.at(-3);
       if (
         wordName === "vanish" &&
         parent?.wordName === "rPr" &&
-        grandparent?.wordName === "r"
+        run?.wordName === "r"
       )
-        grandparent.hidden = isEnabled(wordAttribute(attributes, "val", true));
-      // A drop cap displays its letter at the start of the next paragraph.
-      if (
-        wordName === "framePr" &&
-        parent?.wordName === "pPr" &&
-        grandparent?.wordName === "p" &&
-        ["drop", "margin"].includes(wordAttribute(attributes, "dropCap", true))
-      )
-        grandparent.joinNext = true;
+        run.hidden = isEnabled(wordAttribute(attributes, "val", true));
       if (localName === "txbxContent") scopes.push({ story: [] });
       else if (localName === "document") documentElement = true;
       else if (localName === "instrText") instructionText = true;
