@@ -532,26 +532,7 @@ test(
 );
 
 test(
-  "a deleted checkout behind a moved parent does not hide another checkout's scans",
-  { skip: process.platform === "win32" },
-  async (t) => {
-    const { dir, root, init } = await checkout(t);
-    const { record, list } = registration(t);
-    const parent = join(dir, "projects");
-    const peer = init("projects/peer").root;
-    record(root, "first");
-    record(peer, "second");
-
-    rmSync(peer, { recursive: true });
-    renameSync(parent, parent + "-moved");
-    symlinkSync(parent + "-moved", parent);
-    delete process.env.CODEX_SECURITY_GIT;
-    assert.deepEqual(list(root), ["first"]);
-  },
-);
-
-test(
-  "an unreadable checkout leaves other scans to the system Git",
+  "Git discovery restricts unreadable peers but accepts a deleted checkout behind a moved parent",
   { skip: process.platform === "win32" },
   async (t) => {
     const { dir, root, init } = await checkout(t);
@@ -560,12 +541,10 @@ test(
     const peer = init("projects/peer").root;
     record(root, "first");
     record(peer, "second");
-    const bin = join(dir, "bin");
-    mkdirSync(bin);
-    symlinkSync(gitPath, join(bin, "git"));
-    t.after(replaceEnvironment({ PATH: bin + ":/usr/bin" }));
+    symlinkSync(gitPath, join(dir, "git"));
+    t.after(replaceEnvironment({ PATH: dir + ":/usr/bin" }));
     delete process.env.CODEX_SECURITY_GIT;
-    assert.equal(scope(root)?.checkout?.git, join(bin, "git"));
+    assert.equal(scope(root)?.checkout?.git, join(dir, "git"));
 
     // A link loop also stops the root user, unlike missing permissions.
     renameSync(parent, parent + "-moved");
@@ -576,8 +555,14 @@ test(
     assert.equal(setupTools(peer, db).git, "");
     record(root, "third");
     assert.deepEqual(list(root), ["first", "third"]);
-    process.env.PATH = bin;
+    process.env.PATH = dir;
     assert.deepEqual(list(root), []);
+
+    // A missing checkout under a resolvable parent still has a known boundary.
+    unlinkSync(parent);
+    symlinkSync(parent + "-moved", parent);
+    rmSync(peer, { recursive: true });
+    assert.deepEqual(list(root), ["first", "third"]);
   },
 );
 
