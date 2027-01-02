@@ -538,6 +538,18 @@ async function extractDocx(
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tab" || localName === "ptab") append("\t");
       else if (localName === "noBreakHyphen") append("-");
+      else if (wordName === "sym") {
+        const char = wordAttribute(attributes, "char", true);
+        if (!/^[\da-f]{4}$/iu.test(char)) return;
+        const code = Number.parseInt(char, 16);
+        if (code >= 0x100 && code < 0xd800)
+          return append(String.fromCharCode(code));
+        // Word can move symbol font characters to the private range F000-F0FF.
+        const index = code >= 0xf000 && code <= 0xf0ff ? code - 0xf000 : code;
+        const font = wordAttribute(attributes, "font", true).toLowerCase();
+        if (font === "symbol") append(SYMBOL[index] ?? "");
+        else if (font === "wingdings") append(WINGDINGS[index] ?? "");
+      }
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
       const element = elements.pop();
@@ -586,6 +598,37 @@ async function extractDocx(
     });
   }
 }
+
+// Each range starts at the given font code. Leave unmapped codes empty.
+function symbolFont(...ranges: [number, string][]) {
+  const font: string[] = [];
+  for (let [code, glyphs] of ranges) {
+    for (const glyph of glyphs) font[code++] = glyph;
+  }
+  return font;
+}
+
+const SYMBOL = symbolFont(
+  [0x20, " !∀#∃%&∋()∗+,−./0123456789:;<=>?"],
+  [0x40, "≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_"],
+  [0x61, "αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}∼"],
+  [0xa0, "€ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…"],
+  [0xbf, "↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓◊⟨®©™∑"],
+  [0xf1, "⟩∫⌠"],
+  [0xf5, "⌡"],
+);
+
+const WINGDINGS = symbolFont(
+  [0x20, " "],
+  [0x4a, "☺😐☹"],
+  [0x6f, "☐"],
+  [0xa8, "☐"],
+  [0xdf, "←→↑↓"],
+  [0xe7, "←→"],
+  [0xef, "⇦⇨"],
+  [0xf3, "⬄"],
+  [0xfb, "✗✓☒☑"],
+);
 
 function decodeXml(value: string): string {
   const entities: Record<string, string> = {
