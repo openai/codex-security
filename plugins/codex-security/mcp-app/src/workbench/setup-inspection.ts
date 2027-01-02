@@ -56,7 +56,8 @@ function gitReader(path: string, git: string) {
 }
 
 function metadata(path: string, git: ReturnType<typeof gitReader>) {
-  const isGit = git("rev-parse", "--git-dir") !== null;
+  const inside = git("rev-parse", "--is-inside-work-tree");
+  const isGit = inside !== null;
   if (!isGit)
     return {
       isGit,
@@ -64,7 +65,7 @@ function metadata(path: string, git: ReturnType<typeof gitReader>) {
       hasHead: false,
       reviewChangesSupported: false,
     };
-  const isWorktree = git("rev-parse", "--is-inside-work-tree") === "true";
+  const isWorktree = inside === "true";
   const revision = git("rev-parse", "--verify", "HEAD");
   const root = isWorktree && git("rev-parse", "--show-toplevel");
   const branch = git("symbolic-ref", "--quiet", "--short", "HEAD");

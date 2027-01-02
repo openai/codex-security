@@ -2,7 +2,6 @@ import { execFileSync } from "node:child_process";
 import { macVolumes } from "./mac-volume.ts";
 import { hash } from "node:crypto";
 import {
-  readFileSync,
   realpathSync,
   lstatSync,
   statSync,
@@ -25,8 +24,8 @@ import {
   protectedHostPathResolver,
   toolHeader,
 } from "../helpers/inventory-git.ts";
-import { resolvedPathText } from "../helpers/helper-files.ts";
-import { ancestors, sameFile } from "../helpers/inventory-paths.ts";
+import { readFile, resolvedPathText } from "../helpers/helper-files.ts";
+import { ancestors, regular, sameFile } from "../helpers/inventory-paths.ts";
 import { decodePosixBytes } from "../helpers/posix-path.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
 import { isWithin } from "../trusted-executable.ts";
@@ -219,21 +218,26 @@ export function sameDevice(saved: unknown, device: bigint | string) {
   return typeof serial === "bigint" && BigInt.asUintN(32, serial) === device;
 }
 
-type GitProbe = (...args: string[]) => Buffer;
+// A moved worktree can keep a non-UTF-8 name under .git/worktrees.
+const decodeGitPath =
+  process.platform === "win32" ? decodeUtf8 : decodePosixBytes;
 
-// Before Git 2.36, worktree list lacked -z. Its newline-separated output is
-// ambiguous. Verify the checkout and administrative directory in both directions.
-function registeredByMetadata(root: string, common: string, probe: GitProbe) {
-  const line = (text: string) =>
-    text.replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "");
-  const admin = line(decodeUtf8(probe("rev-parse", "--absolute-git-dir")));
-  if (!isAbsolute(admin) || !statSync(admin).isDirectory()) return false;
+// Git can list a submodule by its administrative directory and a stale
+// worktree by its old path. Check the selected checkout's own registration.
+function registeredWorktree(
+  root: string,
+  common: string,
+  admin: string,
+  probe: (...args: string[]) => Buffer,
+) {
   const dotGit = join(root, ".git");
   const entry = lstatSync(dotGit);
   if (entry.isDirectory())
     return sameFile(admin, common) && sameFile(admin, dotGit);
   if (!entry.isFile()) return false;
-  const forward = line(decodeUtf8(readFileSync(dotGit)));
+  const pointer = (path: string) =>
+    decodeGitPath(readFile(path)).replace(/[\r\n]+$/u, "");
+  const forward = pointer(dotGit);
   if (!forward.startsWith("gitdir: ")) return false;
   const pointsTo = (base: string, path: string, expected: string) =>
     !!path && sameFile(isAbsolute(path) ? path : base + sep + path, expected);
@@ -258,34 +262,14 @@ function registeredByMetadata(root: string, common: string, probe: GitProbe) {
   }
   if (!sameFile(dirname(admin), join(common, "worktrees"))) return false;
   const backlink = join(admin, "gitdir");
+  if (!regular(backlink)) return false;
+  const path = pointer(backlink);
+  // A hard link can give another name or directory the same .git file.
   return (
-    lstatSync(backlink).isFile() &&
-    pointsTo(admin, line(decodeUtf8(readFileSync(backlink))), dotGit)
+    basename(path) === ".git" &&
+    pointsTo(admin, dirname(path), root) &&
+    pointsTo(admin, path, dotGit)
   );
-}
-
-function registeredWorktree(root: string, common: string, probe: GitProbe) {
-  let registered;
-  try {
-    registered = probe("worktree", "list", "--porcelain", "-z");
-  } catch (error) {
-    // Only a Git usage error can indicate an unsupported option.
-    if ((error as { status?: number }).status !== 129) throw error;
-    return registeredByMetadata(root, common, probe);
-  }
-  // A sibling may have a non-UTF-8 path. Never resolve its bytes as U+FFFD.
-  return decodePosixBytes(registered)
-    .split("\0")
-    .some((record) => {
-      if (!record.startsWith("worktree ")) return false;
-      const path = record.slice("worktree ".length);
-      if (!path.isWellFormed() || !isAbsolute(path)) return false;
-      try {
-        return canonical(path) === root;
-      } catch {
-        return false; // A prunable sibling worktree can be absent.
-      }
-    });
 }
 
 // Older macOS scans stored birth time as floating-point seconds before
@@ -368,23 +352,28 @@ export function gitGeneration(
   try {
     const paths = [
       ["--git-common-dir"],
+      ["--absolute-git-dir"],
       ["--git-path", "objects"],
       ["--show-toplevel"],
       ["--show-prefix"],
     ];
     const read = (args: string[]) =>
-      decodeUtf8(probe("rev-parse", "--path-format=absolute", ...args));
+      decodeGitPath(probe("rev-parse", "--path-format=absolute", ...args));
     const fields = read(paths.flat()).split(
       process.platform === "win32" ? /\r?\n/u : "\n",
     );
     if (fields.pop() !== "" || fields.length < paths.length) return;
     // POSIX checkout paths can contain line feeds. Read those fields
     // individually and remove only Git's final line feed.
-    const [common, objects, top, prefix] =
+    const [common, admin, objects, top, prefix] =
       fields.length === paths.length
         ? fields
         : paths.map((args) => read(args).replace(/\n$/u, ""));
-    if (![common, objects, top].every(isAbsolute)) return;
+    if (
+      !isAbsolute(admin) ||
+      ![common, objects, top].every((p) => p.isWellFormed() && isAbsolute(p))
+    )
+      return;
     const root = canonical(top);
     const component = relative(root, canonical(path)).split(sep).join("/");
     if (
@@ -394,7 +383,7 @@ export function gitGeneration(
       prefix !== (component ? component + "/" : "")
     )
       return;
-    if (!registeredWorktree(root, common, probe)) return;
+    if (!registeredWorktree(root, common, admin, probe)) return;
     const evidence = directoryEvidence(stat, [
       canonical(common),
       canonical(objects),

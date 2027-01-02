@@ -26,6 +26,8 @@ const temporary = testDirectories(test);
 const posix = { skip: process.platform === "win32" };
 const git = (...args: string[]) =>
   execFileSync("/usr/bin/git", args, { env: gitFixtureEnv() });
+const generation = (path: string) =>
+  gitGeneration(path, "/usr/bin/git", "/usr/bin/stat")?.generation;
 
 test("a Windows share root stays protected even without a visible .git", (t) => {
   const share = "\\\\server\\share\\";
@@ -90,8 +92,6 @@ test(
   { skip: process.platform !== "linux" },
   async () => {
     const { dir, repo, linked, backlink } = await worktrees();
-    const generation = (path: string) =>
-      gitGeneration(path, "/usr/bin/git", "/usr/bin/stat")?.generation;
     const expected = generation(repo);
     assert.ok(expected);
     const raw = Buffer.concat([Buffer.from(join(dir, "bad")), Buffer.of(0xff)]);
@@ -107,34 +107,41 @@ test(
 );
 
 test(
-  "Git without worktree list -z requires both sides of the worktree binding",
+  "each linked worktree must point to its own registration",
   posix,
   async () => {
     const { dir, repo, linked, backlink } = await worktrees();
-    const wrapper = join(dir, "git");
-    const simulate = (status: number) =>
-      writeFileSync(
-        wrapper,
-        `#!/bin/sh
-case "$*" in *"worktree list --porcelain -z") exit ${status};; esac
-exec /usr/bin/git "$@"
-`,
-        { mode: 0o700 },
-      );
-    const generation = (path: string) =>
-      gitGeneration(path, wrapper, "/usr/bin/stat")?.generation;
-    simulate(128);
-    assert.equal(generation(repo), undefined);
-    simulate(129);
     const main = generation(repo);
     assert.ok(main);
+
+    // Git still lists this directory after its .git file is replaced.
+    const peer = join(dir, "peer");
+    git("-C", repo, "worktree", "add", "--quiet", "--detach", peer);
+    fs.unlinkSync(join(peer, ".git"));
+    fs.linkSync(join(linked, ".git"), join(peer, ".git"));
+    assert.equal(generation(peer), undefined);
+    // Git strips all trailing CR and LF bytes from a pointer.
+    fs.appendFileSync(join(linked, ".git"), "\r");
     assert.equal(generation(linked), main);
+
+    const other = join(linked, "other");
+    fs.linkSync(join(linked, ".git"), other);
+    writeFileSync(backlink, other + "\n");
+    assert.equal(generation(linked), undefined);
     writeFileSync(backlink, join(repo, ".git") + "\n");
     assert.equal(generation(linked), undefined);
+  },
+);
 
+test(
+  "a separate Git directory requires a local or worktree-scoped path back to the checkout",
+  posix,
+  async () => {
+    const dir = await temporary.create("separate-");
     const separate = join(dir, "separate");
     const admin = join(dir, "metadata");
     git("init", "-q", "--separate-git-dir", admin, separate);
+    assert.equal(generation(separate), undefined);
     const included = join(dir, "include");
     git("config", "--file", included, "core.worktree", separate);
     git("-C", separate, "config", "include.path", included);
@@ -151,6 +158,26 @@ exec /usr/bin/git "$@"
     mkdirSync(forged);
     writeFileSync(join(forged, ".git"), readFileSync(join(separate, ".git")));
     assert.equal(generation(forged), undefined);
+  },
+);
+
+test(
+  "a submodule belongs only to the checkout its Git directory names",
+  posix,
+  async () => {
+    const { repo, linked } = await worktrees();
+    const add = ["submodule", "add", "--quiet", repo, "module"];
+    for (const parent of [repo, linked]) {
+      git("-C", parent, "-c", "protocol.file.allow=always", ...add);
+      const module = join(parent, "module");
+      const expected = generation(module);
+      assert.ok(expected);
+      assert.notEqual(expected, generation(parent));
+
+      const moved = join(parent, "moved");
+      renameSync(module, moved);
+      assert.equal(generation(moved), undefined);
+    }
   },
 );
 
