@@ -11,7 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, extname, join, posix, resolve } from "node:path";
 import { addAbortSignal } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
@@ -361,30 +361,87 @@ async function extractPdf(
   }
 }
 
+const DOCX_DOCUMENT_RELATIONSHIPS = new Set([
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+  "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+]);
+
+function docxDocumentPart(xml: string | undefined): string | undefined {
+  if (xml === undefined) return;
+  const parser = new SaxesParser({ xmlns: true });
+  const elements = ["Relationships", "Relationship"];
+  let depth = 0;
+  let part: string | undefined;
+  parser.on("doctype", () => {
+    throw new Error("Unexpected DOCTYPE in DOCX relationships.");
+  });
+  parser.on("opentag", ({ uri, local, attributes }) => {
+    if (
+      uri !== "http://schemas.openxmlformats.org/package/2006/relationships" ||
+      local !== elements[depth]
+    )
+      throw new Error("Malformed DOCX relationships.");
+    depth++;
+    if (
+      local === "Relationships" ||
+      !DOCX_DOCUMENT_RELATIONSHIPS.has(attributes["Type"]?.value ?? "")
+    )
+      return;
+    if (part) throw new Error("Duplicate DOCX document relationship.");
+
+    // Resolve only package paths. URL resolution would discard an external
+    // host or clamp traversal above the root to an unrelated local entry.
+    const target = attributes["Target"]?.value;
+    if (
+      (attributes["TargetMode"]?.value ?? "Internal") !== "Internal" ||
+      !target ||
+      // Only a colon before the first slash can introduce a URI scheme.
+      /^[^/]*:|[\\?#\s]|\/\/|[./]$/u.test(target) ||
+      /%(?:2e|2f|5c|00)|%(?![\da-f]{2})/iu.test(target)
+    )
+      throw new Error("Invalid DOCX document target.");
+    part = posix.normalize(target.replace(/^\//u, ""));
+    if (part.startsWith("../")) throw new Error("DOCX target escapes package.");
+  });
+  parser.on("closetag", () => {
+    depth--;
+  });
+  parser.write(xml).close();
+  return part;
+}
+
+// OPC part names ignore ASCII case: /WORD/DOCUMENT.XML is word/document.xml.
+function docxPartKey(name: string): string {
+  return name.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
+}
+
 async function readDocxPart(
   bytes: Buffer,
+  name: string,
   signal?: AbortSignal,
-): Promise<Buffer> {
+): Promise<string | undefined> {
+  const key = docxPartKey(name);
   const zip = await fromBufferPromise(bytes);
   try {
     let part: Entry | undefined;
     for await (const entry of zip.eachEntry()) {
       signal?.throwIfAborted();
-      if (entry.fileName !== "word/document.xml") continue;
-      if (part) throw new Error("Duplicate word/document.xml.");
+      if (docxPartKey(entry.fileName) !== key) continue;
+      if (part) throw new Error(`Duplicate ${name}.`);
       if (entry.uncompressedSize > 25 * 1024 * 1024)
-        throw new Error("DOCX document text exceeds 25 MiB.");
+        throw new Error(`DOCX ${name} exceeds 25 MiB.`);
       part = entry;
     }
-    if (!part) throw new Error("Missing word/document.xml.");
+    if (!part) return undefined;
     // yauzl checks the actual streamed size against the bounded declaration.
     const stream = await zip.openReadStreamPromise(part);
     const document = await buffer(
       signal ? addAbortSignal(signal, stream) : stream,
     );
+    signal?.throwIfAborted();
     if (crc32(document) !== part.crc32)
-      throw new Error("Invalid word/document.xml checksum.");
-    return document;
+      throw new Error(`Invalid ${name} checksum.`);
+    return decodeText(name, document, xmlEncoding(document));
   } finally {
     zip.close();
   }
@@ -396,9 +453,11 @@ async function extractDocx(
   signal?: AbortSignal,
 ): Promise<string> {
   try {
-    const document = await readDocxPart(bytes, signal);
-    signal?.throwIfAborted();
-    const xml = decodeText(path, document, xmlEncoding(document));
+    // Scan twice so we don't retain every ZIP entry while looking for _rels.
+    const relationships = await readDocxPart(bytes, "_rels/.rels", signal);
+    const name = docxDocumentPart(relationships) ?? "word/document.xml";
+    const xml = await readDocxPart(bytes, name, signal);
+    if (xml === undefined) throw new Error(`Missing ${name}.`);
     // A text box starts a story. Field markers cannot cross story boundaries.
     const scopes: (
       { story: string[] } | { literal: string[]; result?: string[] }
@@ -435,7 +494,6 @@ async function extractDocx(
       ignored?: boolean;
       layout: boolean;
     }[] = [];
-    let documentElement = false;
     let instructionText = false;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
@@ -482,6 +540,8 @@ async function extractDocx(
       const uri = namespace(name);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
+      if (!parent && (uri ? wordName : name) !== "document")
+        throw new Error("Expected a DOCX document root.");
       const paragraph = elements.at(-3);
       // A deletion in paragraph mark properties joins this paragraph to the next.
       if (
@@ -491,6 +551,13 @@ async function extractDocx(
         paragraph?.wordName === "p"
       )
         paragraph.deletedBreak = true;
+      const row = elements.at(-2);
+      if (
+        wordName === "del" &&
+        parent?.wordName === "trPr" &&
+        row?.wordName === "tr"
+      )
+        row.ignored = true;
       const ignored =
         parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
@@ -523,7 +590,6 @@ async function extractDocx(
       )
         run.hidden = isEnabled(wordAttribute(attributes, "val", true));
       if (localName === "txbxContent") scopes.push({ story: [] });
-      else if (localName === "document") documentElement = true;
       else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
@@ -577,7 +643,6 @@ async function extractDocx(
     // Keep the existing entity decoder's handling of unusable references.
     // CDATA is literal text, so only undo this escaping in its handler.
     parser.write(xml.replaceAll("&", "&amp;")).close();
-    if (!documentElement) throw new Error("Malformed word/document.xml.");
     return finishStory();
   } catch (error) {
     signal?.throwIfAborted();
