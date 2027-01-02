@@ -343,9 +343,13 @@ test("a running test can resume after the deadline with an empty organization ID
 });
 
 test("a paused test keeps its receipt and is polled again", async () => {
-  const { post, tests, validate } = await fixture({ status: "PAUSED" });
+  const { post, read, tests, validate } = await fixture(
+    { status: "PAUSED" },
+    { wait_minutes: 2 },
+  );
   const paused = await validate();
   expect(paused.unavailable).toContain("still running");
+  expect(read.mock.calls.length).toBeGreaterThan(1);
   tests.set(paused.provenance.referenceId!, confirmed);
   expect((await validate()).disposition).toBe("reportable");
   expect(post).toHaveBeenCalledTimes(1);
@@ -359,9 +363,13 @@ test("a terminated test can be replaced", async () => {
   const terminated = await validate();
   expect(terminated.record).toMatchObject({
     restartRequired: true,
+    verdict: "INCONCLUSIVE",
     terminalStatus: "TERMINATED",
   });
-  await validate(selection(terminated.provenance.referenceId!));
+  const id = terminated.provenance.referenceId!;
+  expect((await validate()).provenance.referenceId).toBe(id);
+  expect(post).toHaveBeenCalledTimes(1);
+  await validate(selection(id));
   expect(post).toHaveBeenCalledTimes(2);
 });
 

@@ -193,10 +193,13 @@ test("a terminated test displaces the verdict of an earlier test", async () => {
   await mkdir(repo);
   const config = { provider: "tenzai", tenzai };
   const earlier = runtimeAssessment("occ_1", "REFUTED").record!;
-  const terminated = {
-    ...runtimeAssessment("occ_1", "UNAVAILABLE").record!,
+  const terminated = assessment("occ_1", {
+    provider: "tenzai",
+    findingId: "00000000-0000-4000-8000-000000000002",
+    submittedAt: "2026-01-03T00:00:00Z",
+    verdict: "INCONCLUSIVE",
     terminalStatus: "TERMINATED",
-  };
+  }).record;
   await saveValidationAssessments(env, repo, "scan", config, [earlier], 1);
   await saveValidationAssessments(env, repo, "scan", config, [terminated], 2);
   const saved = await savedValidationAssessments(env, "scan", repo, ["occ_1"]);
@@ -204,7 +207,7 @@ test("a terminated test displaces the verdict of an earlier test", async () => {
   const [item] = await validationHistory(env, "scan", repo, ["occ_1"]);
   expect(item!.history).toMatchObject([
     { verdict: "REFUTED" },
-    { verdict: "UNAVAILABLE", terminalStatus: "TERMINATED" },
+    { verdict: "INCONCLUSIVE", terminalStatus: "TERMINATED" },
   ]);
 });
 
