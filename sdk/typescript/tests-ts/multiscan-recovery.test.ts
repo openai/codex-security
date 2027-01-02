@@ -2710,6 +2710,40 @@ describe("multiscan", () => {
     },
   );
 
+  test("a swapped sealed scan invalidates only its recipient even without a scan ID in either receipt", async () => {
+    const { paths, source } = await repositoryFixture("project", "first");
+    await appendFile(paths.input, `second,${source.path},${source.revision}\n`);
+    const run = mock(completeRun);
+    const configured = options(paths, client(run));
+    const { resultsPath } = await runMultiscan(configured);
+    const receipts = await results(resultsPath);
+    for (const row of receipts) delete row["scanId"];
+    await writeFile(resultsPath, jsonLines(receipts) + "\n");
+    expect(await runMultiscan(configured)).toMatchObject({
+      completed: 2,
+      skipped: 2,
+    });
+    const destination = receipts[0]!["outputDir"] as string;
+    const donor = receipts[1]!["outputDir"] as string;
+    await rename(destination, join(paths.root, "original"));
+    await cp(donor, destination, { recursive: true });
+    const recoverScan = mock(rejecting("Rejected bundles must not be resumed"));
+    expect(await runMultiscan({ ...configured, recoverScan })).toMatchObject({
+      completed: 2,
+      skipped: 1,
+      failed: 0,
+    });
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(recoverScan).not.toHaveBeenCalled();
+    expect(await artifactBytes(destination)).toEqual(
+      await artifactBytes(donor),
+    );
+    expect((await results(resultsPath)).at(-1)).toMatchObject({
+      id: "first",
+      attempt: 2,
+    });
+  });
+
   test("reuses configured paths after the checkout has been removed", async () => {
     const { paths } = await repositoryFixture("configured");
     const { configured, run } = await sealed(paths, {

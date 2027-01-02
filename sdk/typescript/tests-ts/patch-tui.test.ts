@@ -74,6 +74,11 @@ async function press(app: App, ...keys: string[]) {
   for (const key of keys) await update(() => app.stdin.write(key));
 }
 
+async function resize(app: App, size: { columns?: number; rows?: number }) {
+  Object.defineProperties(app.stdout, Object.getOwnPropertyDescriptors(size));
+  await update(() => app.stdout.emit("resize"));
+}
+
 async function readDetails(app: App) {
   const frames = [app.lastFrame()];
   for (let page = 0; page < 12; page++) {
@@ -197,8 +202,7 @@ test("caches the selected source excerpt across resize and excludes links outsid
   const { app } = renderSelection([finding!], repository);
   // Resizing rewraps the source excerpt already displayed for this finding.
   await writeFile(join(repository, "src", "finding-1.ts"), "file changed");
-  Object.defineProperty(app.stdout, "columns", { value: 110 });
-  await update(() => app.stdout.emit("resize"));
+  await resize(app, { columns: 110 });
 
   const reviewed = await readDetails(app);
   expect(reviewed).toContain("src/finding-1.ts:5–6 · sink");
@@ -221,6 +225,7 @@ test("combines the high severity preset, individual selection and an optional dr
   const { app, selected } = renderSelection(
     findings(["high", "medium", "low"]),
   );
+  expect(app.lastFrame()).toContain("1 critical · 2 high · 3 medium · 4 low");
   await press(app, "2");
   expect(app.lastFrame()).toContain("1/3 selected");
   await press(app, down + " ", "r");
@@ -238,6 +243,10 @@ test("combines the high severity preset, individual selection and an optional dr
 test("submits the current selection when keys arrive together", async () => {
   for (const [keys, expected] of [
     ["n" + enter, null],
+    [
+      "n34" + enter,
+      { severity: "low", occurrenceIds: ["occ_1", "occ_2", "occ_3"] },
+    ],
     [
       "r" + enter,
       {
@@ -366,21 +375,19 @@ test("wraps wide details and preserves controls after a narrow resize", async ()
     [60, 15],
     [40, 16],
     [32, 10],
-  ]) {
-    Object.defineProperties(app.stdout, {
-      columns: { configurable: true, value: columns },
-      rows: { configurable: true, value: rows },
-    });
-    await update(() => app.stdout.emit("resize"));
+  ] as const) {
+    await resize(app, { columns, rows });
     const frame = app.lastFrame()!;
     expect(frame).toContain("q skip");
     expect(frame).toContain("r toggle");
-    expect(frame.split("\n").length).toBeLessThan(rows!);
+    expect(frame.split("\n").length).toBeLessThan(rows);
     if (columns === 80) {
       expect(frame).toContain("TAIL");
       expect(frame).toContain("IMPORTANT-END");
-    } else if (columns === 60) expect(frame).toContain("DETAILS");
-    else {
+    } else if (columns === 60) {
+      expect(frame).toContain("DETAILS");
+      expect(frame).toContain("1–4 critical to low");
+    } else {
       await press(app, "\t");
       expect(app.lastFrame()).toContain("DETAILS");
       if (columns === 40)
@@ -470,14 +477,12 @@ test("uses the current finding and viewport for every buffered scroll key", asyn
   expect(app.lastFrame()).toContain("DETAILS  30–42/");
 
   const wideRows = Number(detailRange()[2]);
-  Object.defineProperty(app.stdout, "columns", { value: 50 });
-  await update(() => app.stdout.emit("resize"));
+  await resize(app, { columns: 50 });
   expect(Number(detailRange()[2])).toBeGreaterThan(wideRows);
   await press(app, pageDown.repeat(40));
   expect(app.lastFrame()).toContain("occ_2");
   const lastPageStart = Number(detailRange()[1]);
-  Object.defineProperty(app.stdout, "rows", { value: 38 });
-  await update(() => app.stdout.emit("resize"));
+  await resize(app, { rows: 38 });
   expect(app.lastFrame()).toContain(`DETAILS  ${lastPageStart - 10}–`);
   await press(app, pageDown + pageUp);
   const previousPage = app.lastFrame();
