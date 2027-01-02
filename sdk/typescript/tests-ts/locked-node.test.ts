@@ -435,10 +435,37 @@ codec@^1:
     ]);
 });
 
+test("Yarn decodes registry names and versions without losing neighboring releases", () => {
+  const parse = lockfileParser("yarn.lock")!;
+  const paths = [
+    "%6Dod/-/%6Dod-1.2.3.tgz",
+    "@bad%%32fmod/-/mod-1.2.3.tgz",
+    "other/-/other-1.%32.3.tgz",
+    "%40lib%2Fmod/%2D/%40lib%2Fmod-1.2.3.tgz",
+  ];
+  const lock = paths
+    .map(
+      (path, i) =>
+        `alias${i}@1:\n  version "1.2.3"\n  resolved "https://registry.npmjs.org/${path}"`,
+    )
+    .join("\n");
+  expect(parse(lock)).toEqual(
+    ["mod", "other", "@lib/mod"].map((name) => ({
+      ecosystem: "npm",
+      name,
+      version: "1.2.3",
+    })),
+  );
+});
+
 test("Yarn does not infer public npm releases from a filename or protocol", () => {
   const warnings: string[] = [];
   const parse = lockfileParser("web/yarn.lock", (m) => warnings.push(m))!;
   const lock = [
+    "https://registry.npmjs.org/mod%2F-%2Fmod-1.2.3.tgz",
+    "https://registry.npmjs.org/mod%2F-/mod-1.2.3.tgz",
+    "https://registry.npmjs.org/mod/-%2fmod-1.2.3.tgz",
+    "https://registry.npmjs.org/@lib%252fmod/-/mod-1.2.3.tgz",
     "https://registry.npmjs.org.example/codec/-/codec-1.2.3.tgz",
     "https://registry.yarnpkg.com@mirror.example/codec/-/codec-1.2.3.tgz",
     "https://registry.npmjs.org/codec/-/codec-2.0.0.tgz",

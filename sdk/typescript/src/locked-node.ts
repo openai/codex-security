@@ -222,10 +222,17 @@ function yarnRelease(url: string, version: string) {
       tarball.origin !== "https://registry.yarnpkg.com")
   )
     return;
-  const path = tarball.pathname
-    .slice(1)
+  // decodeURI leaves %2F escaped. Expand the scope separator first so
+  // double-encoded text cannot create a new path boundary.
+  const encoded = tarball.pathname
     .replaceAll("%40", "@")
-    .replace(/%2f/giu, "/");
+    .replace(/(\/@[^/]+?)%2f/giu, "$1/");
+  let path;
+  try {
+    path = decodeURI(encoded).slice(1);
+  } catch {
+    return;
+  }
   const name = path.split("/-/", 1)[0]!;
   if (matchesNpmTarball(path, name, version))
     return packageRelease("npm", { name, version })[0];
