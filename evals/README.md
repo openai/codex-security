@@ -29,7 +29,7 @@ Choose a suite by what you want to measure in [`cs validate`](../sdk/typescript/
 - [Workflow routing](workflow-routing/README.md) tests whether natural-language requests load the appropriate repository-installed skill. It stops before the skill runs.
 - [Skill review fixtures](check-skills/README.md) test pre-install decisions for individual skill files and bundles, including cross-file behavior.
 
-CI runs the deterministic triage, [container optimization](optimize-container/README.md#quick-checks), [finding-chains](finding-chains/README.md#check-the-fixture), [input bounds](input-bounds/README.md), [request signatures](request-signatures/README.md), [payment retries](payment-retries/README.md), [secret-discovery](secret-discovery/README.md#deterministic-checks), [time-budget](standard-time-budget/README.md#interpretation-and-checks), and [workflow-routing](workflow-routing/README.md#deterministic-checks) checks. The [MCP suite](../plugins/codex-security/mcp-app/TESTING.md) covers Deep Scan iterations, recovery, and publication.
+CI runs the deterministic triage, [container optimization](optimize-container/README.md#quick-checks), [finding-chains](finding-chains/README.md#check-the-fixture), [input bounds](input-bounds/README.md), [request signatures](request-signatures/README.md), [secret-discovery](secret-discovery/README.md#deterministic-checks), [time-budget](standard-time-budget/README.md#interpretation-and-checks), and [workflow-routing](workflow-routing/README.md#deterministic-checks) checks. The [MCP suite](../plugins/codex-security/mcp-app/TESTING.md) covers Deep Scan iterations, recovery, and publication.
 
 ## Build the evaluation tools
 

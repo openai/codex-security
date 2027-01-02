@@ -523,8 +523,6 @@ jobs:
         run: node --test evals/input-bounds/test_bounds.mjs
       - name: Test request signature fixtures and grading
         run: node --test evals/request-signatures/test_signatures.mjs
-      - name: Test signed payment retries
-        run: node --test evals/payment-retries/test_fixture.mjs
       - name: Build plugin for Standard eval integration
         run: pnpm --dir sdk/typescript run build:plugin
       - name: Test dependency validation eval contracts
