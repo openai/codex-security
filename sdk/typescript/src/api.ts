@@ -6413,14 +6413,20 @@ export async function readFindingPage(
 
 export async function* findingPages(
   workbench: FindingReader,
-  query: FindingQuery,
+  query: FindingQuery & { allPages?: true },
   lookup = true,
 ): AsyncGenerator<JsonObject[] | undefined> {
   while (true) {
     const result = await readFindingPage(workbench, query, lookup);
     yield result?.findings;
     if (result?.next == null) return;
-    query = { ...query, scanId: result.selected, offset: result.next };
+    // External workbenches continue with ordinary single-page requests.
+    query = {
+      ...query,
+      allPages: undefined,
+      scanId: result.selected,
+      offset: result.next,
+    };
     lookup = false;
   }
 }
@@ -6433,11 +6439,13 @@ export async function listRepositoryFindings(
   const findings: JsonObject[] = [];
   const selector = typeof target === "string" ? { targetId: target } : target;
   for await (const page of findingPages(workbench, {
+    allPages: true,
     ...selector,
     status: status === "open" ? status : undefined,
   })) {
     if (!page) return undefined;
-    findings.push(...page);
+    // A complete snapshot can exceed the argument limit for push(...page).
+    for (const finding of page) findings.push(finding);
   }
   return findings;
 }

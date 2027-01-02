@@ -9,6 +9,7 @@ import { openArtifactRoot } from "../scan-read-root";
 import { isScanStart, commands, isCommand, payloadKey } from "./cli-options";
 import { absolutePath, canonicalScanRoot, statePath } from "./state-path";
 import { dispatchWorkbench, pollProgress } from "./commands";
+import { listGlobalFindings } from "./finding-index";
 import { databaseInfo, workbenchDatabasePath } from "./database";
 
 const flags = new Set(
@@ -138,6 +139,7 @@ const invocation = z
     input: z.string().optional(),
     inputBase64: z.base64().optional(),
     confirmOutput: z.boolean().optional(),
+    streamFindingPages: z.boolean().optional(),
     configuredState: z.string().optional(),
   })
   .refine(
@@ -146,7 +148,11 @@ const invocation = z
     "Specify only one of input or inputBase64.",
   );
 
-export async function workbenchCli(value: unknown, stdin?: () => Buffer) {
+export async function workbenchCli(
+  value: unknown,
+  stdin?: () => Buffer,
+  emitPage?: (page: unknown) => void,
+) {
   const request = invocation.parse(value);
   const {
     args: [command, ...args],
@@ -266,6 +272,16 @@ export async function workbenchCli(value: unknown, stdin?: () => Buffer) {
       workbenchDatabasePath(stateDirectory),
       payload.scanId as string,
       true,
+    );
+  if (
+    command === "list-global-findings" &&
+    request.streamFindingPages &&
+    emitPage
+  )
+    return listGlobalFindings(
+      workbenchDatabasePath(stateDirectory),
+      payload,
+      emitPage,
     );
   return dispatchWorkbench(command, stateDirectory, payload);
 }

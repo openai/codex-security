@@ -10,6 +10,7 @@ export { executablePathForSpawn } from "./executable-path.js";
 import {
   contractHelper,
   bundledPluginRoot,
+  findBundledPluginRoot,
   hasPluginManifest,
 } from "./bundled-plugin.js";
 export {
@@ -1367,6 +1368,26 @@ export async function runWorkbench(
 ): Promise<JsonObject> {
   const { signal, environment } = options;
   signal?.throwIfAborted();
+  const requestPages =
+    args[0] === "list-global-findings" && args[1] === "--all-pages";
+  const bundle = requestPages ? await findBundledPluginRoot() : undefined;
+  const streamPages =
+    bundle !== undefined && (await sameFile(options.pluginRoot, bundle));
+  if (requestPages) args = [args[0]!, ...args.slice(2)];
+  const findings: JsonObject[] = [];
+  let lastPage: JsonObject | undefined;
+  function readPage(line: string) {
+    const page: JsonObject = JSON.parse(line);
+    if (
+      !Array.isArray(page["findings"]) ||
+      page["offset"] !== findings.length ||
+      (lastPage && lastPage["nextOffset"] !== page["offset"])
+    ) {
+      throw new Error("Invalid workbench finding page.");
+    }
+    findings.push(...(page["findings"] as JsonObject[]));
+    lastPage = page;
+  }
   let stdout: string;
   try {
     const configuredState =
@@ -1455,6 +1476,7 @@ export async function runWorkbench(
         args: args.map((value) => value.toWellFormed()),
         input,
         confirmOutput: registrationHandshake,
+        streamFindingPages: streamPages || undefined,
       });
     }
     signal?.throwIfAborted();
@@ -1487,7 +1509,11 @@ export async function runWorkbench(
             return signal;
           }
         : signal,
-      { registrationHandshake, verifyImport },
+      {
+        registrationHandshake,
+        verifyImport,
+        onStdoutLine: streamPages ? readPage : undefined,
+      },
     );
     if (!result.success) {
       const WorkbenchError =
@@ -1510,6 +1536,15 @@ export async function runWorkbench(
   }
   let result: unknown;
   try {
+    if (streamPages) {
+      if (!lastPage || lastPage["nextOffset"] !== null || stdout.trim()) {
+        throw new Error("Incomplete workbench finding pages.");
+      }
+      return {
+        findings,
+        projectionAvailable: lastPage["projectionAvailable"] === true,
+      };
+    }
     result = JSON.parse(stdout);
   } catch (error) {
     throw new CodexSecurityError(
@@ -3629,6 +3664,7 @@ const disconnectedCodes = [
 export function captureCommandOutput(
   child: ChildProcessWithoutNullStreams,
   control?: Duplex,
+  onStdoutLine?: (line: string) => void,
 ) {
   const output: { stdout: string; stderr: string; error?: Error } = {
     stdout: "",
@@ -3640,7 +3676,19 @@ export function captureCommandOutput(
   };
   control?.on("error", inputError);
   child.stdout.setEncoding("utf8").on("data", (chunk) => {
-    output.stdout += chunk;
+    if (!onStdoutLine) {
+      output.stdout += chunk;
+      return;
+    }
+    if (output.error) return;
+    const lines = chunk.split("\n");
+    lines[0] = output.stdout + lines[0];
+    output.stdout = lines.pop()!;
+    try {
+      for (const line of lines) onStdoutLine(line);
+    } catch (error) {
+      output.error = error as Error;
+    }
   });
   child.stderr.setEncoding("utf8").on("data", (chunk) => {
     output.stderr += chunk;
@@ -3661,10 +3709,12 @@ export async function runCodexCommand(
   {
     registrationHandshake = false,
     verifyImport,
+    onStdoutLine,
     cwd,
   }: {
     registrationHandshake?: boolean;
     verifyImport?: () => Promise<void>;
+    onStdoutLine?: (line: string) => void;
     cwd?: string;
   } = {},
 ): Promise<CodexCommandResult> {
@@ -3692,7 +3742,7 @@ export async function runCodexCommand(
     },
   );
   const control = child.stdio[3] as Duplex | undefined;
-  const output = captureCommandOutput(child, control);
+  const output = captureCommandOutput(child, control, onStdoutLine);
   const authorizeTransaction = async (channel: Duplex) => {
     // Keep cancellation active until the host authorizes the transaction.
     if (verifyImport) await verifyImport();
