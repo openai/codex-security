@@ -4,6 +4,7 @@ import { lstatSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
+import type { DeepScanRunState } from "../deep-scan/types.js";
 import { parseJson } from "../helpers/json";
 import {
   databaseDecoder,
@@ -38,6 +39,7 @@ import {
   upsertWorker,
   type Worker,
 } from "./deep-workers";
+import { collectTerminalUsage } from "./scan-usage";
 import { optionalText } from "./scan-text";
 import { transaction } from "./transaction";
 
@@ -115,13 +117,14 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
     throw new Error("Codex Security Deep Scan orchestration state not found.");
   const state = parseJson(decode.decode(row.state as Uint8Array)) as {
     schemaVersion: number;
+    completedAt: string | null;
     workflowVersion: string;
     updatedAt: string;
     terminalReason: string | null;
     coordinatorGeneration: number;
     dispatchedCount: number;
     completionSequence: number;
-    status: string;
+    status: DeepScanRunState["status"];
     phase: string;
     manifestPath: string | null;
     createdAt: string;
@@ -150,6 +153,9 @@ function runState(db: DatabaseSync, scanId: string, decode: TextDecoder) {
 export type DeepState = ReturnType<typeof runState>["state"];
 
 export type DeepScanCommand = keyof typeof requests;
+export type DeepScanInputs = {
+  [K in DeepScanCommand]: z.input<(typeof requests)[K]>;
+};
 
 export function isDeepScanCommand(command: string): command is DeepScanCommand {
   return Object.hasOwn(requests, command);
@@ -160,10 +166,11 @@ export async function deepScanCommand(
   stateDirectory: string,
   payload: unknown,
 ) {
-  const parsed = requests[command].safeParse(payload);
-  if (!parsed.success) throw new Error(`Invalid ${command} request.`);
   type Request = z.infer<(typeof requests)[DeepScanCommand]>;
-  const request = parsed.data as Request;
+  const schema: z.ZodType<Request> = requests[command];
+  const parsed = schema.safeParse(payload);
+  if (!parsed.success) throw new Error(`Invalid ${command} request.`);
+  const request = parsed.data;
   const writing = command !== "get-deep-scan";
   const locked =
     command === "claim-deep-scan-coordinator" ||
@@ -278,7 +285,7 @@ export async function deepScanCommand(
         throw new DeepStateUnavailable();
       let plan: DeepPublication | undefined;
       if (command === "claim-deep-scan-coordinator" && "threadId" in request) {
-        const lease = request as z.infer<typeof claim>;
+        const lease: z.infer<typeof claim> = request;
         const token =
           row.token === null ? null : decode.decode(row.token as Uint8Array);
         requireClaim({ row, token }, lease.claimToken, deepClaimError);
@@ -401,7 +408,21 @@ export async function deepScanCommand(
           },
         };
       };
-      return plan ? deferPublication(db, scanId, plan, response) : response();
+      const result = plan
+        ? deferPublication(db, scanId, plan, response)
+        : response();
+      // A resumed coordinator may fail without fail-scan. A pause has no
+      // completion timestamp. Collect after commit, before draft publication.
+      const end =
+        plan?.kind === "stopped" ? plan.completedAt : state.completedAt;
+      if (command !== "fail-deep-scan" || !end) return result;
+      return async () => {
+        await collectTerminalUsage(db, stateDirectory, scanId, end).catch(
+          (error: Error) =>
+            console.error("Session collection failed:", error.message),
+        );
+        return typeof result === "function" ? result() : result;
+      };
     };
     if ("targetPath" in request)
       return await launchDeepScan(db, decode, request, (scanId, extra) =>

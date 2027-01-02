@@ -1,11 +1,7 @@
 import { isAbsolute } from "node:path";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v4";
 import { boardRequest, type BoardHost } from "../../server/board-host.ts";
-import {
-  readingAnnotations,
-  writingAnnotations,
-} from "../../server/tool-annotations.ts";
+import type { ToolRegistry } from "../../server/tool-annotations.ts";
 import type { BoardConnection } from "../index.ts";
 import type { openBindings } from "./bindings.ts";
 import { challenge, threat, trace, validate, discovery } from "./schemas.ts";
@@ -249,7 +245,10 @@ async function review(
 }
 
 /** Register only on the parent server, never the artifact-writer server. */
-export function registerThoroughTools(server: McpServer, host: BoardHost) {
+export function registerThoroughTools(
+  modelTools: ToolRegistry<"model">,
+  host: BoardHost,
+) {
   let cached: { dataDir: string; cache: CoverageCache } | undefined;
   const coordinator: Coordinator = {
     host,
@@ -259,41 +258,25 @@ export function registerThoroughTools(server: McpServer, host: BoardHost) {
       return cached.cache;
     },
   };
-  const _meta = { ui: { visibility: ["model"] } };
-  server.registerTool(
+  modelTools.write(
     "plan_codex_security_thorough_scan",
-    {
-      title: "Plan a thorough scan",
-      inputSchema: planInput,
-      _meta,
-      annotations: writingAnnotations,
-      description:
-        "Inventory a user-selected Git tree and create its durable review board. Makes no model calls. Returns the board ID, pinned commit and coverage denominator.",
-    },
+    planInput,
+    "Plan a thorough scan",
+    "Inventory a user-selected Git tree and create its durable review board. Makes no model calls. Returns the board ID, pinned commit and coverage denominator.",
     (q, extra) => plan(coordinator, extra, q),
   );
-  server.registerTool(
+  modelTools.nonIdempotentWrite(
     "run_codex_security_thorough_scan",
-    {
-      title: "Run or resume thorough reviews",
-      inputSchema: runInput,
-      _meta,
-      annotations: { ...writingAnnotations, idempotentHint: false },
-      description:
-        "Spend the user-approved budget on ready tickets. Each claim can start one native Codex review. Cancellation preserves accepted work. Check Get before authorizing more reviews after an interruption.",
-    },
+    runInput,
+    "Run or resume thorough reviews",
+    "Spend the user-approved budget on ready tickets. Each claim can start one native Codex review. Cancellation preserves accepted work. Check Get before authorizing more reviews after an interruption.",
     (q, extra) => resume(coordinator, extra, q),
   );
-  server.registerTool(
+  modelTools.read(
     "get_codex_security_thorough_scan",
-    {
-      title: "Check thorough scan coverage",
-      inputSchema: getInput,
-      _meta,
-      annotations: readingAnnotations,
-      description:
-        "Reconcile saved evidence with the planned Git tree. Gaps include unfinished source reviews, unanswered assumption challenges and unresolved candidates. Inspect all files, challenges, candidates, reportable findings, issues or lines of the threat model. Makes no model calls.",
-    },
+    getInput,
+    "Check thorough scan coverage",
+    "Reconcile saved evidence with the planned Git tree. Gaps include unfinished source reviews, unanswered assumption challenges and unresolved candidates. Inspect all files, challenges, candidates, reportable findings, issues or lines of the threat model. Makes no model calls.",
     (q, extra) => resume(coordinator, extra, q),
   );
 }

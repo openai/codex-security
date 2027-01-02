@@ -22,9 +22,8 @@ import {
 } from "../contract-values";
 import { surfaceDispositionSchema } from "../artifact-contracts";
 import { receiptChecker } from "../coverage-publication";
-import type { FindingsDocument, ScanManifest } from "../models";
-import { isRecord } from "../record";
-import type { FindingScope } from "../scan-finalization";
+import { isArray, isRecord } from "../record";
+import type { CompletionBinding, FindingScope } from "../scan-finalization";
 import { openScanReadRoot } from "../scan-read-root";
 import { readCompletionArtifact } from "./completion-binding";
 import {
@@ -59,7 +58,7 @@ export function addStoppedReview(
   outcome: string,
   message: unknown,
 ) {
-  const deferred = Array.isArray(review.deferred) ? review.deferred : [];
+  const deferred = isArray(review.deferred) ? review.deferred : [];
   const reason = stripScanText(
     `Scan ${outcome}; saved findings and pending review were preserved. ${message ?? ""}`,
   );
@@ -145,7 +144,7 @@ export function recoverUnsealedCoverage(
             row.disposition = "needs_follow_up";
           }
           const refs: string[] = [];
-          if (!Array.isArray(row.receiptRefs)) {
+          if (!isArray(row.receiptRefs)) {
             warnings.push(
               `Skipped malformed receipt references for coverage surface ${index + 1}: expected an array.`,
             );
@@ -165,12 +164,11 @@ export function recoverUnsealedCoverage(
         }
         saved.push(row);
       }
+      // Older files can record a pending review by reason alone. Apply the
+      // draft writer's identity rules after unsafe rows have been removed.
+      if (key === "deferred" && saved.some((row) => row.id === undefined))
+        coverage.deferred = normalizeDeferred(saved);
     }
-    // Older files can record a pending review by reason alone. Apply the
-    // draft writer's identity rules after unsafe rows have been removed.
-    const pending = coverage.deferred;
-    if (Array.isArray(pending) && pending.some((row) => row.id === undefined))
-      coverage.deferred = normalizeDeferred(pending);
     deferDiscardedFindings(coverage, discardedFindings);
   } finally {
     root.close();
@@ -461,7 +459,12 @@ export function observeDrafts(
         const value = parseContractJson(head.data);
         if (
           !isRecord(value) ||
-          (previous && Object.keys(value).length !== 1) ||
+          (previous &&
+            Object.keys(value).some(
+              (key) =>
+                key !== "checkpoint" &&
+                (location !== "" || key !== "inputCheckpoint"),
+            )) ||
           !validHead(value, (name) => names.includes(name))
         )
           throw new Error("Saved checkpoint head is invalid.");
@@ -552,22 +555,45 @@ function retainParentReport(reports: Fields[], finding: Fields) {
   if (!superseded) reports.push(finding);
 }
 
-// Parent reports sometimes incorporate one worker observation in a larger
-// finding. Only the explicitly recorded source can be suppressed. A shared
-// candidate ID alone does not establish that two reports are the same.
-function incorporated(parent: Fields, workerId: string, report: Fields) {
-  const sources = provenance(parent).sourceFindings;
-  if (!Array.isArray(sources)) return false;
-  return sources.some(
-    (source) =>
-      isRecord(source) &&
-      typeof source.id === "string" &&
-      source.id.startsWith(workerId + ":") &&
-      isRecord(source.finding) &&
-      sameObservation(source.finding, report) &&
-      source.finding.summary === report.summary &&
-      isDeepStrictEqual(source.finding.severity, report.severity),
+// Publication can assign an ID to an unnamed draft or rename a collision.
+// Only the owning worker can revise a report under its original ID.
+function represents(parent: Fields, draft: Fields, workerIdentity?: unknown) {
+  if (!sameObservation(parent, draft)) return false;
+  if (draft.identity === undefined)
+    return isDeepStrictEqual(parent.rootCause, draft.rootCause);
+  return (
+    isDeepStrictEqual(parent.identity, draft.identity) ||
+    isDeepStrictEqual(workerIdentity, draft.identity)
   );
+}
+
+// A reduction can change a report's description. When it lists its
+// sources, only the original worker observations establish coverage.
+function incorporated(
+  parent: Fields,
+  workerId: string,
+  report: Fields,
+  strengthened: boolean,
+) {
+  const { sourceFindings, workerId: owner } = provenance(parent);
+  const matches = (row: Fields) =>
+    represents(row, report) &&
+    row.summary === report.summary &&
+    isDeepStrictEqual(row.severity, report.severity) &&
+    isDeepStrictEqual(row.rootCause, report.rootCause);
+  if (Array.isArray(sourceFindings))
+    return sourceFindings.some(
+      (source) =>
+        isRecord(source) &&
+        typeof source.id === "string" &&
+        source.id.startsWith(workerId + ":") &&
+        isRecord(source.finding) &&
+        matches(source.finding),
+    );
+  if (owner !== undefined) return false;
+  return strengthened && report.identity !== undefined
+    ? represents(parent, report)
+    : matches(parent);
 }
 
 function combineReports(
@@ -581,18 +607,8 @@ function combineReports(
   const added: Fields[] = [];
   for (const observation of worker) {
     if (
-      parent.some(
-        (row) =>
-          incorporated(row, id, observation) ||
-          (provenance(row).workerId === undefined &&
-            sameObservation(row, observation) &&
-            ((row.summary === observation.summary &&
-              isDeepStrictEqual(row.severity, observation.severity)) ||
-              (!latest &&
-                reduced.has(row) &&
-                row.identity !== undefined &&
-                !Array.isArray(provenance(row).sourceFindings) &&
-                isDeepStrictEqual(row.identity, observation.identity)))),
+      parent.some((row) =>
+        incorporated(row, id, observation, !latest && reduced.has(row)),
       )
     )
       continue;
@@ -600,7 +616,8 @@ function combineReports(
       (row, i) =>
         !claimed.has(i) &&
         provenance(row).workerId === id &&
-        sameObservation(row, observation),
+        !Array.isArray(provenance(row).sourceFindings) &&
+        represents(row, observation, provenance(row).preservedIdentity),
     );
     if (index === -1) {
       added.push(observation);
@@ -695,7 +712,7 @@ function reconcileSurfaces(
     const source = origin.sourceId ?? String(row.id).slice(id.length + 1);
     const saved = remaining.get(source)?.shift();
     if (saved) {
-      if (Array.isArray(saved.receiptRefs) && Array.isArray(row.receiptRefs))
+      if (isArray(saved.receiptRefs) && isArray(row.receiptRefs))
         saved.receiptRefs = [
           ...new Set([...saved.receiptRefs, ...row.receiptRefs]),
         ];
@@ -723,7 +740,7 @@ function reconcileSurfaces(
     return true;
   });
   worker.deferred = (worker.deferred as Fields[]).filter((task) => {
-    if (!Array.isArray(task.surfaceIds) || !task.surfaceIds.length) return true;
+    if (!isArray(task.surfaceIds) || !task.surfaceIds.length) return true;
     if (task.surfaceIds.every((key) => settled.has(key))) return false;
     task.surfaceIds = task.surfaceIds.map((key) => links.get(key) ?? key);
     return true;
@@ -733,18 +750,13 @@ function reconcileSurfaces(
 export async function captureSavedResults(
   dir: string,
   scanId: string,
-  binding: Fields,
+  binding: CompletionBinding,
   workers: SavedWorker[],
   warnings: string[],
   options: RecoveryOptions,
 ) {
-  const scope = isRecord(binding.scope) ? binding.scope : {};
-  const includePaths = Array.isArray(scope.includePaths)
-    ? scope.includePaths
-    : ["."];
-  const excludePaths = Array.isArray(scope.excludePaths)
-    ? scope.excludePaths
-    : [];
+  const { scope } = binding;
+  const { includePaths, excludePaths } = scope;
   const {
     frozenSourceDigests,
     checkpointHeads = {},
@@ -769,13 +781,13 @@ export async function captureSavedResults(
   const recoverParent = stoppedDiff || (stopped && scanMode === "standard");
   const discarded: string[] = [];
   async function recoverParentFindings(document: Fields) {
-    const draft = { scanId, findings: document.findings } as FindingsDocument;
+    const draft = { scanId, findings: document.findings };
     const skipped = await recoverUnsealedFindings(
-      { id: scanId, target: binding.target, scope } as ScanManifest["scan"],
-      draft,
+      { id: scanId, target: binding.target, scope },
+      { draft },
       dir,
       warnings,
-      { findingScope: stoppedDiff, beforeReconciliation: true },
+      { findingScope: stoppedDiff },
     );
     document.findings = draft.findings;
     discarded.push(...skipped);
@@ -925,12 +937,19 @@ export async function captureSavedResults(
         throw new Error("Invalid saved reduction.");
       // Only models salvaged from a discovery attempt have a recovered origin.
       if (canSelectModel) selectModel(result.threatModel, source);
-      for (const row of inScope(result.findings.filter(isRecord)))
-        if (!parent.some((current) => sameObservation(current, row))) {
-          restorePublicationIdentity(row);
-          reduced.add(row);
-          parent.push(row);
+      // The reduction already separated its own reports. Compare them only
+      // with the parent draft, never with each other.
+      const drafted = parent.slice();
+      for (const row of inScope(result.findings.filter(isRecord))) {
+        restorePublicationIdentity(row);
+        const index = drafted.findIndex((draft) => represents(draft, row));
+        if (index !== -1) {
+          drafted.splice(index, 1);
+          continue;
         }
+        reduced.add(row);
+        parent.push(row);
+      }
       parentTime = Math.max(
         parentTime,
         saved?.modifiedMs ?? observedMillis(bytes!.modified),
@@ -958,7 +977,7 @@ export async function captureSavedResults(
         scanRoot: dir,
         scanId,
         mode: scanMode,
-        status: typeof binding.status === "string" ? binding.status : undefined,
+        status: binding.status,
         recoverParentFindings:
           !id && recoverParent ? recoverParentFindings : undefined,
         layout: id ? "worker" : "scan",
@@ -1004,7 +1023,9 @@ export async function captureSavedResults(
         !!id,
       );
     // Compare the published JSON representation, including -0 becoming 0.
-    const rows = inScope(JSON.parse(JSON.stringify(input.findings)));
+    const rows = inScope(
+      JSON.parse(JSON.stringify(input.findings)) as typeof input.findings,
+    );
     const reports: Fields[] = [];
     for (const row of rows) {
       const finding = retainedFinding(row, id);
@@ -1041,9 +1062,9 @@ export async function captureSavedResults(
         !!recovered.source &&
         result === digest(recovered.source);
       const review = structuredClone(input.reviewState) as Fields;
-      if (Array.isArray(review.surfaces))
+      if (isArray(review.surfaces))
         for (const surface of review.surfaces) {
-          if (isRecord(surface.provenance))
+          if (isRecord(surface) && isRecord(surface.provenance))
             delete surface.provenance.scanReceiptRefs;
         }
       const projected: Fields = {};
@@ -1068,8 +1089,8 @@ export async function captureSavedResults(
           coverageTime > recovered.modifiedMs,
         );
         for (const [key, values] of Object.entries(projected)) {
-          if (!Array.isArray(values)) continue;
-          const rows = (coverage[key] ??= []) as Fields[];
+          if (!isArray(values)) continue;
+          const rows = (coverage[key] ??= []) as unknown[];
           for (const row of values)
             if (!rows.some((saved) => isDeepStrictEqual(saved, row)))
               rows.push(row);
@@ -1086,11 +1107,13 @@ export async function captureSavedResults(
       "reviews",
     ]) {
       const records = (input.reviewState as Fields)[key];
-      if (!Array.isArray(records)) continue;
+      if (!isArray(records)) continue;
       const out = (coverage[key] ??= []) as Fields[];
       for (const record of records) {
         const row: Fields =
-          typeof record === "string" ? { question: record } : { ...record };
+          typeof record === "string"
+            ? { question: record }
+            : { ...(typeof record === "object" ? record : {}) };
         if (id) {
           // A resolved task carries its owner in the ID and accepts only id and reason.
           if (key !== "resolvedDeferred") row.workerId = id;

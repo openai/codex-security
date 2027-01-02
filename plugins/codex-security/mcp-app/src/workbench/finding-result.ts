@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
 import { truncateUtf8 } from "../helpers/source-preview";
+import { locationLimit, previewPath, previewText } from "./finding-text";
 import { isRecord } from "../record";
 import { artifactPaths, noPatch, patchPreview } from "./finding-artifacts";
 import type { FindingOccurrence } from "./finding-page";
@@ -15,7 +16,7 @@ function level(details: unknown, value: string) {
   };
 }
 
-export const locationLimit = 8;
+export { locationLimit };
 
 export function previewLocations(
   source: NonNullable<ReturnType<typeof sourceForScan>>,
@@ -24,7 +25,7 @@ export function previewLocations(
   const locations = [];
   const citations: Location[] = [];
   for (const location of sites) {
-    const path = truncateUtf8(location.path, 2048);
+    const path = previewPath(location.path);
     if (path === location.path) citations.push(location);
     const absolute = source.absolutePath(location.path);
     locations.push({
@@ -74,7 +75,8 @@ export function renderFindings(
        FROM (SELECT relative_path,role,start_line,end_line
              FROM finding_locations WHERE occurrence_id=page.value
              ORDER BY CASE WHEN role='root_control' THEN 0 ELSE 1 END, sort_order LIMIT ${locationLimit})) AS sites,
-      (SELECT json_object('status',status,'closeReason',close_reason,'note',note,'updatedAt',updated_at)
+      (SELECT json_patch(json_object('status',status,'closeReason',close_reason,'note',note,'updatedAt',updated_at),
+                          json_object('fixedRevision',fixed_revision))
        FROM finding_triage WHERE occurrence_id=page.value) AS decision,
       (SELECT json_object('requestId',request_id,'state',state,'version',version,
          'baseRevision',base_revision,'pendingAction',pending_action,
@@ -118,8 +120,7 @@ export function renderFindings(
       remediationState,
       remediation: truncateUtf8(row.remediation, 2000),
       severity: level(details.severity, row.severity),
-      summary: truncateUtf8(row.summary, 2000),
-      title: truncateUtf8(row.title, 512),
+      ...previewText(row),
       triage: decision ? parseJson(String(decision)) : { status: "open" },
       ...related?.get(row.id),
       ...(sourceExcerpt ? { sourceExcerpt } : {}),

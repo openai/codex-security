@@ -10,10 +10,12 @@ import {
 } from "./scan-comparison.js";
 import { CODEX_SECURITY_THREAD_SOURCES } from "./thread-source.js";
 import {
+  directGitChild,
   nullIfMissingFile,
   enclosingGitWorktreeRoot,
   gitOutput,
   normalizeRepository,
+  normalizeScanScope,
   normalizeTarget,
   readTargetDirectory,
   resolveTargetPath,
@@ -21,26 +23,28 @@ import {
   validatedGitEnvironment,
 } from "./targets.js";
 
+const componentSchema = z.strictObject({
+  name: z.string().trim().min(1),
+  paths: z.array(z.string().min(1)).min(1),
+});
+
+export type PlannedComponent = z.infer<typeof componentSchema>;
+
 /** @internal */
 export const componentPlanSchema = z.strictObject({
-  components: z
-    .array(
-      z.strictObject({
-        name: z.string().trim().min(1),
-        paths: z.array(z.string().min(1)).min(1),
-      }),
-    )
-    .min(1),
+  components: z.array(componentSchema).min(1),
 });
 
 export interface ComponentPlan {
-  components: Array<{ name: string; paths: string[] }>;
+  components: PlannedComponent[];
 }
 
 export interface ComponentPlanningOptions extends Pick<
   ReadOnlyCodexOptions,
   "config" | "environment" | "onWarning" | "signal"
 > {
+  /** @internal Paths the calling scan excludes. */
+  excludePaths?: readonly string[];
   /** @internal Calling surface, inherited from the component scan. */
   surface?: CodexSecuritySurface;
   /** @internal Authentication already selected by the calling scan. */
@@ -75,8 +79,20 @@ export async function planComponents(
   repository: string,
   options: ComponentPlanningOptions = {},
 ): Promise<ComponentPlan> {
-  repository = await normalizeRepository(repository, options.signal);
-  const files = await inventoryFiles(repository, options.signal);
+  const scope = await normalizeScanScope(
+    repository,
+    "repository",
+    options.excludePaths,
+    options.signal,
+  );
+  repository = scope.repository;
+  // Git lists raw bytes. Match ancestors before requiring descendant names
+  // to be valid UTF-8, including any on-disk spellings from the scan scope.
+  const excluded = new Set(scope.excludePaths.map(pathBytes));
+  const skip = excluded.size
+    ? (path: string) => coveredPath(path, excluded)
+    : undefined;
+  const files = (await inventoryFiles(repository, skip, options.signal)).sort();
   if (files.length === 0)
     throw new Error("No files found to divide into components.");
   return withReadOnlyCodex(
@@ -116,18 +132,12 @@ async function planBatches(
     const selected = new Set<string>();
     for (const { paths } of proposed.components) {
       for (const path of paths) {
-        const batchCount = batch.directories.get(path);
-        if (batchCount === undefined && !batchFiles.has(path)) {
+        if (!batchFiles.has(path) && !batch.complete(path)) {
+          const boundary = batch.directories.has(path)
+            ? "planning batch"
+            : "file inventory";
           throw new Error(
-            `Automatic component plan selected a path outside its file inventory: ${path}.`,
-          );
-        }
-        if (
-          batchCount !== undefined &&
-          batchCount !== batch.inventory.get(path)
-        ) {
-          throw new Error(
-            `Automatic component plan selected a path outside its planning batch: ${path}.`,
+            `Automatic component plan selected a path outside its ${boundary}: ${path}.`,
           );
         }
         if (selected.has(path)) throw overlappingPaths(path);
@@ -170,12 +180,7 @@ export function* componentPlanningBatches(
     const batch = indexBatch(subset, counts);
     const prompt = planningPrompt(batch);
     if (prompt.length <= MAX_PLANNING_PROMPT_CHARS) {
-      yield {
-        files: subset,
-        directories: batch.directories,
-        inventory: counts,
-        prompt,
-      };
+      yield { ...batch, inventory: counts, prompt };
       continue;
     }
     if (subset.length === 1) {
@@ -196,11 +201,12 @@ function indexBatch(
 ) {
   const entire = files.length === counts.get(".");
   const directories = entire ? counts : directoryCounts(files);
-  const complete = (path: string) => directories.get(path) === counts.get(path);
+  const complete = (path: string) =>
+    directories.has(path) && directories.get(path) === counts.get(path);
   const scopes = new Set<string>();
   if (entire) scopes.add(".");
   else for (const file of files) scopes.add(largestScope(file, complete));
-  return { files, directories, scopes: [...scopes] };
+  return { files, directories, complete, scopes: [...scopes] };
 }
 
 function planningPrompt({ files, directories, scopes }: PlanningBatch): string {
@@ -282,11 +288,17 @@ function directoryCounts(files: readonly string[]): Map<string, number> {
   return counts;
 }
 
+function pathBytes(path: string): string {
+  return Buffer.from(path).toString("latin1");
+}
+
 async function inventoryFiles(
   repository: string,
+  skip: ((pathBytes: string) => boolean) | undefined,
   signal?: AbortSignal,
 ): Promise<string[]> {
   signal?.throwIfAborted();
+  if (skip?.(".")) return [];
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   if (
     await enclosingGitWorktreeRoot(repository, signal, {
@@ -310,20 +322,35 @@ async function inventoryFiles(
       { encoding: "buffer" },
     );
     const files: string[] = [];
-    for (const path of stdout.toString("latin1").split("\0").filter(Boolean)) {
+    const rootBytes = pathBytes(repository);
+    for (const entry of stdout.toString("latin1").split("\0").filter(Boolean)) {
       signal?.throwIfAborted();
+      const path = entry.replace(/\/$/u, "");
+      if (skip?.(path)) continue;
       const bytes = Buffer.from(path, "latin1");
       const metadata = await lstat(
-        Buffer.from(
-          join(Buffer.from(repository).toString("latin1"), path),
-          "latin1",
-        ),
+        Buffer.from(join(rootBytes, path), "latin1"),
       ).catch(nullIfMissingFile);
       if (metadata?.isFile()) files.push(join(repository, utf8.decode(bytes)));
+      else if (metadata?.isDirectory()) {
+        // Git reports a nested checkout as one entry. Keep exclusions relative
+        // to the scan root while using the checkout's own index and ignore rules.
+        const name = utf8.decode(bytes);
+        const nested = await directGitChild(repository, name);
+        if (
+          !nested ||
+          !(await lstat(join(nested, ".git")).catch(nullIfMissingFile))
+        )
+          continue;
+        const skipChild = skip && ((child: string) => skip(path + "/" + child));
+        for (const file of await inventoryFiles(nested, skipChild, signal))
+          files.push(join(nested, file));
+      }
     }
-    return files.length === 0
-      ? []
-      : [...(await normalizeTarget(repository, files, signal)).paths].sort();
+    if (!files.length) return [];
+    const { paths } = await normalizeTarget(repository, files, signal);
+    // Git's spelling may differ from the canonical path after a rename.
+    return skip ? paths.filter((file) => !skip(pathBytes(file))) : [...paths];
   }
   const files: string[] = [];
   const pending = [""];
@@ -337,9 +364,10 @@ async function inventoryFiles(
       const name = utf8.decode(targetNameBytes(entry.name));
       if (name === ".git") continue;
       const path = directory ? `${directory}/${name}` : name;
+      if (skip?.(pathBytes(path))) continue;
       if (entry.isDirectory()) pending.push(path);
       else files.push(path);
     }
   }
-  return files.sort();
+  return files;
 }

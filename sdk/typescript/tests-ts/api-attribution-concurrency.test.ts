@@ -14,8 +14,8 @@ import type {
 import { afterEach, expect, test } from "bun:test";
 import { parse as parseToml } from "smol-toml";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { InternalSecurity } from "./support/internal-security.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
+import { CodexSecurity } from "../src/index.js";
 import { VERSION } from "../src/version.js";
 import { requestMetadata } from "./support/request-metadata.js";
 
@@ -24,9 +24,7 @@ import {
   mockWorkbench,
 } from "./support/api-client.js";
 
-const fixtures = createApiTestFixtures();
-
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 
 test.each([
   ["standard", "root", "unset", true],
@@ -35,7 +33,7 @@ test.each([
 ] as const)(
   "isolates attribution and credentials for overlapping %s CLI (%s) and SDK (%s) scans",
   async (mode, cliSource, sdkSource, selectProgram) => {
-    const root = await fixtures.temporaryDirectory();
+    const root = await temporaryDirectory();
     const repository = join(root, "repository");
     const ambientHome = join(root, "ambient-home");
     const stateDirectory = join(root, "state");
@@ -68,7 +66,7 @@ test.each([
           ? "daybreak_blue"
           : "standard"
         : undefined;
-      const features = selectProgram
+      const features: Record<string, boolean> = selectProgram
         ? cli
           ? { api_key_cyber_access_programs: true }
           : {
@@ -118,10 +116,10 @@ test.each([
       await symlink(hostGit, git);
       let recipe: unknown;
       async function observe(
-        options: CodexOptions,
+        options: CodexOptions & { nativeProfile?: string },
         thread: ThreadOptions,
         turn?: TurnOptions,
-      ) {
+      ): Promise<never> {
         const environment = options.env!;
         const path = environment["CODEX_SECURITY_CONFIG_PATH"]!;
         const workerPath = environment["CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH"];
@@ -150,7 +148,21 @@ test.each([
         expect(thread.model ?? options.config?.["model"]).toBe(model);
         expect(turn?.cyberAccessProgram).toBe(program);
         expect(options.config).toMatchObject(telemetry);
-        expect(options.config?.["openai_base_url"]).toBe(endpoint);
+        if (mode === "deep") {
+          expect(options.config).not.toHaveProperty("openai_base_url");
+          expect(options.configOverrides?.join("\n")).not.toContain(
+            "private-password",
+          );
+          const profile = options.nativeProfile
+            ? parseToml(
+                await readFile(
+                  join(credentialHome, `${options.nativeProfile}.config.toml`),
+                  "utf8",
+                ),
+              )
+            : undefined;
+          expect(profile?.["openai_base_url"]).toBe(endpoint);
+        } else expect(options.config?.["openai_base_url"]).toBe(endpoint);
         expect(options.config).not.toHaveProperty("responses_api_metadata");
         const metadata = requestMetadata(options.configOverrides) as Record<
           string,
@@ -163,9 +175,9 @@ test.each([
           codex_security_package_version: VERSION,
           codex_security_provider: "openai",
           codex_security_scan_mode: mode,
-          codex_security_operation_id: expect.any(String),
-          codex_security_attempt_id: expect.any(String),
         });
+        expect(metadata["codex_security_operation_id"]).toBeString();
+        expect(metadata["codex_security_attempt_id"]).toBeString();
         operations.add(metadata["codex_security_operation_id"]!);
         attempts.add(metadata["codex_security_attempt_id"]!);
         paths.add(path);
@@ -221,7 +233,7 @@ test.each([
         throw new Error(stopped);
       }
 
-      await using client = new InternalSecurity(
+      await using client = new CodexSecurity(
         {
           pluginPath: PLUGIN_ROOT,
           codexOverrides: {

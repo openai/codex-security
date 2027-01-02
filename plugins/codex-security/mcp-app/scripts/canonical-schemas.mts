@@ -18,7 +18,7 @@ function pattern(source: string) {
 }
 
 const text = z.string().min(1);
-const line = z.number().int().min(1).meta({ maximum: undefined });
+const line = z.int().min(1).meta({ maximum: undefined });
 const {
   textList,
   slug,
@@ -222,7 +222,7 @@ const scanManifest = z.looseObject({
       review: z
         .looseObject({
           excludedPaths: strings,
-          deferredCount: z.number().int().nonnegative().optional(),
+          deferredCount: z.int().nonnegative().optional(),
         })
         .optional(),
       reviewState: z.record(z.string(), z.unknown()).optional(),
@@ -334,6 +334,8 @@ const coverageDocument = z.looseObject({
     .optional(),
 });
 
+// Generation only. Metadata adds conditions such as required target identity.
+// Validate sealed documents with the emitted JSON Schemas in sealed-contract.ts.
 export const canonicalSchemaDocuments = {
   "patch-risk-assessment": {
     title: "Patch risk assessment",

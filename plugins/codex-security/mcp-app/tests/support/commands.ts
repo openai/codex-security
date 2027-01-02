@@ -1,6 +1,8 @@
 import { execFile, execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import type { WorkbenchFields } from "../../src/workbench-arguments.ts";
+import { workbenchRequest } from "../../src/workbench-request.ts";
 
 export const pluginRootOverride = process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT;
 export const installedPlugin = pluginRootOverride
@@ -12,6 +14,11 @@ export const installedPlugin = pluginRootOverride
 export const serverPath = join(installedPlugin, "mcp/server.mjs");
 export const helpersPath = join(installedPlugin, "mcp/helpers.mjs");
 export const workbenchPath = join(installedPlugin, "scripts/workbench_db.mjs");
+
+export function viaCli<T>(run: (args: string[], input?: string) => T) {
+  return (command: string, fields: WorkbenchFields) =>
+    run(...workbenchRequest(command, fields));
+}
 
 export function runHelper(command: string, ...args: string[]) {
   return promisify(execFile)(process.execPath, [helpersPath, command, ...args]);

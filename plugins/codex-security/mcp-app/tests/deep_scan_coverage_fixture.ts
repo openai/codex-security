@@ -1,3 +1,4 @@
+import { viaCli } from "./support/commands.ts";
 import {
   createWorkbenchRunner,
   createWorkerFixture,
@@ -125,6 +126,7 @@ export async function readFixtureCoverage(
 
 const {
   archiveDirectory,
+  deepScanCommand,
   savedWorkers,
   getCodexSecurityCompletedScan,
   DeepScanCoordinator,
@@ -176,7 +178,16 @@ export async function publishCoverageFixture(
     outcome === "frozen recovery",
     workbenchAbort.signal,
   );
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  // Start with the fixture's CODEX_HOME. Use the same SQLite commands directly
+  // for worker state, and keep artifact publication and recovery in the bundle.
+  const cli = viaCli(runWorkbench);
+  const store = new WorkbenchDeepScanStore((name, fields) =>
+    name === "get-deep-scan" ||
+    name === "upsert-deep-scan-worker" ||
+    name === "record-deep-scan-iteration"
+      ? deepScanCommand(name, path.join(root, "state"), fields)
+      : cli(name, fields),
+  );
   let run = await store.begin({
     targetPath,
     scope: ".",

@@ -1,3 +1,4 @@
+import { isArmorCodeFinding } from "./armorcode-findings.js";
 import { reportEncoding } from "./checkmarx-encoding.js";
 import { continuumIssueFormat } from "./continuum-findings.js";
 import { CodexSecurityError, errorMessage } from "./errors.js";
@@ -10,6 +11,7 @@ import { guardianSelectionFormat } from "./semgrep-guardian-findings.js";
 import { isSemgrepPlatformFormat } from "./semgrep-platform-findings.js";
 import { isSnykRestFormat } from "./snyk-findings.js";
 import { tenableReportFormat } from "./tenable-findings.js";
+import { hasVeracodeApplicationPath } from "./veracode-findings.js";
 import { readWizCsv } from "./wiz-csv.js";
 import { isWizPackageFinding } from "./wiz-findings.js";
 
@@ -82,10 +84,14 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
       candidates.add("checkmarx");
     if (text(doc["fcs_version"]) && Array.isArray(doc["rule_detections"]))
       candidates.add("crowdstrike");
+    const application = asRecord(asRecord(doc["_links"])?.["application"]);
     if (
-      Array.isArray(asRecord(doc["_embedded"])?.["findings"]) &&
-      isRecord(asRecord(doc["_links"])?.["application"]) &&
-      isRecord(doc["page"])
+      application &&
+      isRecord(doc["page"]) &&
+      (Array.isArray(asRecord(doc["_embedded"])?.["findings"]) ||
+        (doc["_embedded"] === undefined &&
+          doc["page"]["total_elements"] === 0 &&
+          hasVeracodeApplicationPath(application["href"])))
     )
       candidates.add("veracode");
     if (
@@ -108,13 +114,12 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
       )
     )
       candidates.add("wiz");
-    if (
-      Array.isArray(doc["items"]) &&
-      text(asRecord(doc["_meta"])?.["href"])?.endsWith(
-        "/vulnerable-bom-components",
-      )
-    )
-      candidates.add("blackduck");
+    if (Array.isArray(doc["items"])) {
+      const href = text(asRecord(doc["_meta"])?.["href"]);
+      const path = href && URL.parse(href)?.pathname;
+      if (path && /\/vulnerable-bom-components\/?$/u.test(path))
+        candidates.add("blackduck");
+    }
 
     // Inspect known collection boundaries only. Nested evidence can contain
     // entire reports from another scanner.
@@ -147,11 +152,12 @@ function detectJson(input: unknown): ExternalFindingsReader | undefined {
       )
         candidates.add("tenzai");
       if (
-        "id" in row &&
-        text(row["title"] ?? row["findingName"] ?? row["name"]) &&
-        "scanType" in row
+        text(row["id"]) &&
+        text(row["riskCategory"]) &&
+        text(row["apiiroRiskUrl"])
       )
-        candidates.add("armorcode");
+        candidates.add("apiiro");
+      if (isArmorCodeFinding(row)) candidates.add("armorcode");
     }
   }
   if (candidates.size > 1)
@@ -169,27 +175,28 @@ export async function detectScannerProvider(
   signal?.throwIfAborted();
   const bytes = await readScannerBytes(file);
   signal?.throwIfAborted();
-  const encoding = reportEncoding(bytes);
-  const contents = new TextDecoder(encoding, { fatal: true })
+  const contents = new TextDecoder(reportEncoding(bytes), { fatal: true })
     .decode(bytes)
     .trimStart();
-  if (/^(?:<\?xml\s[^?]*\?>\s*)?<CxXMLResults(?:\s|>)/u.test(contents))
-    return "checkmarx";
-  if (encoding === "utf-8") {
-    if (contents.startsWith("{") || contents.startsWith("[")) {
-      let input: unknown;
-      try {
-        input = parseJsonOrJsonl(contents);
-      } catch (cause) {
-        throw new CodexSecurityError(
-          `Could not parse the scanner report as JSON or JSONL. Check the file or specify --provider. ${errorMessage(cause)}`,
-          { cause },
-        );
-      }
-      const provider = detectJson(input);
-      if (provider) return provider;
-    } else if (readWizCsv(contents)) return "wiz";
-  }
+  // Skip one declaration, processing instruction or comment at a time so
+  // only the document element identifies the report.
+  const prolog = /(?:<\?.*?\?>|<!--.*?-->)\s*/suy;
+  let root = 0;
+  while (prolog.test(contents)) root = prolog.lastIndex;
+  if (/^<CxXMLResults(?:\s|>)/u.test(contents.slice(root))) return "checkmarx";
+  if (contents.startsWith("{") || contents.startsWith("[")) {
+    let input: unknown;
+    try {
+      input = parseJsonOrJsonl(contents);
+    } catch (cause) {
+      throw new CodexSecurityError(
+        `Could not parse the scanner report as JSON or JSONL. Check the file or specify --provider. ${errorMessage(cause)}`,
+        { cause },
+      );
+    }
+    const provider = detectJson(input);
+    if (provider) return provider;
+  } else if (readWizCsv(contents)) return "wiz";
   throw new CodexSecurityError(
     "Could not identify the scanner from this report. Specify --provider.",
   );

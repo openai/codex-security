@@ -41,6 +41,7 @@ export function validateEvent(event: EventContext) {
       throw new Error('Pull request context does not identify valid immutable revisions.');
     return {head: pr.head.sha, base: pr.base.sha, number};
   }
+  return undefined;
 }
 export function gitEnvironment(): NodeJS.ProcessEnv {
   return {
@@ -70,7 +71,7 @@ async function commit(repository: string, value: string): Promise<string> {
   if (!SHA.test(sha)) throw new Error('Git revision did not resolve to a commit ID.');
   return sha;
 }
-export async function containedPath(repository: string, input: string): Promise<string> {
+async function containedPath(repository: string, input: string): Promise<string> {
   const path = resolve(repository, input);
   const rel = relative(repository, path);
   if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) throw new Error('A requested path escapes the repository.');
@@ -149,12 +150,15 @@ export async function resolveTarget(inputs: Inputs, event: EventContext): Promis
   let emptyDiff = false;
   if (inputs.scope === 'diff') {
     if (inputs.diffBase) diffBase = await commit(repository, inputs.diffBase);
-    else if (pr) diffBase = (await git(repository, ['merge-base', pr.base, scannedSha])).trim();
-    else throw new Error('diff-base is required for diff scans outside pull_request events.');
-    if (!SHA.test(diffBase)) throw new Error('Could not resolve the diff base. Fetch full history.');
+    else if (pr) {
+      diffBase = (await git(repository, ['merge-base', '--all', pr.base, scannedSha])).trim();
+      if (!SHA.test(diffBase))
+        throw new Error('Git did not return a unique PR merge base. Update the PR branch from its target branch or set diff-base to the intended comparison commit.');
+    } else throw new Error('diff-base is required for diff scans outside pull_request events.');
     emptyDiff = (await gitResult(repository, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--quiet', diffBase, scannedSha, '--'], [0, 1])).exitCode === 0;
   }
   const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);
-  return { repository, scannedSha, analysisRef: publishable ? analysisRef : '', publishable, emptyDiff, diffBase };
+  return { repository, scannedSha, analysisRef: publishable ? analysisRef : '', publishable, emptyDiff,
+    ...(diffBase !== undefined && {diffBase}) };
 }

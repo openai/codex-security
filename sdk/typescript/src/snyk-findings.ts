@@ -24,8 +24,8 @@ import {
   text,
 } from "./scanner-import.js";
 
-function advisoryIds(id: string, aliases: unknown) {
-  return [...new Set([id, ...strings(aliases)])];
+function advisoryIds(id: string, cves: unknown, ghsas?: unknown) {
+  return [...new Set([id, ...strings(cves), ...strings(ghsas)])];
 }
 
 function snykIdentity(value: unknown, project: string | null): string {
@@ -361,8 +361,15 @@ export function normalizeSnykJson(
     throw new Error("The Snyk report contains no scanned projects.");
   const entries = projects.flatMap((value) => {
     const project = record(value, "Snyk Open Source project");
-    if (project["error"])
-      throw new Error(`Snyk scan failed: ${String(project["error"])}`);
+    const error = project["error"];
+    if (error) {
+      const message = text(isRecord(error) ? error["message"] : error);
+      throw new Error(
+        message
+          ? `Snyk scan failed: ${message}`
+          : "Snyk scan failed without an error message.",
+      );
+    }
     if (project["docker"] || project["applications"])
       throw new Error(
         "Snyk Container JSON is unsupported; use Open Source SCA results.",
@@ -410,6 +417,7 @@ export function normalizeSnykJson(
         advisory_ids: advisoryIds(
           requiredText(vulnerability["id"], "Snyk advisory ID"),
           identifiers["CVE"],
+          identifiers["GHSA"],
         ),
         packages: [
           {

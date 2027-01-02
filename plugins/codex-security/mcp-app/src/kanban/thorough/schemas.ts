@@ -34,7 +34,7 @@ export const decisionColumn = {
 export const fileColumn = (review: { deferred: string[] }) =>
   review.deferred.length ? deferred : done;
 
-export const boardStages = [
+const boardStages = [
   { name: threat, prompt: "Map trust boundaries at the pinned commit." },
   {
     name: discovery,

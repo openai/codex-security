@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { mkdir, writeFile, readFile, realpath, symlink, rm, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { captureRunnerPath, checkSandbox, ensureSandbox, cleanupRuntime, prepareLegacyCli, resolveNpm, runtimeEnvironment, SandboxUnavailableError, scanCredentials, setupRuntime, writeNodeLauncher } from '../src/runtime.ts';
+import { captureRunnerPath, checkSandbox, ensureSandbox, cleanupRuntime, resolveNpm, runtimeEnvironment, SandboxUnavailableError, scanCredentials, setupRuntime, writeNodeLauncher } from '../src/runtime.ts';
 import { runProcess } from '../src/process.ts';
 import { testDirectory, preserveEnvironment } from './fixtures.ts';
 
@@ -30,28 +30,6 @@ test('tool discovery preserves the selected PATH launcher spelling', async (t) =
   assert.equal(selected.stdout, 'original-workspace');
   await rm(join(bin, 'npm'));
   await assert.rejects(resolveNpm(), /npm/);
-});
-
-test('only a legacy CLI needs an interpreter and restores its runner library path', async t => {
-  const root = await testDirectory(t);
-  const repository = join(root, 'checkout');
-  const bin = join(root, 'tools');
-  for (const path of [repository, bin, join(root, 'bin')]) await mkdir(path);
-  const runnerLibraryPath = join(root, "loader 'quoted' $literal");
-  const paths = {root, runnerPath: bin, runnerLibraryPath};
-  const prepare = () => prepareLegacyCli(root, repository, paths, {PATH: bin});
-  assert.equal(await prepare(), false);
-  const scripts = join(root, '_bundled_plugin/scripts');
-  await mkdir(scripts, {recursive:true});
-  await writeFile(join(scripts, 'workbench_db.py'), '');
-  await writeFile(join(repository, 'tool'), '#!/bin/sh\nexit 0\n', {mode:0o755});
-  await symlink(join(repository, 'tool'), join(bin, 'python3'));
-  await assert.rejects(prepare(), /actions\/setup-python/);
-  await rm(join(bin, 'python3'));
-  await writeFile(join(bin, 'python3'), '#!/bin/sh\nprintf "%s" "$LD_LIBRARY_PATH"\n', {mode:0o755});
-  assert.equal(await prepare(), true);
-  const child = await runProcess(join(root, 'bin', 'python3'), [], {cwd:root, env:{PATH:bin}});
-  assert.equal(child.stdout, runnerLibraryPath);
 });
 
 for (const useRunnerNpmConfig of [false, true]) test(`isolated installation through the npm shim (runner config: ${useRunnerNpmConfig})`, async t => {
@@ -102,6 +80,7 @@ NODE
   process.env.NPM_CONFIG_USERCONFIG = userConfig;
   process.env.NODE_EXTRA_CA_CERTS = ca;
   process.env.NODE_AUTH_TOKEN = process.env.NPM_TOKEN = 'synthetic-ambient-token';
+  process.env.OPENAI_API_KEY = process.env.ACTIONS_RUNTIME_TOKEN = 'synthetic-ambient-key';
   const install = () => setupRuntime({actionRoot:fileURLToPath(new URL('../', import.meta.url)), tempRoot:root, repository, provider:'openrouter', model:'example/model', useRunnerNpmConfig});
   if (useRunnerNpmConfig) {
     await writeFile(ca, '');
@@ -127,18 +106,14 @@ NODE
   assert.equal(invocation.env.PATH, `${join(runtime.root, 'bin')}:${captured}`);
   assert.equal(invocation.env.RUNNER_TRACKING_ID, 'synthetic-first-job');
   assert.equal(invocation.env.LD_LIBRARY_PATH, libraryPath);
-  assert.equal(invocation.env.NODE_AUTH_TOKEN, undefined);
-  assert.equal(invocation.env.NPM_TOKEN, undefined);
-  assert.equal(invocation.env.OPENAI_API_KEY, undefined);
-  assert.equal(invocation.env.ACTIONS_RUNTIME_TOKEN, undefined);
   const credentials = scanCredentials('openai', {OPENAI_API_KEY:'synthetic-scan-key'});
   const sandboxInvocation = JSON.parse(await readFile(join(repository, 'sandbox-invocation.json'), 'utf8'));
   assert.equal(sandboxInvocation.command.command, join(runtime.root, 'probe-home', 'synthetic-codex'));
   assert.equal(sandboxInvocation.env.CODEX_HOME, join(runtime.root, 'probe-home'));
   assert.deepEqual(JSON.parse(sandboxInvocation.env.PROBE_CONFIG), {overrides:['analytics.enabled=false'], model:'example/model', provider:'openrouter'});
   assert.equal(sandboxInvocation.env.PATH, invocation.env.PATH);
+  assert.equal(invocation.env.OPENAI_API_KEY, undefined);
   assert.equal(sandboxInvocation.env.OPENAI_API_KEY, undefined);
-  assert.equal(sandboxInvocation.env.ACTIONS_RUNTIME_TOKEN, undefined);
   process.env.RUNNER_TRACKING_ID = 'synthetic-later-job';
   process.env.LD_LIBRARY_PATH = '/synthetic-later-library';
   const scanEnv = runtimeEnvironment(runtime, credentials);
@@ -152,9 +127,13 @@ NODE
   assert.equal(child.exitCode, 0, child.stderr);
   const childEnv = JSON.parse(child.stdout);
   assert.equal(childEnv.RUNNER_TRACKING_ID, 'synthetic-first-job');
+  assert.equal(childEnv.OPENAI_API_KEY, 'synthetic-scan-key');
+  for (const env of [invocation.env, sandboxInvocation.env, childEnv]) {
+    for (const key of ['NODE_AUTH_TOKEN', 'NPM_TOKEN', 'ACTIONS_RUNTIME_TOKEN']) assert.equal(env[key], undefined, key);
+  }
   for (const env of [sandboxInvocation.env, childEnv]) {
-    for (const key of ['NPM_CONFIG_USERCONFIG', 'NODE_EXTRA_CA_CERTS', 'NODE_AUTH_TOKEN', 'NPM_TOKEN'])
-      assert.equal(env[key], undefined, key);
+    assert.equal(env.NPM_CONFIG_USERCONFIG, undefined);
+    assert.equal(env.NODE_EXTRA_CA_CERTS, undefined);
   }
   await cleanupRuntime(runtime.root, root);
 });
@@ -202,6 +181,7 @@ exit ${aptExit}
       assert.equal(options.env.ACTIONS_RUNTIME_TOKEN, undefined);
       if (args[1] === '/bin/sh') {
         calls.push(['install']);
+        assert.ok(args[4]);
         const script = args[4].replaceAll('/etc/needrestart/conf.d', conf).replaceAll('/usr/bin/apt-get', apt);
         return runProcess('/bin/sh', [...args.slice(2, 4), script], options);
       }
@@ -292,7 +272,8 @@ const paths = {root:'/private', home:'/private/home', codexHome:'/private/codex'
 
 test('installer and scanner exclude inherited credentials and unsafe configuration', t => {
   const untrusted = ['INPUT_GITHUB_TOKEN','GITHUB_TOKEN','ACTIONS_RUNTIME_TOKEN','GITHUB_OUTPUT','NODE_OPTIONS',
-    'NODE_PATH','NPM_CONFIG_REGISTRY','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','CODEX_MCP_NODE_PATH','OPENAI_BASE_URL','HTTPS_PROXY'];
+    'NODE_PATH','NPM_CONFIG_REGISTRY','AWS_SECRET_ACCESS_KEY','CODEX_CLI_PATH','CODEX_MCP_NODE_PATH','OPENAI_BASE_URL','HTTPS_PROXY',
+    'AWS_REGION','AWS_UNRELATED_SECRET','CODEX_API_KEY','OPENROUTER_API_KEY','FIREWORKS_API_KEY'];
   preserveEnvironment(t);
   for (const name of untrusted) process.env[name] = 'untrusted';
   process.env.OPENAI_API_KEY = 'untrusted';
@@ -302,6 +283,8 @@ test('installer and scanner exclude inherited credentials and unsafe configurati
     assert.equal(install[name], undefined, name);
     assert.equal(scan[name], undefined, name);
   }
+  assert.equal(install.HOME, paths.home);
+  assert.equal(install.CODEX_HOME, paths.codexHome);
   assert.equal(install.OPENAI_API_KEY, undefined);
   assert.equal(scan.OPENAI_API_KEY, 'scan-only-key');
   assert.equal(scan.GIT_CONFIG_KEY_0, 'credential.helper');
@@ -321,7 +304,7 @@ test('per-scan runner settings distinguish supplied, empty and unset values', ()
   assert.equal(second.LD_LIBRARY_PATH, undefined);
 });
 
-test('each scanner child receives only its provider credentials captured before the caller changed them', async () => {
+test('scanner environments contain only the selected provider credentials captured before the caller changed them', async () => {
   const awsSources = [
     {AWS_ACCESS_KEY_ID:'access', AWS_SECRET_ACCESS_KEY:'secret', AWS_SESSION_TOKEN:'session', AWS_REGION:'us-east-2'},
     {AWS_BEARER_TOKEN_BEDROCK:'bearer', AWS_DEFAULT_REGION:'us-west-2'},
@@ -342,17 +325,18 @@ test('each scanner child receives only its provider credentials captured before 
     [scanCredentials('openai', {CODEX_API_KEY:'alias'}), {OPENAI_API_KEY:'alias'}],
   ] as const;
   for (const name of Object.keys(source)) source[name] = 'changed after capture';
-  const install = runtimeEnvironment(paths);
-  assert.equal(install.HOME, paths.home);
-  assert.equal(install.CODEX_HOME, paths.codexHome);
-  for (const name of Object.keys(source)) assert.equal(install[name], undefined, name);
+  const forwarded = (env: NodeJS.ProcessEnv) => Object.fromEntries(
+    Object.entries(env).filter(([name]) => name in source || name.startsWith('AWS_')),
+  );
   for (const [credentials, expected] of cases) {
-    const result = await runProcess(process.execPath, ['-e', 'console.log(JSON.stringify(process.env))'],
-      {cwd: process.cwd(), env: runtimeEnvironment(paths, credentials)});
-    assert.equal(result.exitCode, 0, result.stderr);
-    const env: NodeJS.ProcessEnv = JSON.parse(result.stdout);
-    const forwarded = Object.entries(env).filter(([name]) => name in source || name.startsWith('AWS_'));
-    assert.deepEqual(Object.fromEntries(forwarded), expected);
+    const env = runtimeEnvironment(paths, credentials);
+    assert.deepEqual(forwarded(env), expected);
+    if ('AWS_PROFILE' in expected) {
+      const result = await runProcess(process.execPath, ['-e', 'console.log(JSON.stringify(process.env))'],
+        {cwd: process.cwd(), env});
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.deepEqual(forwarded(JSON.parse(result.stdout)), expected);
+    }
     assert.equal(env.HOME, paths.home);
     assert.equal(env.CODEX_HOME, paths.codexHome);
   }

@@ -9,11 +9,20 @@ const optionalValue = <T extends z.ZodType>(schema: T) =>
   schema.optional().catch(undefined);
 const optionalString = optionalValue(requiredString);
 
+export const workerKindSchema = z.enum(["setup", "discovery", "dedup"]);
+export const workerStatusSchema = z.enum([
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "canceled",
+]);
+
 const workerSchema = z
   .object({
     id: requiredString,
-    kind: z.enum(["setup", "discovery", "dedup"]),
-    status: z.enum(["queued", "running", "succeeded", "failed", "canceled"]),
+    kind: workerKindSchema,
+    status: workerStatusSchema,
     mergeState: z.enum(["none", "buffered", "merging", "merged"]),
     promptPath: requiredString,
     artifactDir: requiredString,
@@ -145,7 +154,7 @@ export function parseWorker(result: Record<string, unknown>, workerId: string) {
       "Codex Security workbench did not return deepScan.workers.",
     );
   }
-  const value = deepScan.workers.find(
+  const value: unknown = deepScan.workers.find(
     (candidate) => isRecord(candidate) && candidate.id === workerId,
   );
   if (!value) {

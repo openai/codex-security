@@ -19,11 +19,9 @@ import {
   importedAlert,
 } from "./support/github-import-fixtures.js";
 import { writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("validate-import-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "validate-import-");
 
 async function validate(document: unknown, onCodex: OnCodex) {
   const repo = await temporaryDirectory();

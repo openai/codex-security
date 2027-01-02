@@ -1,3 +1,5 @@
+import type { LabelCounts } from "./sastbench/scripts/record.mts";
+
 export interface AssertionContext {
   vars: Record<string, unknown>;
   test?: PromptfooTest;
@@ -31,23 +33,17 @@ export interface PromptfooRow {
   metadata?: Record<string, unknown>;
 }
 
-export interface TriageFinding {
+interface TriageFinding {
   input_id: string;
   source_type: string;
-  verdict: string;
-  boundary_assessment?: { boundary_crossed: boolean | null };
-  exploitability_stack_rank?: {
-    rank: number | null;
-    rank_queue: string | null;
-    drivers?: string[];
-  };
-  fix_finding_handoff?: string | null;
+  verdict: "confirmed" | "needs_review" | "not_actionable";
+  boundary_assessment: { boundary_crossed: boolean | null };
   [key: string]: unknown;
 }
 
 export interface TriageResult {
-  schema_version: string;
-  findings: TriageFinding[];
+  schema_version: "triage-finding/v0";
+  findings: [TriageFinding, ...TriageFinding[]];
 }
 
 export interface CalibrationVariant {
@@ -75,36 +71,18 @@ export interface CalibrationCase {
   variants: CalibrationVariant[];
 }
 
-export interface SastLocation {
-  file: string;
-  line_start: number;
-  line_end: number;
-  function?: string;
-}
-
-export interface SastBenchRecord {
-  repo_name: string;
-  repo_url: string;
-  commit_hash: string;
-  ground_truth: string;
-  to_analyzer: {
-    vulnerability_type: string;
-    vulnerability_name: string;
-    description: string;
-    locations: SastLocation[];
-    commit_context: { repo: string; commit: string };
-    [key: string]: unknown;
-  };
-  metadata: { cwe_id?: string; languages?: string[]; [key: string]: unknown };
-}
+export type {
+  SastLocation,
+  SastBenchRecord,
+} from "./sastbench/scripts/record.mts";
 
 export interface DatasetExpectations {
   caseCount: number;
-  labelCounts: Record<string, number>;
+  labelCounts: LabelCounts;
 }
 
 export interface SampleSpec {
   profile: string;
   seed: string;
-  labelCounts: Record<string, number>;
+  labelCounts: LabelCounts;
 }

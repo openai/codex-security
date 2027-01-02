@@ -2,38 +2,32 @@ import type { JsonObject, ScanOptions } from "../src/index.js";
 import { BUNDLED_PLUGIN_VERSION, VERSION } from "../src/version.js";
 import {
   mkdir,
-  mkdtemp,
   readFile,
   readdir,
   rm,
-  realpath,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, expect, test, mock } from "bun:test";
-import { main } from "../src/cli.js";
 import { DiffTarget } from "../src/targets.js";
 import { runWorkbench } from "../src/runtime.js";
 import { loadContract } from "../src/contract.js";
 import { ScanInterruptedError } from "../src/errors.js";
 import { TestClient } from "./support/api-client.js";
-import { capture, dependencies, fakeResult } from "./cli-fixtures.js";
+import { dependencies, fakeResult } from "./cli-fixtures.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { captureCli } from "./support/cli-run.js";
-import { runCommand } from "./support/shell.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { git as repoGit } from "./git-fixture.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { rejecting, throwing } from "./support/errors.js";
 
-const { temporaryDirectories: roots, cleanup } = createApiTestFixtures();
+const { repositoryDirectories, cleanup } =
+  createApiTestFixtures("mock-scan-test-");
 afterEach(cleanup);
 
 async function fixture(workbench: typeof runWorkbench = runWorkbench) {
-  const root = await mkdtemp(join(await realpath(tmpdir()), "mock-scan-test-"));
-  roots.track(root);
-  const repository = join(root, "repository");
-  await mkdir(repository);
+  const { root, repository } = await repositoryDirectories();
   await writeFile(
     join(repository, "example.ts"),
     "export const example = 1;\n",
@@ -94,20 +88,21 @@ test("mock workflows preserve the original prompt and knowledge identity for rer
       currentDirectory: repository,
       onWorkbench: async () => saved,
     });
-    const diagnostic = captureCli(main, "stderr");
-    expect(await diagnostic.run(["scans", "rerun", id], replay)).toBe(2);
-    expect(diagnostic.text()).toContain("Supply --scan-prompt-file");
+    const { stderr: diagnostic } = await expectCliExit(
+      2,
+      ["scans", "rerun", id],
+      replay,
+    );
+    expect(diagnostic).toContain("Supply --scan-prompt-file");
     const updated = join(root, "updated.md");
     await writeFile(updated, "Changed instructions");
     await writeFile(knowledge, "Changed knowledge");
-    const changes = captureCli(main, "stderr");
-    expect(
-      await changes.run(
-        ["scans", "rerun", id, "--scan-prompt-file", updated],
-        replay,
-      ),
-    ).toBe(0);
-    expect(changes.text()).toContain(
+    const { stderr: changes } = await expectCliExit(
+      0,
+      ["scans", "rerun", id, "--scan-prompt-file", updated],
+      replay,
+    );
+    expect(changes).toContain(
       "Changed inputs: scan instructions, knowledge base",
     );
 
@@ -261,37 +256,30 @@ test("mock scans seal real artifacts and index shared and unique findings withou
     const savedScan = saved["scan"] as JsonObject;
     const finishedAt = first.manifest.scan.completedAt;
     expect(savedScan["updatedAt"]).toBe(finishedAt);
-    const showOutput = capture(true);
-    const showDiagnostics = capture();
-    expect(
-      await main(
-        ["scans", "show", first.manifest.scan.id],
-        showOutput.stream,
-        showDiagnostics.stream,
-        dependencies({ onWorkbench: async () => saved }),
-      ),
-    ).toBe(0);
-    expect(showDiagnostics.text()).toContain(`finished ${finishedAt}`);
-    expect(showOutput.text()).toContain("FINISHED");
-    expect(showOutput.text()).toContain(finishedAt);
-    expect(showOutput.text()).not.toContain("UPDATED");
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["scans", "show", first.manifest.scan.id],
+      dependencies({ onWorkbench: async () => saved }),
+      { stdout: true },
+    );
+    expect(stderr).toContain(`finished ${finishedAt}`);
+    expect(stdout).toContain("FINISHED");
+    expect(stdout).toContain(finishedAt);
+    expect(stdout).not.toContain("UPDATED");
     const recipe = await runWorkbench(
       { pluginRoot: PLUGIN_ROOT, environment },
       ["get-scan-recipe", "--scan-id", first.manifest.scan.id],
     );
     const onTurn = mock((_repository: string, { mock }: ScanOptions) => mock);
-    expect(
-      await main(
-        ["scans", "rerun", first.manifest.scan.id],
-        capture().stream,
-        capture().stream,
-        dependencies({
-          currentDirectory: repository,
-          onWorkbench: async () => recipe,
-          onTurn,
-        }),
-      ),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      ["scans", "rerun", first.manifest.scan.id],
+      dependencies({
+        currentDirectory: repository,
+        onWorkbench: async () => recipe,
+        onTurn,
+      }),
+    );
     expect(onTurn.mock.results.at(-1)?.value).toBe(true);
     expect(onTurn.mock.lastCall?.[1].failureSeverity).toBe("informational");
   } finally {
@@ -299,15 +287,16 @@ test("mock scans seal real artifacts and index shared and unique findings withou
   }
 });
 
-test("mock scans preserve output protection and archive existing completed results", async () => {
-  const { root, repository, client } = await fixture();
+test("mock scans archive and replay a workflow but protect output after checkout replacement", async () => {
+  const { root, repository, client, environment } = await fixture();
   try {
     await expect(
       client.run(repository, {
         mock: true,
         outputDir: join(repository, "results"),
       }),
-    ).rejects.toThrow();
+    ).rejects.toThrow("outside the protected scan root");
+    const git = initHistory(root, repository);
     const outputDir = join(root, "results");
     const firstOptions = {
       mock: true,
@@ -320,7 +309,7 @@ test("mock scans preserve output protection and archive existing completed resul
     const original = await readFile(first.manifestPath, "utf8");
     await expect(
       client.run(repository, { mock: true, outputDir }),
-    ).rejects.toThrow();
+    ).rejects.toThrow("not empty");
     expect(await readFile(first.manifestPath, "utf8")).toBe(original);
     const onOutputArchived = mock((_path: string) => {});
     const second = await client.run(repository, {
@@ -333,6 +322,10 @@ test("mock scans preserve output protection and archive existing completed resul
     expect(await readFile(join(archive, "scan-manifest.json"), "utf8")).toBe(
       original,
     );
+    expect(second.manifest.scan.target).toMatchObject({
+      kind: "git_revision",
+      revision: git("rev-parse", "HEAD"),
+    });
     expect(second.manifest.scan.id).not.toBe(first.manifest.scan.id);
     expect(first.manifest.scan.mode).toBe("scoped_path");
     expect(first.manifest.scan.scope.includePaths).toEqual(["example.ts"]);
@@ -340,6 +333,27 @@ test("mock scans preserve output protection and archive existing completed resul
     expect(resumed.manifest).toEqual(first.manifest);
     expect(resumed.scanDir).toBe(archive);
     expect(resumed.sarifPath).toBe(join(archive, "exports", "results.sarif"));
+
+    const current = await readFile(second.manifestPath);
+    await rm(join(repository, ".git"), { recursive: true });
+    initHistory(root, repository, "Replacement synthetic fixture");
+    await expect(
+      client.run(repository, { mock: true, outputDir, archiveExisting: true }),
+    ).rejects.toThrow("no longer matches its recorded security scan history");
+    expect(await readFile(second.manifestPath)).toEqual(current);
+    expect(await readFile(resumed.manifestPath, "utf8")).toBe(original);
+    const history = await runWorkbench(
+      { pluginRoot: PLUGIN_ROOT, environment },
+      ["list-scans", "--scan-root", outputDir],
+    );
+    expect(history["scans"]).toMatchObject([
+      { scanId: second.manifest.scan.id, scanDir: outputDir },
+    ]);
+    expect(
+      (await readdir(root)).filter((name) =>
+        name.startsWith("results.previous-"),
+      ),
+    ).toEqual([basename(archive)]);
   } finally {
     await client.close();
   }
@@ -383,13 +397,10 @@ test.skipIf(process.platform === "win32")(
 );
 
 test("mock scan CLI forwards the flag and never offers authentication or patching", async () => {
-  const stdout = capture();
-  const stderr = capture(true);
   const onTurn = mock((_repository: string, { mock }: ScanOptions) => mock);
-  const code = await main(
+  const { stderr } = await expectCliExit(
+    1,
     ["scan", ".", "--mock", "--fail-on-severity", "high", "--auth", "api-key"],
-    stdout.stream,
-    stderr.stream,
     {
       ...dependencies({
         result: fakeResult(["high"]),
@@ -397,41 +408,41 @@ test("mock scan CLI forwards the flag and never offers authentication or patchin
       }),
       confirmPatchReview: rejecting("Unexpected patch prompt"),
     },
+    { stderr: true },
   );
-  expect(code).toBe(1);
   expect(onTurn.mock.results.at(-1)?.value).toBe(true);
-  expect(stderr.text()).toContain("Mock scan");
+  expect(stderr).toContain("Mock scan");
 });
 
-test("mock scans bind clean Git, committed diff, and working-tree snapshots", async () => {
-  const { root, repository, client } = await fixture();
-  const git = async (...args: string[]) => {
-    const result = await runCommand("git", [
-      "-C",
+function initHistory(
+  root: string,
+  repository: string,
+  message = "Initial synthetic fixture",
+) {
+  const git = (...args: string[]) =>
+    repoGit(
       repository,
       "-c",
       `core.hooksPath=${join(root, "hooks")}`,
       "-c",
       "commit.gpgsign=false",
-      "-c",
-      "user.name=Example",
-      "-c",
-      "user.email=example@example.test",
       ...args,
-    ]);
-    expect(result.status).toBe(0);
-  };
+    );
+  git("init", "-q");
+  git("add", ".");
+  git("commit", "-qm", message);
+  return git;
+}
+
+test("mock scans bind committed diff and working-tree snapshots", async () => {
+  const { root, repository, client } = await fixture();
   try {
-    await git("init");
-    await git("add", ".");
-    await git("commit", "-m", "Initial synthetic fixture");
-    const clean = await client.run(repository, { mock: true });
-    expect(clean.manifest.scan.target.kind).toBe("git_revision");
+    const git = initHistory(root, repository);
     await writeFile(
       join(repository, "example.ts"),
       "export const example = 2;\n",
     );
-    await git("commit", "-am", "Update synthetic fixture");
+    git("commit", "-am", "Update synthetic fixture");
     const onLifecycle = mock<NonNullable<ScanOptions["onLifecycle"]>>();
     const onFindingUpdate = mock<NonNullable<ScanOptions["onFindingUpdate"]>>();
     const diff = await client.run(repository, {
@@ -542,17 +553,14 @@ test("reports committed completion after the workbench response is lost", async 
 test.each(["--dry-run", "--patch"])(
   "mock scan CLI rejects %s",
   async (flag) => {
-    const stderr = capture();
-    const code = await main(
+    const { stderr } = await expectCliExit(
+      2,
       ["scan", "--mock", flag],
-      capture().stream,
-      stderr.stream,
       dependencies({
         onRun: throwing("Unexpected scan"),
       }),
     );
-    expect(code).toBe(2);
-    expect(stderr.text()).toContain("--mock cannot be combined");
+    expect(stderr).toContain("--mock cannot be combined");
   },
 );
 
@@ -566,71 +574,6 @@ test.each([
     await expect(
       client.run(repository, { mock: true, ...options }),
     ).rejects.toThrow("require model calls");
-  } finally {
-    await client.close();
-  }
-});
-
-test("history archive compatibility restores completed mock output after a checkout is replaced", async () => {
-  const { root, repository, client, environment } = await fixture();
-  const git = async (...args: string[]) => {
-    const result = await runCommand(
-      "git",
-      [
-        "-C",
-        repository,
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "commit.gpgsign=false",
-        "-c",
-        "user.name=Example",
-        "-c",
-        "user.email=example@example.test",
-        ...args,
-      ],
-      { timeout: 10000 },
-    );
-    expect(result.status).toBe(0);
-  };
-  const output = join(root, "completed-output");
-  try {
-    await git("init");
-    await git("add", ".");
-    await git("commit", "-m", "Initial synthetic fixture");
-    const first = await client.run(repository, {
-      mock: true,
-      outputDir: output,
-    });
-    const manifest = await readFile(join(output, "scan-manifest.json"));
-    await rm(join(repository, ".git"), { recursive: true, force: true });
-    await git("init");
-    await git("add", ".");
-    await git("commit", "-m", "Replacement synthetic fixture");
-    await expect(
-      client.run(repository, {
-        mock: true,
-        outputDir: output,
-        archiveExisting: true,
-      }),
-    ).rejects.toThrow();
-    expect(await readFile(join(output, "scan-manifest.json"))).toEqual(
-      manifest,
-    );
-    const history = await runWorkbench(
-      { pluginRoot: PLUGIN_ROOT, environment },
-      ["list-scans", "--scan-root", output],
-    );
-    expect(
-      (history["scans"] as { scanId: string; scanDir: string }[]).find(
-        ({ scanId }) => scanId === first.manifest.scan.id,
-      )?.scanDir,
-    ).toBe(output);
-    expect(
-      (await readdir(root)).filter((name) =>
-        name.startsWith("completed-output.previous-"),
-      ),
-    ).toEqual([]);
   } finally {
     await client.close();
   }

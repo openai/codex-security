@@ -5,7 +5,7 @@ import { VERSION } from "../version.js";
 import { notify } from "../value.js";
 import { sha256Text } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
-import { workflowDigest } from "../finding-workflow.js";
+import { canonicalDigest } from "../record.js";
 import { commandGitProtectionRoots } from "../local-git-metadata.js";
 import { runController, type MultiPassProgress } from "./controller.js";
 import type { MultiPassPatchResult } from "./contracts.js";
@@ -47,20 +47,23 @@ export interface MultiPassPatchInput {
 
 type PatchGit = (args: string[], input?: string) => Promise<string>;
 
-// git add --update can run status (and configured filters) inside a
+// git add can run status (and configured filters) inside a
 // submodule. Refresh gitlinks separately: update-index reads their commit
 // IDs without inspecting the child worktrees. Workers bind those separately.
-export async function refreshTrackedPatchFiles(
+export async function refreshPatchFiles(
   worktree: PatchGit,
   paths: string[],
+  mode: "--update" | "--all",
   links?: string[],
 ) {
-  links ??= (await worktree(["ls-files", "--stage", "-z", "--", ...paths]))
+  links ??= (
+    await worktree(["ls-files", "--stage", "--full-name", "-z", "--", ...paths])
+  )
     .split("\0")
     .filter((entry) => entry.startsWith("160000 "))
     .map((entry) => entry.slice(entry.indexOf("\t") + 1));
   if (!links.length) {
-    await worktree(["add", "--update", "--", ...paths]);
+    await worktree(["add", mode, "--", ...paths]);
     return;
   }
   // Git accepts arbitrary filename bytes. A lossy UTF-8 decode would
@@ -72,11 +75,19 @@ export async function refreshTrackedPatchFiles(
     ...links.map((name) => ":(top,exclude,literal)" + name),
   ];
   await worktree(
-    ["add", "--update", "--pathspec-from-file=-", "--pathspec-file-nul"],
+    ["add", mode, "--pathspec-from-file=-", "--pathspec-file-nul"],
     source.join("\0") + "\0",
   );
+  // update-index reads names relative to the current directory.
+  const root = await worktree(["rev-parse", "--show-cdup"]);
   await worktree(
-    ["update-index", "--remove", "-z", "--stdin"],
+    [
+      ...(root ? ["-C", root] : []),
+      "update-index",
+      "--remove",
+      "-z",
+      "--stdin",
+    ],
     links.join("\0") + "\0",
   );
 }
@@ -103,10 +114,7 @@ async function pinTree(git: PatchGit, before: string, parent: string) {
 
 // Check the actual parent directories, including Windows junctions. Git's
 // --numstat -z lists raw destination names even for binary or quoted paths.
-export async function checkPatchDirectories(
-  repository: string,
-  numstat: string,
-) {
+async function checkPatchDirectories(repository: string, numstat: string) {
   const paths = new Set<string>();
   for (const row of numstat.split("\0")) {
     if (!row) continue;
@@ -200,7 +208,7 @@ export async function applyMultiPassWinner(
   let current = before;
   if (result.status === "already_fixed" && !snapshot) {
     await worktree(["read-tree", before]);
-    await refreshTrackedPatchFiles(worktree, [":/"], submodules.paths);
+    await refreshPatchFiles(worktree, [":/"], "--update", submodules.paths);
     current = await worktree(["write-tree"]);
   }
   if (current !== before || !(await unchanged(before, signal)))
@@ -340,7 +348,7 @@ export async function runMultiPassWorker(
     submodules,
     autocrlf,
   } = input;
-  const fingerprint = workflowDigest({
+  const fingerprint = canonicalDigest({
     version: VERSION,
     repository,
     commit,

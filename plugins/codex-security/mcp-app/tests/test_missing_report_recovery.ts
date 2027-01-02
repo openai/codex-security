@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { bundledMcpDefine, importSource } from "./import-module.ts";
 import { finding } from "./scan-draft-fixture.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import {
   createWorkbenchFixture,
   writePrivateFile,
@@ -32,27 +33,21 @@ for (const mode of ["standard", "deep"] as const)
     for (const path of [reportPath, portfolioPath])
       await writePrivateFile(join(scanDir, path), "Details");
     const manifest = join(scanDir, "scan-manifest.json");
-    await writeFile(
-      manifest,
-      JSON.stringify({
-        scan: {
-          target: { kind: "directory_snapshot" },
-          mode: mode === "deep" ? "deep_repository" : "repository",
-          scope: { includePaths: ["."], excludePaths: [] },
-          reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-          hardening: { portfolioPath },
-        },
-      }),
-    );
+    await writeJson(manifest, {
+      scan: {
+        target: { kind: "directory_snapshot" },
+        mode: mode === "deep" ? "deep_repository" : "repository",
+        scope: { includePaths: ["."], excludePaths: [] },
+        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+        hardening: { portfolioPath },
+      },
+    });
     const findings = join(scanDir, "findings.json");
-    await writeFile(
-      findings,
-      JSON.stringify({
-        findings: [
-          { ...finding("example", "fixture.py"), writeup: { reportPath } },
-        ],
-      }),
-    );
+    await writeJson(findings, {
+      findings: [
+        { ...finding("example", "fixture.py"), writeup: { reportPath } },
+      ],
+    });
     const { scan } = await command("fail-scan", { scanId, message: "stopped" });
     assert.ok(scan.sealManifestDigest, JSON.stringify(scan.warnings));
     const report = join(scanDir, "report.md");
@@ -70,9 +65,7 @@ for (const mode of ["standard", "deep"] as const)
     assert.equal(await needsRecovery(), true);
     await assert.rejects(readFile(report), { code: "ENOENT" });
 
-    const { preservedSources } = JSON.parse(
-      await readFile(manifest, "utf8"),
-    ).scan;
+    const { preservedSources } = (await readJson(manifest)).scan;
     for (const name of [
       reportPath,
       portfolioPath,

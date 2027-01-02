@@ -75,8 +75,7 @@ export function openLocalBoard({
     return {
       async call(op, request, signal) {
         check(signal);
-        // Expose the same value as an HTTP response (no undefined fields).
-        return JSON.parse(JSON.stringify(store.dispatch(op, request)));
+        return store.dispatch(op, request);
       },
       async put(filename, signal) {
         check(signal);

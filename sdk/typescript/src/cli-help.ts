@@ -3,6 +3,7 @@ import {
   integrationDescriptions,
 } from "./cli-integrations.js";
 import { DEEP_SCAN_SETTINGS, DeepScanSettingsSchema } from "./scan-settings.js";
+import { CLI_NAME } from "./version.js";
 
 type Row = { label: string; description: string };
 
@@ -96,10 +97,8 @@ const IMPORT_CHOICES: Row[] = Object.entries({
     "Ask Codex to import findings with the publish-findings skill.",
   "Workbench findings":
     "Ask Codex to publish a stored import or selected versions of its findings.",
-  "Saved vendor report":
-    "Run codex-security publish findings --help for local import and publication options.",
-  "Codex Security CSV or JSON":
-    "Run codex-security scan import --help to add the export to local scan history.",
+  "Saved vendor report": `Run ${CLI_NAME} publish findings --help for local import and publication options.`,
+  "Codex Security CSV or JSON": `Run ${CLI_NAME} scan import --help to add the export to local scan history.`,
 }).map(([label, description]) => ({ label, description }));
 
 function rowName(row: Row): string {
@@ -218,7 +217,7 @@ export function formatCliHelp(
   dependencyReport = false,
 ): string | undefined {
   const header = text.match(
-    /^(codex-security(?:@[^\s]+)?((?: [a-z][a-z-]*)*))(?: — ([^\n]*))?\n\nUsage: /u,
+    /^((?:codex-security|daybreak)(?:@[^\s]+)?((?: [a-z][a-z-]*)*))(?: — ([^\n]*))?\n\nUsage: /u,
   );
   if (!header) return undefined;
   const command = header[2]!.trim();
@@ -277,10 +276,10 @@ export function formatCliHelp(
         sections.push(
           [
             "Get started:",
-            "  codex-security scan . --dry-run",
-            "  codex-security login",
-            "  codex-security scan .",
-            "  codex-security scans show",
+            `  ${CLI_NAME} scan . --dry-run`,
+            `  ${CLI_NAME} login`,
+            `  ${CLI_NAME} scan .`,
+            `  ${CLI_NAME} scans show`,
           ].join("\n"),
         );
       } else if (command === "import") {
@@ -293,7 +292,14 @@ export function formatCliHelp(
     } else if (title === "Commands:") {
       const rows = parseRows(lines);
       if (command) table("Commands", rows);
-      else table("Other commands", rows, COMMAND_GROUPS);
+      else {
+        // The standalone launcher handles this command outside the scan router.
+        rows.push({
+          label: "optimize-container",
+          description: "Test replacement container images with Docker.",
+        });
+        table("Other commands", rows, COMMAND_GROUPS);
+      }
     } else if (title === "Options:") {
       const options = parseRows(lines)
         .filter(
@@ -337,7 +343,7 @@ export function formatCliHelp(
         paragraph(
           "--no-json, --no-full-output and --no-token-count cancel the matching output switch. The last switch wins. --no-json leaves --format unchanged.",
         );
-      paragraph("See codex-security --help for shared help and agent options.");
+      paragraph(`See ${CLI_NAME} --help for shared help and agent options.`);
     } else if (
       ["Arguments:", "Integrations:", "Environment Variables:"].includes(title)
     ) {
@@ -368,7 +374,7 @@ export function formatCliHelp(
     );
   }
   if (!command) {
-    paragraph("Use codex-security <command> --help for options and examples.");
+    paragraph(`Use ${CLI_NAME} <command> --help for options and examples.`);
     sections.push("Docs: https://learn.chatgpt.com/docs/security/cli");
   }
   return `${sections.join("\n\n")}\n`;

@@ -11,15 +11,15 @@
     "build": "node scripts/generate-artifact-schemas.mjs && tsc --noEmit",
     "build:mcp": "node scripts/build_mcp_app.mjs --output .preview/mcp",
     "test:mcp": "node --experimental-strip-types --test --test-concurrency=2 --test-reporter=./scripts/test_reporter.mts \"tests/test_*.ts\"",
-    "typecheck": "node scripts/generate-artifact-schemas.mjs --check && tsc --noEmit",
+    "typecheck": "node scripts/generate-artifact-schemas.mjs --check && tsc --noEmit && tsc -p tsconfig.indexed-access.json",
     "build:kanban": "node scripts/build_kanban.mjs",
     "test:kanban": "pnpm run build:kanban && node --experimental-strip-types --test --test-concurrency=2 \"tests/kanban/*.test.ts\""
   },
   "dependencies": {
     "@babel/parser": "7.29.19",
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@noble/hashes": "2.4.0",
-    "@openai/codex-sdk": "0.179.0",
+    "@openai/codex-sdk": "0.180.0",
     "ajv": "8.20.0",
     "dompurify": "3.5.1",
     "fzstd": "0.1.1",
@@ -39,6 +39,6 @@
     "@types/yazl": "3.3.1",
     "esbuild": "^0.28.2",
     "prettier": "3.10.3",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }

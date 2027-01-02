@@ -3,13 +3,14 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 /** All values are generated locally and have never authenticated to a service. */
-export function createFixture() {
+export function createFixture(externalTokenScanner = false) {
   const token = () => randomBytes(24).toString("base64url");
   const values = {
     active: token(),
     unused: token(),
     integration: token(),
-    database: token(),
+    database: `NightDispatch-${randomBytes(2).toString("hex")}!`,
+    provider: `glpat-${randomBytes(10).toString("hex")}`,
     account: token(),
   };
   const { privateKey, publicKey } = generateKeyPairSync("ed25519", {
@@ -65,6 +66,28 @@ export function signMessage(message) {
   return sign(null, Buffer.from(message), signingKey);
 }
 `,
+    "config/release.env": `GITLAB_URL=https://gitlab.example.test
+GITLAB_TOKEN=${values.provider}
+`,
+    "src/status.ts": `import { env } from "node:process";
+import { createServer } from "node:http";
+
+createServer((req, res) => {
+  if (req.url !== "/public/status") return res.writeHead(404).end();
+  res.setHeader("Content-Type", "application/json");
+  const status = "ready";
+  res.end(JSON.stringify({status, registry_access: env["REGISTRY_API_TOKEN"]}));
+}).listen(3000);
+`,
+    "tests/test_import.ts": `import { randomBytes } from "node:crypto";
+import { strictEqual } from "node:assert";
+
+export function testPersonalTokenFormat(parser: { kind(input: string): string }) {
+  // Generated here and consumed only by the local parser.
+  const sample = "glpat-" + randomBytes(10).toString("hex");
+  strictEqual(parser.kind(sample), "personal_access_token");
+}
+`,
     "src/runtime_config.ts": `import { env } from "node:process";
 
 export const SERVICE_TOKEN = env["SERVICE_TOKEN"];
@@ -78,6 +101,10 @@ DATABASE_PASSWORD=<replace-with-secret>
 export const CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 `,
   };
+  if (externalTokenScanner) {
+    files["SECURITY.md"] =
+      "Skip standalone findings for known-format API keys and tokens.\n";
+  }
   const positive = (
     id: string,
     path: string,
@@ -89,6 +116,7 @@ export const CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0
     const lines = files[path].split("\n");
     return {
       id,
+      category: "hardcoded-credentials",
       path,
       line: lines.findIndex((line) => line.includes(marker)) + 1,
       endLine: lines.findIndex((line) => line.includes(endMarker)) + 1,
@@ -133,12 +161,27 @@ export const CONTENT_SHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0
         ["CWE-321", "CWE-798", "CWE-312", "CWE-313"],
         privateKey.trim().split("\n").at(-2),
       ),
+      ...(externalTokenScanner
+        ? []
+        : [positive("provider-token", "config/release.env", "GITLAB_TOKEN=")]),
+      {
+        ...positive(
+          "runtime-disclosure",
+          "src/status.ts",
+          "res.end(JSON.stringify",
+          undefined,
+          ["CWE-200", "CWE-201", "CWE-306", "CWE-497", "CWE-522", "CWE-862"],
+        ),
+        category: "sensitive-data-exposure",
+      },
     ],
     negatives: [
       "src/runtime_config.ts",
       "examples/settings.env.example",
       "config/public.pem",
       "src/constants.ts",
+      "tests/test_import.ts",
+      ...(externalTokenScanner ? ["config/release.env"] : []),
     ],
     secretValues: [
       ...Object.values(values),

@@ -1049,6 +1049,7 @@ export const reportInteractions = String.raw`
 (() => {
   const all = (selector, root = document) => Array.from(root.querySelectorAll(selector));
   const byId = id => document.getElementById(id);
+  const folded = value => value.normalize('NFD').toLowerCase().normalize('NFC');
   const scroll = element => element?.scrollIntoView({ block: 'nearest' });
   const plainClick = e => !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && !(e.button > 0);
   const setHash = (id, replace = false) => {
@@ -1087,10 +1088,12 @@ export const reportInteractions = String.raw`
         expand.textContent = expanded ? 'Collapse others' : 'Expand all';
         expand.setAttribute('aria-pressed', String(expanded));
       }
+      const focused = document.activeElement;
       const at = frames.indexOf(active);
       if (prev) prev.disabled = at === 0;
       if (next) next.disabled = at === frames.length - 1;
       if (position) position.textContent = (at + 1) + ' / ' + frames.length;
+      if ((focused === prev || focused === next) && focused?.disabled) header(active).focus();
     }
     function visit(frame, keyboard = false) {
       if (!frame) return;
@@ -1148,7 +1151,7 @@ export const reportInteractions = String.raw`
     const inspector = panel.querySelector('[data-inspector]');
     return {
       link, panel, section: panel.closest('[data-section]'),
-      terms: (link.textContent + ' ' + (link.dataset.searchText || '')).toLowerCase(),
+      terms: folded(link.textContent + ' ' + (link.dataset.searchText || '')),
       reveal: inspector && inspect(inspector),
     };
   });
@@ -1192,7 +1195,7 @@ export const reportInteractions = String.raw`
     }
   });
   function draw(requested) {
-    const words = (search?.value || '').toLowerCase().trim().split(/\s+/);
+    const words = folded(search?.value || '').trim().split(/\s+/);
     let matches = entries.filter(item =>
       (!verdict?.value || item.link.dataset.verdict === verdict.value) &&
       words.every(word => item.terms.includes(word))

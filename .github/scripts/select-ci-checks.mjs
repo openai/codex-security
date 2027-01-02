@@ -11,6 +11,8 @@ const nativeTest =
 const sdkTest = /^sdk\/typescript\/tests-ts\/.*\.m?ts$/;
 const actionFiles =
   /^(?:action\.yml|github-action\/(?:README\.md|(?:runtime\/)?package(?:-lock)?\.json|dist\/(?:index|post)\.cjs|(?:src|scripts|tests)\/[^/]+\.(?:mjs|ts)))$/;
+const actionSource =
+  /^(?:sdk\/typescript\/src\/git-remote|plugins\/codex-security\/mcp-app\/src\/models)\.ts$/;
 const evalFiles =
   /^evals\/(?:(?:dependency-validation|package-application-mapping)\/.+|standard-time-budget\/(?:[^/]+\.mts|experiment\.json|README\.md)|triage-finding\/(?:package\.json|pnpm-lock\.yaml|README\.md|(?:assertions|scripts)\/[^/]+\.mts))$/;
 
@@ -41,6 +43,7 @@ function scopeFor(paths, { event, baseChanged, modifiedOnly }) {
   }
   if (paths.every((path) => actionFiles.test(path))) return "action";
   if (paths.every((path) => evalFiles.test(path))) return "evals";
+  if (paths.every((path) => sdkTest.test(path))) return "sdk-tests";
   if (paths.every((path) => isSource(path) || isDocumentation(path)))
     return "source";
   return "full";
@@ -50,7 +53,8 @@ export function selectLockfileAudits(paths, { event, baseChanged }) {
   const all =
     event !== "pull_request" ||
     baseChanged ||
-    paths.includes(".github/actions/audit-pnpm-lockfiles/action.yml");
+    paths.includes(".github/actions/audit-pnpm-lockfiles/action.yml") ||
+    paths.includes(".github/scripts/install-ci-tool.sh");
   return [
     ["mcp", "plugins/codex-security/mcp-app/pnpm-lock.yaml"],
     ["evals", "evals/triage-finding/pnpm-lock.yaml"],
@@ -69,55 +73,50 @@ export function selectLockfileAudits(paths, { event, baseChanged }) {
     .join(" ");
 }
 
+function compatibilityFor(scope) {
+  const ubuntu = (node) => ({ os: "ubuntu-latest", node });
+  if (scope === "action" || scope === "sdk-tests") return [ubuntu("24")];
+
+  const minimum = "22.22.2";
+  const rows = [minimum, "24.15.0", "24", "26.0.0"].map(ubuntu);
+  if (scope === "full" || scope === "native-tests") rows.push(ubuntu("26"));
+  rows.push({ os: "macos-latest", node: minimum });
+  if (scope !== "native-tests")
+    rows.push({ os: "windows-latest", node: minimum });
+  if (scope === "full") rows.push({ os: "windows-latest", node: "24" });
+  return rows;
+}
+
 export function selectChecks(paths, options) {
   const scope = scopeFor(paths, options);
   const full = scope === "full";
   const nativeTestsOnly = scope === "native-tests";
-  const allUbuntuVersions = full || nativeTestsOnly;
   const source = full || scope === "source";
-  const sdkTestsOnly =
-    scope === "source" && paths.every((path) => sdkTest.test(path));
-  const sourceBeyondSdkTests = source && !sdkTestsOnly;
+  const sdk = source || scope === "sdk-tests";
+  const plugin = source || nativeTestsOnly;
+  const build = sdk || nativeTestsOnly || scope === "action";
   const action =
     full ||
-    paths.some(
-      (path) =>
-        actionFiles.test(path) || path === "sdk/typescript/src/git-remote.ts",
-    );
-  const compatibility = ["22.22.2", "24.15.0", "24", "26.0.0", "26"]
-    .filter((version) => allUbuntuVersions || version !== "26")
-    .map((version) => ({ os: "ubuntu-latest", node: version }));
-  compatibility.push({ os: "macos-latest", node: "22.22.2" });
-  if (!nativeTestsOnly) {
-    compatibility.push({ os: "windows-latest", node: "22.22.2" });
-    if (full) compatibility.push({ os: "windows-latest", node: "24" });
-  }
-  const build = source || nativeTestsOnly || scope === "action";
-  const plugin = sourceBeyondSdkTests || nativeTestsOnly;
+    paths.some((path) => actionFiles.test(path) || actionSource.test(path));
   return {
     required: {
       "static-checks": true,
       package: build,
       compatibility: build,
-      test: source,
-      "windows-test": source,
-      "container-validate": sourceBeyondSdkTests,
+      test: sdk,
+      "windows-test": sdk,
+      "container-validate": source,
       mcp: plugin,
       "plugin-host": plugin,
       "plugin-source": plugin,
       "workflow-quality": full || nativeTestsOnly,
       "action-ci": action,
       "eval-contracts":
-        sourceBeyondSdkTests ||
+        source ||
         scope === "evals" ||
         paths.includes("sdk/typescript/tests-ts/codex-dependency-pins.test.ts"),
     },
-    "compatibility-matrix": {
-      include:
-        scope === "action" || sdkTestsOnly
-          ? [{ os: "ubuntu-latest", node: "24" }]
-          : compatibility,
-    },
+    "compatibility-matrix": { include: compatibilityFor(scope) },
   };
 }
 
@@ -129,7 +128,7 @@ if (isMain(import.meta.url)) {
       ? execFileSync(
           "git",
           ["diff", "--no-renames", "--name-status", "-z", "HEAD^1", "HEAD"],
-          { encoding: "utf8" },
+          { encoding: "utf8", maxBuffer: Infinity },
         )
           .split("\0")
           .filter(Boolean)

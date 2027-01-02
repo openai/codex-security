@@ -1,3 +1,4 @@
+import type { DeepSession } from "./session-schema.js";
 import {
   WORKER_DRAFT_TOOL,
   effectiveWriterSettings,
@@ -6,7 +7,7 @@ import {
 } from "./worker-writer.js";
 import type { JsonObject as JsonRecord } from "../types.js";
 import type { CyberAccessProgram } from "@openai/codex-sdk";
-import { asRecord as record } from "../record.js";
+import { asRecord as record, isArray, isStringList } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { createReadStream } from "node:fs";
@@ -19,6 +20,11 @@ import {
   isPermissionProfileFallbackWarning,
   profileConfigOverrides,
 } from "../../../scripts/codex_profile.mjs";
+
+export {
+  createTemporaryProfile,
+  takePrivateProfile,
+} from "./private-profile.js";
 
 /** The stable profile id selected by the worker's raw config overrides. */
 export const DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID =
@@ -107,8 +113,7 @@ export async function readDeepScanRuntimeConfig(
       if (
         summary?.installed !== true ||
         summary.enabled !== true ||
-        !Array.isArray(servers) ||
-        !servers.every((name) => typeof name === "string")
+        !isStringList(servers)
       )
         return undefined;
       config = {
@@ -310,12 +315,7 @@ export async function prepareCliDeepScanSession(
   options: RuntimeConfigReadOptions & {
     prompt: string;
   },
-): Promise<{
-  threadId: string;
-  model: string;
-  reasoningEffort?: string;
-  permissionProfile: unknown;
-}> {
+): Promise<DeepSession> {
   return withPreflightClient(options, async (client) => {
     const response = await client.request("thread/start", {
       cwd: options.cwd,
@@ -452,7 +452,7 @@ type WorkerApprovals =
 
 function requirementList(value: unknown): unknown[] | undefined {
   if (value == null) return;
-  if (!Array.isArray(value)) throw malformedPreflightError();
+  if (!isArray(value)) throw malformedPreflightError();
   return value;
 }
 
@@ -625,7 +625,7 @@ class AppServerPreflightClient {
         resolve();
       });
     });
-    this.child.stderr.on("data", (chunk) => this.stderr.push(chunk));
+    this.child.stderr.on("data", (chunk: Buffer) => this.stderr.push(chunk));
     this.stdoutLines = createInterface({
       input: this.child.stdout,
       crlfDelay: Infinity,

@@ -1,10 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { constants, promises as fs } from "node:fs";
+import { constants, existsSync, promises as fs } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { relativeWithin } from "../trusted-executable.js";
-import { replaceArtifactJson } from "../artifact-io.js";
+import {
+  replaceArtifactJson,
+  type WorkerArtifactContext,
+} from "../artifact-io.js";
 import { asRecord, isRecord } from "../record.js";
+import { AsyncLock } from "../async-lock.js";
+import { withSqliteLock } from "../sqlite.js";
 import { readScanFile } from "../scan-read-root.js";
 import { errorMessage } from "./errors.js";
 export type DeepScanArtifacts = ReturnType<typeof createDeepScanArtifacts>;
@@ -33,10 +38,7 @@ export async function ensureDeepScanDirectories(
   }
 }
 
-export async function writePrivateFile(
-  path: string,
-  content: string,
-): Promise<void> {
+export async function writePrivateFile(path: string, content: string) {
   await fs.mkdir(dirname(path), { recursive: true });
   const handle = await fs.open(path, "wx", 0o600);
   try {
@@ -47,6 +49,7 @@ export async function writePrivateFile(
     await fs.rm(path, { force: true });
     throw error;
   }
+  return path;
 }
 
 // Windows ignores mode 0600. Give the new file a protected DACL for the
@@ -99,6 +102,39 @@ export async function writeWorkerProfile(path: string, content: string) {
       },
     },
   );
+  return path;
+}
+
+const pendingWorkerDrafts = new AsyncLock<string>();
+
+// Codex and its MCP writer are separate processes. The private limits file
+// exists only for this attempt. Check it under the lock that covers publication.
+export function writeWorkerDraft<T>(
+  { root, draftAttempt: attempt }: WorkerArtifactContext,
+  write: () => Promise<T>,
+) {
+  return pendingWorkerDrafts.run(async () => {
+    if (!attempt) return write();
+    await fs.access(attempt); // Avoid recreating a lock for a closed attempt.
+    return withSqliteLock(attempt + ".sqlite", async () => {
+      await fs.access(attempt);
+      return write();
+    });
+  }, root);
+}
+
+export async function finishWorkerDrafts(attempt: string) {
+  // Revoke queued writes first. Even on cancellation, drain a writer already
+  // past the check before another attempt can reuse its output directory.
+  await fs.rm(attempt, { force: true });
+  const lock = attempt + ".sqlite";
+  if (existsSync(lock)) {
+    await withSqliteLock(lock, () => {});
+    // On Windows a revoked waiter can still hold the disposable lock open.
+    await fs.rm(lock, { force: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EBUSY" && error.code !== "EPERM") throw error;
+    });
+  }
 }
 
 export async function writeJsonAtomic(

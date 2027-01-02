@@ -1,5 +1,4 @@
 import { join } from "node:path";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   runIntentAudit,
@@ -7,22 +6,20 @@ import {
 } from "../kanban/intent-audit/index.ts";
 import { paths } from "../kanban/intent-audit/fixture.ts";
 import { boardRequest, type BoardHost } from "./board-host.ts";
-import { writingAnnotations } from "./tool-annotations.js";
+import type { ToolRegistry } from "./tool-annotations.js";
 
-export function registerExampleAudit(server: McpServer, host: BoardHost) {
-  server.registerTool(
+export function registerExampleAudit(
+  modelTools: ToolRegistry<"model">,
+  host: BoardHost,
+) {
+  modelTools.nonIdempotentWrite(
     "run_codex_security_example_audit",
-    {
-      title: "Run the Photo Pickup Example Audit",
-      description:
-        "Use only when the user asks for the example. Runs live Codex workers on the plugin’s bundled photo pickup fixture and persists decisions on a local board. Normally four model turns. Supply boardId to run only remaining work. To get an ID and see the board before running workers, set seedOnly to true. This does not scan the current repository.",
-      inputSchema: z.strictObject({
-        boardId: z.string().min(1).optional(),
-        seedOnly: z.boolean().optional(),
-      }),
-      annotations: { ...writingAnnotations, idempotentHint: false },
-      _meta: { ui: { visibility: ["model"] } },
-    },
+    z.strictObject({
+      boardId: z.string().min(1).optional(),
+      seedOnly: z.boolean().optional(),
+    }),
+    "Run the Photo Pickup Example Audit",
+    "Use only when the user asks for the example. Runs live Codex workers on the plugin’s bundled photo pickup fixture and persists decisions on a local board. Normally four model turns. Supply boardId to run only remaining work. To get an ID and see the board before running workers, set seedOnly to true. This does not scan the current repository.",
     async ({ boardId, seedOnly }, extra) => {
       const { pluginRoot } = host;
       const dir = join(pluginRoot, "examples/intent-audit/fixture");

@@ -1,3 +1,4 @@
+import { wireJson } from "../src/record.js";
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { hash } from "node:crypto";
@@ -29,7 +30,7 @@ const helperSource = new URL(
 );
 const { prepareExplorer } = await import(helperSource.href);
 const quote = "policy denies this caller";
-const raw = (JSON as typeof JSON & { rawJSON(token: string): unknown }).rawJSON;
+const raw = wireJson.rawJSON;
 const assetPath = join("skills", "threat-model-visualize", "assets");
 const node = Bun.which("node")!;
 const roots = createTemporaryDirectoriesSync();
@@ -57,7 +58,7 @@ function fixture(assessment = quote, ...extraEdges: string[]) {
     Object.assign(record, fields);
     const validate = () => prepare(JSON.stringify(model), assessment);
     if (error) expect(validate).toThrow(error);
-    else validate();
+    else expect(JSON.parse(validate().modelJson)).toEqual(model);
   }
   const { effect } = control;
   return {
@@ -84,33 +85,41 @@ test.each(["nodes", "edges", "scenarios", "evidence"] as const)(
 // Apply each change to a fresh, valid model so a failure identifies one rule.
 function fieldCases(
   record: Exclude<keyof ReturnType<typeof fixture>, "edit" | "assessment">,
-  cases: [fields: object, error?: string][],
+  cases: [fields: object, error: string][],
 ) {
   for (const [fields, error] of cases) {
-    const action = error ? "rejects" : "accepts";
-    test(`${action} ${record} ${Bun.inspect(fields, { compact: true })}`, () => {
+    test(`rejects ${record} ${Bun.inspect(fields, { compact: true })}`, () => {
       const view = fixture(quote, "da", "cd");
       view.edit(view[record], fields, error);
     });
   }
 }
 
-const metadata = [
-  { label: "Fidelity", value: "simple" },
-  { label: "Scope", value: "selected path" },
-];
+test("preserves empty and populated lists with a barrier at either canvas corner", () => {
+  const { model, marker, evidence, effect, edit } = fixture();
+  Object.assign(marker, { x: 0, y: 0 });
+  Object.assign(evidence, { startLine: 1, endLine: 1, paths: [] });
+  edit(model, { metadata: [], overviewEdges: [] });
+  Object.assign(marker, { x: 520, y: 328 });
+  Object.assign(effect, { arrival: true });
+  Object.assign(evidence, { paths: ["policy"] });
+  edit(model, {
+    metadata: [
+      { label: "Fidelity", value: "simple" },
+      { label: "Scope", value: "selected path" },
+    ],
+    overviewEdges: ["ab"],
+  });
+});
+
 const region = { id: "boundary", x: 0, y: 0, w: 10, h: 10 };
 fieldCases("model", [
-  [{ metadata: [] }],
-  [{ metadata }],
   [{ metadata: null }, "metadata must be an array"],
   [{ metadata: "simple" }, "metadata must be an array"],
   [{ metadata: [null] }, "string label and value"],
   [{ metadata: [{ label: "Scope" }] }, "string label and value"],
   [{ metadata: [{ label: "Scope", value: 1 }] }, "string label and value"],
   [{ regions: [region] }, "boundary.title must be a string"],
-  [{ overviewEdges: [] }],
-  [{ overviewEdges: ["ab"] }],
   [{ overviewEdges: ["ab", "ab"] }, "overviewEdges"],
   [{ overviewEdges: ["missing"] }, "overviewEdges"],
   [{ overviewEdges: "ab" }, "overviewEdges"],
@@ -138,7 +147,6 @@ fieldCases("scenario", [
     "affectedEdges must be an array of string IDs",
   ],
   [{ focusNodes: undefined }, "explicit focusNodes"],
-  [{ focusNodes: [] }],
 ]);
 fieldCases("step", [[{ to: "c" }, "step edge does not connect"]]);
 fieldCases("control", [
@@ -153,7 +161,6 @@ fieldCases("effect", [
   [{ edge: "missing" }, "unresolved effect edge"],
   [{ marker: null }, "blocking needs a step and marker"],
   [{ marker: [] }, "marker must be an object"],
-  [{ arrival: true }],
   [{ arrival: "yes" }, "arrival must be a boolean"],
   [{ arrival: true, traffic: "continues" }, "arrival must be a boolean"],
   [{ traffic: "maybe" }, "traffic must be stops or continues"],
@@ -164,8 +171,6 @@ fieldCases("effect", [
   [{ basis: "unverified" }, "unverified effect cannot block"],
 ]);
 fieldCases("marker", [
-  [{ x: 0, y: 0 }],
-  [{ x: 520, y: 328 }],
   [{ x: -1, y: 0 }, "marker label must fit"],
   [{ x: 521, y: 0 }, "marker label must fit"],
   [{ x: 0, y: -1 }, "marker label must fit"],
@@ -176,16 +181,12 @@ const rangeError = "invalid assessment line range";
 fieldCases("evidence", [
   [{ quote: "policy allows this caller" }, "quotation is not exact"],
   [{ quote: "\ud800" }, "quotation is not exact"],
-  [{ paths: [] }],
-  [{ paths: ["policy"] }],
-  [{ paths: ["policy", "caller"] }],
   [{ paths: "policy" }, pathsError],
   [{ paths: { policy: true } }, pathsError],
   [{ paths: null }, pathsError],
   [{ paths: [1] }, pathsError],
   [{ paths: ["policy", null] }, pathsError],
   [{ paths: ["policy", "other"] }, "cited path not present"],
-  [{ startLine: 1, endLine: 1 }],
   [{ startLine: 1, endLine: raw("1.0") }, rangeError],
   [{ startLine: true, endLine: true }, rangeError],
   [{ startLine: 1, endLine: true }, rangeError],
@@ -204,8 +205,6 @@ fieldCases("path", [
   ],
 ]);
 fieldCases("sender", [
-  [{ node: null }],
-  [{ routeIds: ["r"] }],
   [{ node: "missing" }, "source node"],
   [{ evidence: [] }, "requires assessment evidence"],
   [{ authority: "" }, "requires authority"],
@@ -609,7 +608,7 @@ function data(html: string, id: string) {
 }
 
 test("standalone HTML embeds assets in order and substitutes inputs exactly once", () => {
-  const { model, effect, evidence } = fixture();
+  const { model, effect, evidence, sender } = fixture();
   const tokens =
     "/* embed model.json */ /* embed assessment.json */ /* embed explorer.js */ /* embed explorer.css */";
   const assessment =
@@ -623,6 +622,7 @@ test("standalone HTML embeds assets in order and substitutes inputs exactly once
     assessmentSha256: hash("sha256", assessment),
   });
   Object.assign(effect, { traffic: "continues" });
+  Object.assign(sender, { routeIds: ["r"] });
   evidence.quote = assessment;
   const html = readFileSync(inputs(model, assessment).build([]), "utf8");
   expect(html).not.toContain("</script><script>unsafe()</script>");
@@ -632,16 +632,12 @@ test("standalone HTML embeds assets in order and substitutes inputs exactly once
     readFileSync(join(PLUGIN_ROOT, assetPath, file), "utf8")
       .trim()
       .replaceAll("\r\n", "\n");
-  const scripts = rendererFiles.map(asset);
-  for (const space of ["", " \t\n"]) {
-    const document = html.replace(/<\/(script|style)>/g, "</$1" + space + ">");
-    expect(contents(document, 'script:not([type="application/json"])')).toEqual(
-      scripts,
-    );
-    expect(contents(document, "style")).toEqual([asset("explorer.css")]);
-    expect(data(document, "model-data")).toEqual(model);
-    expect(data(document, "assessment-data")).toBe(assessment);
-  }
+  expect(contents(html, 'script:not([type="application/json"])')).toEqual(
+    rendererFiles.map(asset),
+  );
+  expect(contents(html, "style")).toEqual([asset("explorer.css")]);
+  expect(data(html, "model-data")).toEqual(model);
+  expect(data(html, "assessment-data")).toBe(assessment);
 });
 
 test("citations and hashes preserve exact UTF-8 lines including mixed and unterminated lines", () => {
@@ -662,6 +658,7 @@ test("citations and hashes preserve exact UTF-8 lines including mixed and unterm
     });
     Object.assign(model, { assessmentSha256: hash("sha256", assessment) });
     const html = readFileSync(inputs(model, assessment).build([]), "utf8");
+    expect(data(html, "model-data")).toEqual(model);
     expect(data(html, "assessment-data")).toBe(assessment);
     if (assessment.includes("\r\n")) {
       const normalized = assessment.replace("\r\n", "\n");

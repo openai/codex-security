@@ -3,6 +3,8 @@ import { lstat, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { CodexSecurityError, InvalidTargetError } from "./errors.js";
+import { localToolEnvironment } from "./codex-sdk-environment.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
 import type { OwnerFinding } from "./suggest-owners.js";
 import {
   nullIfMissingFile,
@@ -66,11 +68,15 @@ export async function ownerRepository(
   );
   if (executable === null)
     throw new CodexSecurityError("Git is required to suggest owners.");
+  const env = localToolEnvironment({
+    ...executable.environment,
+    GIT_NO_LAZY_FETCH: "1",
+  });
   const run = async (cwd: string, args: string[], encoding: BufferEncoding) => {
     signal?.throwIfAborted();
     const { stdout } = await execFile(executable.executable, args, {
       cwd,
-      env: { ...executable.environment, GIT_NO_LAZY_FETCH: "1" },
+      env,
       signal,
       maxBuffer: Infinity,
       encoding: "buffer",
@@ -214,7 +220,10 @@ export async function collectOwnerEvidence(
   const add = (item: Omit<OwnerEvidence, "id">) => {
     context.evidence.push({ id: `e${context.evidence.length + 1}`, ...item });
   };
-  const locationsByPath = Map.groupBy(finding.locations, ({ path }) => path);
+  const locationsByPath = Map.groupBy(
+    finding.locations,
+    ({ path }) => normalizedScanRelativePath(path) ?? path,
+  );
   const codeowners = await repository.codeowners();
   if (codeowners !== null) {
     if (codeowners.rules === null) {

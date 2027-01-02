@@ -26,18 +26,27 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
-import { portableRelativePath } from "./contract-values.js";
-import { fsPath } from "./helpers/helper-files.js";
-import { ancestors } from "./helpers/inventory-paths.js";
-import { windowsUnsafePathComponent } from "./windows-path.js";
+import { portableRelativePath } from "./contract-values.ts";
+import { fsPath } from "./helpers/helper-files.ts";
+import { ancestors, isSourceMetadata } from "./helpers/inventory-paths.ts";
+import {
+  isWindowsUnsafePathComponent,
+  windowsUnsafePathComponent,
+} from "./windows-path.ts";
 
 const linux = process.platform === "linux";
 const windows = process.platform === "win32";
+
+// Report locations can refer to metadata, Windows streams or devices.
+export function unsafeSourceLocation(path: string) {
+  if (isSourceMetadata(path.toLowerCase())) return true;
+  return windows && path.split("/").some(isWindowsUnsafePathComponent);
+}
+
 // Darwin's O_NOFOLLOW_ANY rejects links in every component of the lookup.
 const noFollow =
   process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0);
-export const fileFlags =
-  constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
+const fileFlags = constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
 // Linux O_PATH permits traversal through search-only directories.
 const searchDirectoryFlags =
   (linux ? 0x200000 | noFollow : fileFlags) | constants.O_DIRECTORY;
@@ -217,10 +226,14 @@ function heldFile(descriptor: number) {
         modifiedMs: fstatSync(fd).mtimeMs,
       };
     },
-    async readAndClose() {
-      const stream = createReadStream("", { fd: this.descriptor });
+    takeReadStream(start?: number) {
+      const stream = createReadStream("", { fd: this.descriptor, start });
       fd = undefined; // The stream owns the descriptor until EOF or failure.
+      return stream;
+    },
+    async readAndClose() {
       const chunks: Buffer[] = [];
+      const stream: AsyncIterable<Buffer> = this.takeReadStream();
       for await (const chunk of stream) chunks.push(chunk);
       return Buffer.concat(chunks);
     },
@@ -293,7 +306,7 @@ function mutateFromDirectory(
   contents?: Buffer | ScanFile,
   expected?: string,
 ) {
-  const script = `(() => {
+  const script = `function publish() {
     const fs = require("node:fs");
     const {root, parts, op, fields, expected, copy} = JSON.parse(process.argv[1]);
     const version = info => info ? fields.map(key => info[key]).join(":") : "";
@@ -319,14 +332,14 @@ function mutateFromDirectory(
     const existing = stat(leaf);
     if (expected !== undefined && version(existing) !== expected) return changed();
     if (existing && !existing.isFile() && !(op.type === "remove" && existing.isSymbolicLink()))
-      throw Error("Expected a regular non-symlink file");
+      throw Error("expected a regular non-symlink file");
     if (op.type === "remove") {
       if (existing) fs.unlinkSync(leaf);
       return;
     }
     if (op.type === "rename") {
       const from = stat(op.source);
-      if (!from?.isFile()) throw Error("Expected a regular non-symlink file");
+      if (!from?.isFile()) throw Error("expected a regular non-symlink source: " + [...parts, op.source].join("/"));
       fs.renameSync(op.source, leaf);
       check(from, stat(leaf));
       return;
@@ -369,7 +382,11 @@ function mutateFromDirectory(
         fs.unlinkSync(temp);
       }
     }
-  })();`;
+  }
+  try { publish(); } catch (error) {
+    process.stderr.write(error.message);
+    process.exitCode = 1;
+  }`;
   const copy = contents && !Buffer.isBuffer(contents) ? contents : undefined;
   const request = JSON.stringify({
     root,
@@ -390,15 +407,17 @@ function mutateFromDirectory(
       stdio: [copy?.descriptor ?? "pipe", "pipe", "pipe", fd],
     },
   );
+  if (result.status === 0 && !result.error) return result.stdout.toString();
   // Early refusal may also break a large stdin write.
   if (result.status === 75)
     throw new ScanOutputChanged("Scan file changed during publication.");
-  if (result.error) throw result.error;
-  if (result.status !== 0)
-    throw new Error(
-      result.stderr.toString().trim() || "Could not publish the scan artifact.",
-    );
-  return result.stdout.toString();
+  const message = result.stderr?.toString().trim();
+  const error: NodeJS.ErrnoException | undefined = result.error;
+  if (error && !(error.code === "EPIPE" && result.status === 1 && message))
+    throw error;
+  throw new Error(
+    `${parts.join("/")}: ${message || "could not publish the scan artifact"}`,
+  );
 }
 
 export type FileVersions = Map<string, BigIntStats | undefined>;
@@ -421,12 +440,16 @@ function versionKey(info?: BigIntStats) {
   return info ? versionFields.map((key) => info[key]).join(":") : "";
 }
 
-function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
+export function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
   return metadataFields.every((key) => a?.[key] === b?.[key]);
 }
 
 export function sameVersion(a?: BigIntStats, b?: BigIntStats) {
   return versionFields.every((key) => a?.[key] === b?.[key]);
+}
+
+export function changedVersionFields(before: BigIntStats, after: BigIntStats) {
+  return versionFields.filter((key) => before[key] !== after[key]);
 }
 
 export function openScanReadRoot(

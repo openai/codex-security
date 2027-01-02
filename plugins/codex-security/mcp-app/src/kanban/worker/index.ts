@@ -13,8 +13,7 @@ import { nextRateDelay, RateLimitError, SilenceError } from "./progress.ts";
 import { delay, retry, Session, type Runtime } from "./session.ts";
 import { executable, guardian, lockDirectory, managed } from "./supervisor.ts";
 
-export { agent, agentHelp } from "./agent.ts";
-export { workerHelp } from "./options.ts";
+export { agent } from "./agent.ts";
 
 const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
 

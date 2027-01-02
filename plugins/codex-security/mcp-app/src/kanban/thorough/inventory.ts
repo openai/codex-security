@@ -29,7 +29,7 @@ export const digest = (v: unknown) =>
   createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const withinScope = (s: string, p: string) => p === s || p.startsWith(s + "/");
 function scopes(input: string[]) {
-  const paths = input.map((s) => s.replace(/^\.\//, "").replace(/\/$/, ""));
+  const paths = input.map((s) => s.replace(/\/$/, "").replace(/^\.\//, ""));
   for (const s of paths) {
     if (s !== "." && (unsafeSourcePath(s) || !s.isWellFormed()))
       throw Error("Expected a literal repository-relative scope.");

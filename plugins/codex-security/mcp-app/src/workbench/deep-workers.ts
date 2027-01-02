@@ -1,5 +1,9 @@
 import { recordDeepIterationUpdates } from "./finding-updates";
-import { replaceableFailureKinds } from "../deep-scan/types.js";
+import { workerKindSchema, workerStatusSchema } from "../deep-scan/response.js";
+import {
+  type PersistedDeepScanWorker,
+  replaceableFailureKinds,
+} from "../deep-scan/types.js";
 import type { DeepState } from "./deep-state";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
@@ -27,8 +31,8 @@ const mutation = {
 };
 export const upsert = z.strictObject({
   ...mutation,
-  kind: z.enum(["setup", "discovery", "dedup"]),
-  status: z.enum(["queued", "running", "failed", "succeeded", "canceled"]),
+  kind: workerKindSchema,
+  status: workerStatusSchema,
   promptPath: path,
   artifactDir: path,
   resultManifestPath: path.optional(),
@@ -36,6 +40,7 @@ export const upsert = z.strictObject({
   sdkThreadId: z.string().optional(),
   errorMessage: z.string().optional(),
   terminalFailure: z.boolean().optional(),
+  coordinatorShutdown: z.boolean().optional(),
   replaceableFailureKind: z.enum(replaceableFailureKinds).optional(),
 });
 export const iteration = z.strictObject({
@@ -46,18 +51,23 @@ export const iteration = z.strictObject({
   consecutiveErrors: z.int().nonnegative(),
 });
 
-export interface Worker {
+export interface Worker extends Pick<
+  PersistedDeepScanWorker,
+  | "id"
+  | "kind"
+  | "status"
+  | "promptPath"
+  | "artifactDir"
+  | "attempt"
+  | "mergeState"
+> {
   scanId?: string;
-  kind: string;
-  status: string;
-  promptPath: string;
-  artifactDir: string;
-  attempt: number;
   sdkThreadId: string | null;
   error: string | null;
   resultManifestPath: string | null;
   completionSequence: number | null;
-  mergeState: string;
+  createdAt: string;
+  updatedAt: string;
   completedAt: string | null;
   startedAt: string | null;
 }
@@ -103,8 +113,8 @@ export function checkedPath(
 
 const checkpointMessage =
   "Deep Scan checkpoints are recorded with record-deep-scan-iteration.";
-const terminal = (status: string) =>
-  ["succeeded", "failed", "canceled"].includes(status);
+const terminal = (status: Worker["status"] | DeepState["status"]) =>
+  status === "succeeded" || status === "failed" || status === "canceled";
 // Keep the persisted fractional width when ordering workers by creation time.
 export const timestamp = () => new Date().toISOString().replace("Z", "000Z");
 
@@ -125,12 +135,20 @@ export function upsertWorker(
     promptPath,
     artifactDir,
     terminalFailure,
+    coordinatorShutdown,
     replaceableFailureKind,
   } = args;
-  const error = optionalText(args.errorMessage);
+  // Shutdown may interrupt a retry. Its marker is only a fallback diagnosis.
+  const error =
+    (coordinatorShutdown ? existing?.error : null) ??
+    optionalText(args.errorMessage);
   if (terminalFailure && (status !== "failed" || !error))
     throw new Error(
       "A terminal worker failure requires failed status and an error message.",
+    );
+  if (coordinatorShutdown && (status !== "canceled" || replaceableFailureKind))
+    throw new Error(
+      "A coordinator shutdown requires a canceled worker without a replaceable failure.",
     );
   if (
     replaceableFailureKind &&
@@ -279,7 +297,8 @@ export function upsertWorker(
   }
   db.prepare(
     `UPDATE deep_scan_workers SET status = ?, result_manifest_path = ?, attempt = ?, sdk_thread_id = ?,
-    completion_sequence = ?, merge_state = ?, error_message = ?, instruction_digest = CASE WHEN started_at IS NULL THEN ? ELSE instruction_digest END, started_at = ?, completed_at = ?, updated_at = ?
+    completion_sequence = ?, merge_state = ?, error_message = ?, stop_reason = ?,
+    instruction_digest = CASE WHEN started_at IS NULL THEN ? ELSE instruction_digest END, started_at = ?, completed_at = ?, updated_at = ?
     WHERE id = ?`,
   ).run(
     status,
@@ -289,6 +308,11 @@ export function upsertWorker(
     completionSequence,
     mergeState,
     error ?? (status === "succeeded" ? null : existing.error),
+    coordinatorShutdown
+      ? "coordinator_shutdown"
+      : status === "canceled"
+        ? "canceled"
+        : null,
     digest,
     existing.startedAt || (running ? now : null),
     terminal(status) ? now : existing.completedAt,

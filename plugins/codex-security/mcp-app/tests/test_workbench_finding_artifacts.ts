@@ -8,23 +8,24 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { importSource } from "./import-module.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 const { patchPreview, artifactPaths, scanLocalRegularFile } =
   (await importSource(
     "src/workbench/finding-artifacts.ts",
   )) as typeof import("../src/workbench/finding-artifacts.ts");
-const temporary = createTemporaryDirectories(true);
-after(() => temporary.cleanup());
+const temporary = testDirectories(test);
 const linux = { skip: process.platform !== "linux" };
 
 test(
-  "patch previews preserve digest, UTF-8 and line boundaries",
+  "patch previews respect scan permissions, digests, UTF-8 and line boundaries",
   linux,
   async () => {
-    const dir = await temporary.create("patch-preview-");
+    const parent = await temporary.create("patch-preview-");
+    const dir = join(parent, "scan");
+    mkdirSync(dir);
     const cases = [
       Buffer.from("--- a\n+++ b\n+added\r\n-deleted\n++extra"),
       Buffer.from(
@@ -91,6 +92,16 @@ test(
       patchPreview(join(dir, "alias"), "0.patch", cases[0].digest),
       undefined,
     );
+
+    const { path, digest } = cases[0];
+    assert.equal(scanLocalRegularFile(dir, path, true), true);
+    chmodSync(parent, 0o770);
+    assert.equal(scanLocalRegularFile(dir, path), true);
+    assert.equal(scanLocalRegularFile(dir, path, true), false);
+    assert.deepEqual(patchPreview(dir, path, digest), {
+      patch: null,
+      patchStats: null,
+    });
   },
 );
 
@@ -102,30 +113,35 @@ test(
     const reportPath = "findings/item/item.md";
     const details = { writeup: { reportPath } };
     const poc = join(dir, "findings/item/poc");
-    function compare() {
-      const paths = artifactPaths(dir, details);
-      assert.ok(paths);
+    mkdirSync(join(poc, "CON"), { recursive: true });
+    writeFileSync(join(poc, "CON", "hidden"), "");
+    writeFileSync(join(dir, reportPath), "report");
+    writeFileSync(join(poc, "a"), "");
+    writeFileSync(
+      Buffer.concat([Buffer.from(poc + "/"), Buffer.from([0xff])]),
+      "",
+    );
+    assert.deepEqual(artifactPaths(dir, details), [
+      reportPath,
+      "findings/item/poc/a",
+    ]);
 
-      return paths;
-    }
-    mkdirSync(poc, { recursive: true });
+    unlinkSync(join(dir, reportPath));
     for (let i = 0; i < 80; i++)
       mkdirSync(join(poc, String(i).padStart(2, "0")));
-    for (const file of ["00/z", "79/over-limit", "a", "λ", "CON.txt"])
+    for (const file of ["00/z", "79/over-limit", "λ", "CON.txt"])
       writeFileSync(join(poc, file), "");
     symlinkSync(join(poc, "a"), join(dir, reportPath));
     symlinkSync(dir, join(poc, "outside"));
     symlinkSync(join(poc, "a"), join(poc, "link"));
     assert.deepEqual(
-      compare(),
+      artifactPaths(dir, details),
       ["a", "λ", "00/z"].map((p) => "findings/item/poc/" + p),
     );
     unlinkSync(join(dir, reportPath));
     writeFileSync(join(dir, reportPath), "report");
     for (let i = 0; i < 42; i++) writeFileSync(join(poc, "file" + i), "");
-    const paths = compare();
-    assert.equal(paths.length, 40);
-    assert.deepEqual(paths, [
+    assert.deepEqual(artifactPaths(dir, details), [
       reportPath,
       "findings/item/poc/a",
       ...Array.from({ length: 42 }, (_, i) => "findings/item/poc/file" + i)
@@ -138,47 +154,5 @@ test(
       }),
       [],
     );
-  },
-);
-
-test(
-  "unsupported PoC names do not hide the report or valid siblings",
-  linux,
-  async () => {
-    const dir = await temporary.create("writeup-");
-    const reportPath = "findings/item/item.md";
-    const details = { writeup: { reportPath } };
-    const poc = join(dir, "findings/item/poc");
-    mkdirSync(join(poc, "CON"), { recursive: true });
-    writeFileSync(join(poc, "CON", "hidden"), "");
-    writeFileSync(join(dir, reportPath), "report");
-    writeFileSync(join(poc, "example"), "");
-    writeFileSync(
-      Buffer.concat([Buffer.from(poc + "/"), Buffer.from([0xff])]),
-      "",
-    );
-    assert.deepEqual(artifactPaths(dir, details), [
-      reportPath,
-      "findings/item/poc/example",
-    ]);
-  },
-);
-
-test(
-  "only trusted scan directories expose patch bytes and top-level artifacts",
-  linux,
-  async () => {
-    const parent = await temporary.create("artifact-parent-");
-    const dir = join(parent, "scan");
-    mkdirSync(dir);
-    writeFileSync(join(dir, "patch"), "+edited");
-    chmodSync(parent, 0o770);
-    assert.equal(scanLocalRegularFile(dir, "patch"), true);
-    assert.equal(scanLocalRegularFile(dir, "patch", true), false);
-    const digest = "sha256:" + hash("sha256", "+edited");
-    assert.deepEqual(patchPreview(dir, "patch", digest), {
-      patch: null,
-      patchStats: null,
-    });
   },
 );

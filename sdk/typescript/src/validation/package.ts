@@ -5,12 +5,16 @@ export const cveIdSchema = z.string().regex(/^CVE-\d{4}-\d{4,}$/u);
 
 export function parseSubject(subject: string) {
   const id = subject.trim().toUpperCase();
-  return cveIdSchema.safeParse(id).success
+  return cveIdSchema.validate(id)
     ? { kind: "advisory" as const, id }
     : { kind: "package" as const, ...parseDependencyPackage(subject) };
 }
 
-export function investigationSubject(subject: string, description?: string) {
+export function investigationSubject(
+  subject: string,
+  description: string | undefined,
+  cliName: string,
+) {
   const parsed = parseSubject(subject);
   if (parsed.kind === "advisory" && description === undefined)
     return { cve: parsed.id };
@@ -19,7 +23,7 @@ export function investigationSubject(subject: string, description?: string) {
       hypothesis: { package: subject.trim(), description: description.trim() },
     };
   throw new CodexSecurityError(
-    'Supply a CVE ID or a package with a vulnerability description. For example, cs validate --package npm:example "Potential issue in decode".',
+    `Supply a CVE ID or a package with a vulnerability description. For example, ${cliName} validate --package npm:example "Potential issue in decode".`,
   );
 }
 
@@ -28,11 +32,52 @@ export interface DependencyPackage {
   name: string;
 }
 
-export const pythonNameSeparator = /[-_.]+/gu;
+export const packagePin = z.object({
+  ecosystem: z.enum(["npm", "PyPI", "Go", "crates.io", "Maven"]),
+  name: z.string().trim().min(1),
+  version: z.string().trim().min(1),
+});
+export type PackagePin = z.infer<typeof packagePin> & {
+  unverifiedPnpmRegistry?: true;
+};
+export type InstalledPackage = PackagePin & {
+  locations: string[];
+  roots?: string[];
+  lockfiles?: string[];
+};
 
-// PEP 503 normalizes distribution names, not import paths or evidence.
+// PyPI folds separator runs. crates.io substitutes one hyphen per underscore.
+const nameSeparators = new Map([
+  ["PyPI", /[-_.]+/gu],
+  ["crates.io", /[-_]/gu],
+]);
+
+export function nameSeparator(ecosystem: string | undefined) {
+  return nameSeparators.get(ecosystem ?? "");
+}
+
+function canonicalName(name: string, ecosystem: string | undefined) {
+  const separator = nameSeparator(ecosystem);
+  return separator ? name.replace(separator, "-").toLowerCase() : name;
+}
+
+// Match aliases without changing the installed names used in reports.
+export function advisoryKey({ ecosystem, name }: DependencyPackage) {
+  return JSON.stringify([ecosystem, canonicalName(name, ecosystem)]);
+}
+
 export function pythonName(name: string) {
-  return name.replace(pythonNameSeparator, "-").toLowerCase();
+  return canonicalName(name, "PyPI");
+}
+
+export function packageKey({ ecosystem, name }: DependencyPackage) {
+  return ecosystem + ":" + (ecosystem === "PyPI" ? pythonName(name) : name);
+}
+
+export function releaseKey(pin: PackagePin) {
+  const version =
+    pin.ecosystem === "npm" ? pin.version.replace(/^v/u, "") : pin.version;
+  return JSON.stringify([packageKey(pin), version]);
 }
 
 type PackageName = { name: string; ecosystem?: string };
@@ -41,30 +86,33 @@ export function matchesPackage(
   expected: PackageName,
   observed: PackageName,
 ): boolean {
-  if (
-    expected.ecosystem !== undefined &&
-    observed.ecosystem !== undefined &&
-    expected.ecosystem !== observed.ecosystem
-  )
+  const ecosystem = expected.ecosystem ?? observed.ecosystem;
+  if (observed.ecosystem !== undefined && ecosystem !== observed.ecosystem)
     return false;
-  return (expected.ecosystem ?? observed.ecosystem) === "PyPI"
-    ? pythonName(expected.name) === pythonName(observed.name)
-    : expected.name === observed.name;
+  return (
+    canonicalName(expected.name, ecosystem) ===
+    canonicalName(observed.name, ecosystem)
+  );
 }
 
-// A frame without an ecosystem can match a PyPI spelling and an exact name
-// in another ecosystem. Group those candidates together to detect ambiguity.
+// A frame without an ecosystem can match another spelling on PyPI or crates.io
+// and an exact name in another ecosystem. Group those candidates together to
+// detect ambiguity.
 export function unqualifiedPackageKey(
   packages: Iterable<{ ecosystem: string; name: string | null } | undefined>,
 ) {
-  const pythonKeys = new Set<string>();
-  for (const pkg of packages) {
-    if (pkg?.ecosystem === "PyPI" && pkg.name)
-      pythonKeys.add(pythonName(pkg.name));
-  }
+  const known = new Map<string, Set<string>>();
+  for (const ecosystem of nameSeparators.keys())
+    known.set(ecosystem, new Set());
+  for (const pkg of packages)
+    if (pkg?.name)
+      known.get(pkg.ecosystem)?.add(canonicalName(pkg.name, pkg.ecosystem));
   return (name: string) => {
-    const key = pythonName(name);
-    return pythonKeys.has(key) ? key : name;
+    for (const [ecosystem, names] of known) {
+      const key = canonicalName(name, ecosystem);
+      if (names.has(key)) return key;
+    }
+    return name;
   };
 }
 

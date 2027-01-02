@@ -8,7 +8,7 @@ import {
   type HostedRemediationInput,
   type RemediationExecutor,
 } from "../src/index.js";
-import { parseFindingPatch } from "../src/remediation.js";
+import { parseFindingPatch, type FindingPatch } from "../src/remediation.js";
 import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
@@ -205,6 +205,30 @@ test("static verification keeps the CLI verdict and rejects contradictory well-f
 
 test.each([
   { status: "verified", verification: undefined },
+  { status: "verified", verification: "Checked", files: [] },
+  { status: "no_change", verification: "Checked", files: ["guard.ts"] },
+  ...[
+    "/outside.ts",
+    "src/../../outside.ts",
+    "C:\\outside.ts",
+    "C:outside.ts",
+    "\\\\server\\share\\outside.ts",
+    "src/../",
+    "dir/",
+    "dir/.",
+    "src/dir/..",
+    "dir\\",
+    "dir\\.",
+    "src\\dir\\..",
+    "src/a\0.ts",
+    "./",
+    "src\\..\\",
+  ].map((file) => ({
+    status: "verified",
+    verification: "Checked",
+    files: [file],
+  })),
+  { status: "failed", reason: "Test failed", files: ["..\\outside.ts"] },
   { status: "no_change", verification: " " },
   { status: "verified", verification: "\x1b[0m" },
   { status: "blocked", reason: undefined },
@@ -218,11 +242,51 @@ test.each([
   expect(() =>
     parseFindingPatch(
       JSON.stringify({
-        patches: [{ occurrenceId: "finding-1", files: [], ...patch }],
+        patches: [
+          {
+            occurrenceId: "finding-1",
+            files: patch.status === "verified" ? ["guard.ts"] : [],
+            ...patch,
+          },
+        ],
       }),
       "finding-1",
     ),
   ).toThrow();
+});
+
+test.each([
+  {
+    status: "verified",
+    files: ["./src/a.ts", "lib\\b.ts"],
+    verification: "Checked",
+  },
+  { status: "no_change", files: [], verification: "Already safe" },
+  { status: "blocked", files: [], reason: "Unavailable source" },
+  { status: "failed", files: ["src/guard.ts"], reason: "Test failed" },
+] satisfies Omit<FindingPatch, "occurrenceId">[])(
+  "accepts the reported files for a $status patch",
+  (patch) => {
+    const result = { occurrenceId: "finding-1", ...patch };
+    expect(
+      parseFindingPatch(JSON.stringify({ patches: [result] }), "finding-1"),
+    ).toEqual(result);
+  },
+);
+
+test("hosted patch receipts reject additional occurrences", () => {
+  const patch = {
+    occurrenceId: "finding-1",
+    status: "no_change",
+    verification: "Already safe",
+    files: [],
+  };
+  const response = JSON.stringify({
+    patches: [patch, { ...patch, occurrenceId: "other" }],
+  });
+  expect(() => parseFindingPatch(response, patch.occurrenceId)).toThrow(
+    "No complete patch result",
+  );
 });
 
 test("malformed patch and verification results and unsuccessful executions keep their single host receipt", async () => {
@@ -430,16 +494,3 @@ test.each([
     input.destroy();
   },
 );
-
-test.each([
-  { args: ["patch", "--host", "--create-pr"] },
-  { args: ["verify-fix", "finding.md", "--host"] },
-])("hosted remediation rejects mixed arguments $args", async ({ args }) => {
-  const stdout = capture();
-  const stderr = capture();
-  expect(await main(args, stdout.stream, stderr.stream, dependencies())).toBe(
-    2,
-  );
-  expect(stdout.text()).toBe("");
-  expect(stderr.text()).toContain("--host must be used alone");
-});

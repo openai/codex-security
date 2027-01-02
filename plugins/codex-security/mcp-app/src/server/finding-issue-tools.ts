@@ -1,8 +1,7 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import type { RunArtifactWorkbench } from "../artifact-context.js";
 import type { JsonObject } from "../types.js";
-import { readingAnnotations, writingAnnotations } from "./tool-annotations.js";
+import type { ToolRegistry } from "./tool-annotations.js";
 
 const identifier = z.string().min(1);
 const destinationSchema = z.discriminatedUnion("type", [
@@ -42,10 +41,9 @@ export const receiptSchema = z.strictObject({
 });
 
 export function registerFindingIssueTools(
-  server: McpServer,
+  modelTools: ToolRegistry<"model">,
   runWorkbench: RunArtifactWorkbench,
 ): void {
-  const meta = { ui: { visibility: ["model"] } };
   const execute = async (action: "inspect" | "record", input: object) => {
     let result: JsonObject;
     try {
@@ -73,28 +71,18 @@ export function registerFindingIssueTools(
       structuredContent: result,
     };
   };
-  server.registerTool(
+  modelTools.read(
     "get_codex_security_finding_issues",
-    {
-      title: "Get Codex Security Finding Issues",
-      description:
-        "Validate a sealed scan and read saved issue associations for its findings at the exact destination, including associations from earlier scan occurrences. Saved receipts are duplicate candidates; verify them through the provider before reusing an issue. Does not contact providers or require local scan history.",
-      inputSchema: sourceSchema,
-      annotations: readingAnnotations,
-      _meta: meta,
-    },
+    sourceSchema,
+    "Get Codex Security Finding Issues",
+    "Validate a sealed scan and read saved issue associations for its findings at the exact destination, including associations from earlier scan occurrences. Saved receipts are duplicate candidates; verify them through the provider before reusing an issue. Does not contact providers or require local scan history.",
     (input) => execute("inspect", input),
   );
-  server.registerTool(
+  modelTools.write(
     "record_codex_security_finding_issues",
-    {
-      title: "Record Codex Security Finding Issues",
-      description:
-        "Validate a sealed scan and save receipts for accepted provider creates or updates, or verified issue reuse, in the shared local issue history. Record the returned identity immediately; repeat the same receipt with readback status after an optional provider read. A failed read or local save does not undo an accepted write or authorize another create. Does not contact providers or modify the scan bundle.",
-      inputSchema: sourceSchema.extend({ receipts: z.array(receiptSchema) }),
-      annotations: writingAnnotations,
-      _meta: meta,
-    },
+    sourceSchema.extend({ receipts: z.array(receiptSchema) }),
+    "Record Codex Security Finding Issues",
+    "Validate a sealed scan and save receipts for accepted provider creates or updates, or verified issue reuse, in the shared local issue history. Record the returned identity immediately; repeat the same receipt with readback status after an optional provider read. A failed read or local save does not undo an accepted write or authorize another create. Does not contact providers or modify the scan bundle.",
     (input) => execute("record", input),
   );
 }

@@ -1,94 +1,73 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { importPluginSource, importSource } from "./import-module.ts";
-import { pipedWorkbench } from "./support/commands.ts";
-import {
-  createWorkbenchFixture,
-  createDeepScan,
-} from "./workbench-command-fixture.ts";
+import { replaceEnvironment } from "./support/environment.ts";
+import { pipedWorkbench, scanCommand } from "./support/commands.ts";
+import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+
+const { dispatchWorkbench } = await importPluginSource(
+  "src/workbench/commands.ts",
+);
 
 test(
-  "handoff leases, thread ownership and investigation policy match the CLI",
+  "stale claims release the previous continuation and investigation time is set only once",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { scanId, scanDir, command, state, db } = await createDeepScan(t);
+    const { scanId, scanDir, command, run, state, openDatabase } =
+      await pendingLaunch(t, "standard");
+    const db = openDatabase();
     const claimToken = randomUUID(),
       replacement = "recovery_" + randomUUID();
-    const native = (name: string, fields: Record<string, unknown> = {}) =>
-      pipedWorkbench(
-        state,
-        name,
-        { scanId, ...fields },
-        {
-          ...process.env,
-          CODEX_SECURITY_SCAN_DIR: scanDir,
-          CODEX_SECURITY_SCAN_ID: scanId,
-        },
-      );
-    db.prepare(
-      `UPDATE scans SET mode='standard',phase='preflight',handoff_status='pending',handoff_claim_token=NULL,continuation_thread_id=NULL,deep_scan_owner_thread_id=NULL WHERE id=?`,
-    ).run(scanId);
-    const claim = native("claim-handoff-delivery", { claimToken });
-    assert.equal(claim.results.handoffClaimToken, claimToken);
-    assert.deepEqual(
-      claim,
-      await command("claim-handoff-delivery", { scanId, claimToken }),
-    );
-    assert.throws(
-      () => native("get-scan", { contextClaimToken: claimToken }),
+    const helper = scanCommand(state, scanId);
+    const claim = { scanId, claimToken };
+    const claimed = await run("claim-handoff-delivery", claim);
+    assert.equal(claimed.results.handoffClaimToken, claimToken);
+    assert.deepEqual(await command("claim-handoff-delivery", claim), claimed);
+    await assert.rejects(
+      run("get-scan", { scanId, contextClaimToken: claimToken }),
       /not been delivered/,
     );
     const threadId = "continuation";
-    native("attach-scan-continuation-thread", { claimToken, threadId });
-    assert.throws(
-      () =>
-        native("attach-scan-continuation-thread", {
-          claimToken,
-          threadId: "owner",
-        }),
+    const continuation = { ...claim, threadId };
+    await run("attach-scan-continuation-thread", continuation);
+    await assert.rejects(
+      run("attach-scan-continuation-thread", { ...claim, threadId: "owner" }),
       /another continuation/,
     );
-    assert.throws(
-      () => native("mark-handoff-delivered", { claimToken, threadId: "other" }),
+    await assert.rejects(
+      run("mark-handoff-delivered", { ...claim, threadId: "other" }),
       /owning Codex thread/,
     );
     const takeover = () =>
-      native("claim-handoff-delivery", {
+      helper("claim-handoff-delivery", {
         claimToken: replacement,
         takeOverStale: true,
       }).results;
-    assert.equal(takeover().handoffClaimToken, claimToken);
+    const fresh = takeover();
+    assert.equal(fresh.handoffClaimToken, claimToken);
+    assert.equal(fresh.continuationThreadId, threadId);
     db.prepare(
       "UPDATE scans SET handoff_claimed_at='2000-01-01T00:00:00Z' WHERE id=?",
     ).run(scanId);
     assert.equal(takeover().continuationThreadId, null);
-    assert.equal(
-      native("release-handoff-delivery", { claimToken }).results
-        .handoffClaimToken,
-      replacement,
-    );
-    assert.equal(
-      native("release-handoff-delivery", { claimToken: replacement }).results
-        .handoffClaimToken,
-      null,
-    );
-    await command("claim-handoff-delivery", { scanId, claimToken });
-    native("attach-scan-continuation-thread", { claimToken, threadId });
-    const args = { claimToken, threadId, returnContext: true };
-    const { beganStandardReview, ...delivered } = native(
-      "mark-handoff-delivered",
-      args,
-    );
+    const release = (claimToken: string) =>
+      helper("release-handoff-delivery", { claimToken }).results
+        .handoffClaimToken;
+    assert.equal(release(claimToken), replacement);
+    assert.equal(release(replacement), null);
+    await run("claim-handoff-delivery", claim);
+    await run("attach-scan-continuation-thread", continuation);
+    const args = { ...continuation, returnContext: true };
+    const first = await run("mark-handoff-delivered", args);
+    const { beganStandardReview, ...delivered } = first;
     assert.equal(beganStandardReview, true);
-    assert.deepEqual(
-      delivered,
-      await command("mark-handoff-delivered", { scanId, ...args }),
-    );
+    assert.deepEqual(await command("mark-handoff-delivered", args), delivered);
     const context = { modelThreadId: threadId, contextClaimToken: "" };
     assert.throws(
-      () => native("get-scan", { ...context, modelThreadId: "other" }),
+      () => helper("get-scan", { ...context, modelThreadId: "other" }),
       /another continuation/,
     );
     const update = {
@@ -97,35 +76,42 @@ test(
       userContext: " --note\0λ ",
       maxTimeMinutes: 5,
     };
-    const changed = native("update-scan-context", update);
+    const changed = helper("update-scan-context", update);
     assert.equal(changed.scan.userContext, "--note\0λ");
     assert.match(changed.investigationPolicy, /allows 5 minutes/);
     assert.deepEqual(
       changed,
       await command("get-scan", { scanId, ...context }),
     );
-    assert.deepEqual(native("get-scan", context), changed);
     assert.equal(
-      native("update-scan-context", { ...update, maxTimeMinutes: 10 })
+      helper("update-scan-context", { ...update, maxTimeMinutes: 10 })
         .investigationPolicy,
       changed.investigationPolicy,
     );
-    db.prepare("UPDATE workspaces SET thread_id=NULL WHERE id=?").run(claim.id);
+    t.after(
+      replaceEnvironment({
+        CODEX_SECURITY_SCAN_DIR: scanDir,
+        CODEX_SECURITY_SCAN_ID: scanId,
+      }),
+    );
+    db.prepare("UPDATE workspaces SET thread_id=NULL WHERE id=?").run(
+      claimed.id,
+    );
     db.prepare(
       `UPDATE scans SET continuation_thread_id=NULL,handoff_claim_token=NULL,
       recipe_json=json_object('_codexSecurityHostedScanId',id,'target',json_object('kind','paths','paths',json_array('fixture.py'))) WHERE id=?`,
     ).run(scanId);
     assert.throws(
-      () => native("get-scan", { modelThreadId: threadId }),
+      () => helper("get-scan", { modelThreadId: threadId }),
       /awaiting its owning/,
     );
     assert.equal(
-      native("prepare-scan-draft", { modelThreadId: threadId }).scan
+      helper("prepare-scan-draft", { modelThreadId: threadId }).scan
         .continuationThreadId,
       threadId,
     );
     assert.throws(
-      () => native("prepare-scan-draft", { modelThreadId: "other" }),
+      () => helper("prepare-scan-draft", { modelThreadId: "other" }),
       /requires its owning/,
     );
   },
@@ -133,15 +119,18 @@ test(
 
 async function pendingLaunch(t: TestContext, mode: "deep" | "standard") {
   const fixture = await createWorkbenchFixture(t);
-  const { command, targetPath, scanRoot } = fixture;
+  const { state, targetPath, scanRoot } = fixture;
+  t.after(replaceEnvironment({ CODEX_HOME: join(state, "../codex-home") }));
+  const run = (name: string, fields: object) =>
+    dispatchWorkbench(name, state, fields);
   const workspaceId = randomUUID();
   const setup = { workspaceId, targetPath, mode, scope: "." };
-  await command("create-workspace", { ...setup, threadId: "owner" });
-  await command("save-workspace", setup);
+  await run("create-workspace", { ...setup, threadId: "owner" });
+  await run("save-workspace", setup);
   const {
-    results: { scanId },
-  } = await command("start-scan", { workspaceId, scanRoot });
-  return { ...fixture, scanId };
+    results: { scanId, scanDir },
+  } = await run("start-scan", { workspaceId, scanRoot });
+  return { ...fixture, run, scanId, scanDir };
 }
 
 test("racing claims begin one Standard review and preserve submillisecond allowances", async (t) => {
@@ -189,7 +178,7 @@ for (const mode of ["deep", "standard"] as const) {
     mode +
       " handoff gives only the attached continuation control of context and cancellation",
     async (t) => {
-      const { command, scanId } = await pendingLaunch(t, mode);
+      const { command, run, scanId } = await pendingLaunch(t, mode);
       const claim = { scanId, claimToken: randomUUID() };
       await command("claim-handoff-delivery", claim);
       const owner = { ...claim, threadId: "continuation" };
@@ -198,19 +187,25 @@ for (const mode of ["deep", "standard"] as const) {
       const saved = await command("update-scan-context", update);
       assert.equal(saved.scan.userContext, update.userContext);
       assert.equal(saved.workspace.userContext, update.userContext);
+      const denied = { ...owner, userContext: "Do not save." };
       await assert.rejects(
-        command("update-scan-context", { ...update, threadId: "owner" }),
+        command("update-scan-context", { ...denied, threadId: "owner" }),
         /current Codex thread/,
       );
       await assert.rejects(
-        command("update-scan-context", { ...update, claimToken: randomUUID() }),
+        command("update-scan-context", { ...denied, claimToken: randomUUID() }),
         /owned by another continuation/,
+      );
+      await assert.rejects(
+        run("cancel-scan", { scanId, threadId: "owner" }),
+        /owning Codex thread/,
       );
       const canceled = await command("cancel-scan", {
         scanId,
         threadId: owner.threadId,
       });
       assert.equal(canceled.results.progress.status, "canceled");
+      assert.equal(canceled.results.userContext, update.userContext);
     },
   );
 }
@@ -307,17 +302,17 @@ test("an identical launch committed during admission is joined without a confirm
   assert.equal(result.deepScan.scanId, winner);
 });
 
-test("fractional investigation time survives the second boundary until expiry", async () => {
+test("a fractional investigation allowance rolls over the second boundary", async () => {
   const { scanTimeBudget } = await importSource("src/scan-time-budget.ts");
   const { timestamp } = await importSource("src/workbench/usage-values.ts");
   const { startedAt, deadlineAt } = scanTimeBudget(
     0.000021,
     Date.UTC(2026, 0, 1, 0, 0, 0, 999),
   );
-  assert.equal(timestamp(deadlineAt) - timestamp(startedAt), 1260n);
+  assert.equal(startedAt, "2026-01-01T00:00:00.999Z");
+  assert.equal(deadlineAt, "2026-01-01T00:00:01.000260Z");
   assert.equal(
     timestamp(deadlineAt) - timestamp("2026-01-01T00:00:01.000259Z"),
     1n,
   );
-  assert.equal(timestamp(deadlineAt), timestamp("2026-01-01T00:00:01.000260Z"));
 });

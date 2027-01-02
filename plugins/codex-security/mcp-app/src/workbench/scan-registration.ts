@@ -15,11 +15,12 @@ import {
   type ArchiveOptions,
 } from "./scan-archive";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
-import { isRecord } from "../record";
+import { isRecord, isStringList } from "../record";
 import { withWorkbenchDatabase } from "./database";
 import { expandHome } from "../helpers/resolve-security-md";
 import { registerWorkflowScan } from "./finding-workflow";
 import { captureTarget, selectedDiff } from "./registration-target";
+import { leadsOnly } from "./scan-metadata";
 import { scanContract } from "./scan-contract";
 import { recheckScanTarget, retryScanStart } from "./scan-start";
 import { inspectTarget, resolveScanTarget } from "./setup-inspection";
@@ -96,7 +97,7 @@ export function validateRecipe(repository: string, recipe: unknown) {
       "Scan launch recipe target must identify a supported scan target.",
     );
   const paths = target.paths;
-  if (!Array.isArray(paths) || !paths.every((path) => typeof path === "string"))
+  if (!isStringList(paths))
     throw new Error(
       "Scan launch recipe target paths must be an array of strings.",
     );
@@ -282,11 +283,6 @@ function register(
     throw new Error("Scan registration requires well-formed Unicode text.");
   const workspaceId = randomUUID();
   const now = new Date().toISOString();
-  const standard = kind === "scan" && mode === "standard";
-  const leadsOnly =
-    Array.isArray(recipe.leadSources) &&
-    recipe.leadSources.length > 0 &&
-    !recipe.leadSources.includes("dependencies");
   const resume =
     process.platform === "win32" &&
     kind === "scan" &&
@@ -353,7 +349,7 @@ function register(
           surface,
           packageVersion,
           hosted,
-          leadsOnly,
+          leadsOnly: leadsOnly(recipe),
         },
       });
       db.prepare(
@@ -366,10 +362,11 @@ function register(
       );
       query.setReadBigInts(true);
       const scan = query.get(scanId)!;
+      const lifecycle: unknown = JSON.parse(String(scan.lifecycle));
       return {
         ...(archivedScanDir ? { archivedScanDir } : {}),
         contract: scanContract(scan),
-        lifecycle: JSON.parse(String(scan.lifecycle)),
+        lifecycle,
         ...(mode === "standard" ? { phase: scan.phase } : {}),
         ...(mode !== "deep" && "maxTimeMinutes" in recipe
           ? { canSaveTimeBudgetStart: true }

@@ -33,6 +33,17 @@ test("Snyk readers keep the primary ID first and deduplicate repeated aliases", 
   }
 });
 
+test("native JSON imports GHSA IDs after CVE IDs", () => {
+  const json = snykJson();
+  const row = json.vulnerabilities[0]!;
+  const ghsas = ["GHSA-2345-6789-cfgh", "GHSA-jmpq-rvwx-2345"];
+  for (const CVE of [row.identifiers.CVE, []]) {
+    Object.assign(row.identifiers, { CVE, GHSA: [...ghsas, ...ghsas] });
+    const [finding] = normalizeSnykJson(json).findings;
+    expect(finding!.evidence.advisory_ids).toEqual([row.id, ...CVE, ...ghsas]);
+  }
+});
+
 async function read(input: unknown) {
   await using root = await scopedTemporaryDirectory("snyk-report-");
   const path = join(root.path, "report");
@@ -407,6 +418,20 @@ test("native project errors stop import, including partial all-projects output",
     "completed",
   );
   expect(() => normalizeSnykJson([])).toThrow("no scanned projects");
+});
+
+test("native Snyk errors display the message without unrelated fields", () => {
+  const message = "No manifest found.\nCheck the selected project.";
+  const failed = {
+    ok: false,
+    error: { message, request: { id: "synthetic-request" } },
+  };
+  expect(() => normalizeSnykJson([snykJson(), failed])).toThrow(
+    new Error(`Snyk scan failed: ${message}`),
+  );
+  expect(() =>
+    normalizeSnykJson({ ok: false, error: { message: {} } }),
+  ).toThrow(new Error("Snyk scan failed without an error message."));
 });
 
 test("native grouped JSON cannot silently collapse package occurrences", () => {

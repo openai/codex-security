@@ -1,12 +1,24 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, writeFile } from "node:fs/promises";
+import { constants, type BigIntStats } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import { stdin } from "node:process";
 import { Writable } from "node:stream";
 import type { Octokit } from "@octokit/core";
 import Papa from "papaparse";
+import {
+  createInventory,
+  INVENTORY_FILENAME,
+} from "./bulk-inventory-writer.js";
 import { createAuthenticatedGitHub } from "./github.js";
-import { resolveInputPath, resolveScanOutputPath } from "./runtime.js";
+import {
+  requireTrustedOutputAncestor,
+  requireOutputDirectoryOwnership,
+  resolveInputPath,
+  validateOutputDir,
+} from "./runtime.js";
+import { nullIfMissingFile, pathAncestors } from "./targets.js";
+import { CLI_NAME } from "./version.js";
 
 const GITHUB_REPOSITORIES_QUERY = `
   query($owner: String!, $cursor: String) {
@@ -32,7 +44,6 @@ const GITHUB_REPOSITORIES_QUERY = `
 
 interface GitHubRepository {
   fullName: string;
-  url: string;
   revision: string;
 }
 
@@ -50,6 +61,7 @@ interface GitHubRepositoriesResponse {
 }
 
 type PromptOption<Value> = { label: string; value: Value; short?: string };
+type SearchOption<Value> = PromptOption<Value> & { searchText?: string };
 
 export interface BulkScanPrompt {
   isInteractive(): boolean;
@@ -66,7 +78,7 @@ export interface BulkScanPrompt {
   ): Promise<string>;
   select<Value extends string>(
     question: string,
-    options: readonly (PromptOption<Value> & { searchText?: string })[],
+    options: readonly SearchOption<Value>[],
     presentation?: { header?: string },
     signal?: AbortSignal,
   ): Promise<Value>;
@@ -88,6 +100,7 @@ export interface BulkScanDiscoveryDependencies {
 
 export interface BulkScanWizardResult {
   inputPath: string;
+  inventory: string;
   outputDir: string;
   githubHost: string;
 }
@@ -127,7 +140,7 @@ export async function runBulkScanWizard(
   const { prompt } = dependencies;
   if (!prompt.isInteractive()) {
     throw new Error(
-      "Interactive repository selection requires a terminal. Provide a CSV with 'codex-security bulk-scan repositories.csv --output-dir ./security-scans'.",
+      `Interactive repository selection requires a terminal. Provide a CSV with '${CLI_NAME} bulk-scan repositories.csv --output-dir ./security-scans'.`,
     );
   }
   signal?.throwIfAborted();
@@ -138,7 +151,6 @@ export async function runBulkScanWizard(
   prompt.write("\nFinding active repositories...\n");
   const discovered = await discoverGitHubRepositories(
     github,
-    githubHost,
     owner,
     dependencies.now() - 90 * 86_400_000,
     signal,
@@ -155,41 +167,86 @@ export async function runBulkScanWizard(
     signal,
   );
 
-  const outputDir = await resolveScanOutputPath(
-    resolveInputPath(
-      await prompt.input(
-        "Where should scan results be saved?",
-        defaultOutputDir,
-        signal,
-      ),
-      dependencies.currentDirectory(),
+  const requested = resolveInputPath(
+    await prompt.input(
+      "Where should scan results be saved?",
+      defaultOutputDir,
+      signal,
     ),
+    dependencies.currentDirectory(),
   );
-  const inputPath = join(outputDir, "repositories.csv");
-  await validateWizardOutput(outputDir);
-  prompt.write(
-    `\nReady to scan ${formatRepositoryCount(repositories.length)}?\n` +
-      `Results: ${outputDir}\nRepository list: ${inputPath}\n`,
-  );
-  if (!(await prompt.confirm("Start scanning?", false, signal))) {
-    prompt.write("\nScan canceled.\n");
-    return null;
+  const outputDir = (await validateOutputDir(requested, true))!;
+  const inputPath = join(outputDir, INVENTORY_FILENAME);
+  const reviewed = [];
+  for (const path of [...pathAncestors(outputDir)].reverse()) {
+    const entry = await lstat(path, { bigint: true }).catch(nullIfMissingFile);
+    if (!entry) break;
+    if (!entry.isDirectory())
+      throw new Error(`Expected a real directory: ${path}`);
+    reviewed.push({ path, entry });
   }
-  signal?.throwIfAborted();
+  const anchor = reviewed.at(-1)!;
+  // Hold the directory through confirmation so its identity cannot be reused.
+  // Linux O_PATH and Darwin O_SEARCH need no permission to list its contents.
+  let flags = constants.O_RDONLY;
+  if (process.platform !== "win32") {
+    flags |= constants.O_DIRECTORY | constants.O_NOFOLLOW;
+    if (process.platform === "linux") flags |= 0x200000; // O_PATH
+    if (process.platform === "darwin") flags |= 0x40000000; // O_EXEC
+  }
+  const held = await open(anchor.path, flags);
+  try {
+    const info = await held.stat({ bigint: true });
+    if (
+      !info.isDirectory() ||
+      info.ino !== anchor.entry.ino ||
+      (process.platform !== "win32" && info.dev !== anchor.entry.dev)
+    ) {
+      throw new Error(`Scan output directory changed: ${anchor.path}`);
+    }
+    if (anchor.path === outputDir) await validateWizardOutput(outputDir, info);
+    prompt.write(
+      `\nReady to scan ${formatRepositoryCount(repositories.length)}?\n` +
+        `Results: ${outputDir}\nRepository list: ${inputPath}\n`,
+    );
+    if (!(await prompt.confirm("Start scanning?", false, signal))) {
+      prompt.write("\nScan canceled.\n");
+      return null;
+    }
+    signal?.throwIfAborted();
 
-  await mkdir(outputDir, { recursive: true, mode: 0o700 });
-  await writeFile(
-    inputPath,
-    `${Papa.unparse(
-      repositories.map(({ fullName, url, revision }) => ({
+    // Recheck the reviewed path and its permissions before creating anything.
+    for (const { path, entry } of reviewed) {
+      const current = await lstat(path, { bigint: true });
+      if (
+        !current.isDirectory() ||
+        current.dev !== entry.dev ||
+        current.ino !== entry.ino
+      ) {
+        throw new Error(
+          `Scan output directory changed during confirmation: ${path}`,
+        );
+      }
+      if (path === outputDir) await validateWizardOutput(path, current);
+      else if (process.platform !== "win32") {
+        requireTrustedOutputAncestor(
+          { uid: Number(current.uid), mode: Number(current.mode) },
+          path,
+        );
+      }
+    }
+    const inventory = `${Papa.unparse(
+      repositories.map(({ fullName, revision }) => ({
         id: repositoryId(fullName),
-        repository: url,
+        repository: `https://${githubHost}/${fullName}.git`,
         revision,
       })),
-    )}\n`,
-    { flag: "wx", mode: 0o600, ...(signal === undefined ? {} : { signal }) },
-  );
-  return { inputPath, outputDir, githubHost };
+    )}\n`;
+    await createInventory(anchor, outputDir, inventory, signal);
+    return { inputPath, inventory, outputDir, githubHost };
+  } finally {
+    await held.close();
+  }
 }
 
 async function selectGitHubOwner(
@@ -235,7 +292,7 @@ async function selectGitHubRepositories(
   repositories: GitHubRepository[],
   prompt: BulkScanPrompt,
   signal?: AbortSignal,
-): Promise<GitHubRepository[]> {
+) {
   const allLabel =
     repositories.length === 1
       ? "All repositories"
@@ -266,13 +323,11 @@ async function selectGitHubRepositories(
 
 async function discoverGitHubRepositories(
   github: Octokit,
-  host: string,
   owner: string,
   cutoff: number,
   signal?: AbortSignal,
 ): Promise<GitHubRepository[]> {
-  const repositories: GitHubRepository[] = [];
-  const seen = new Set<string>();
+  const repositories = new Map<string, GitHubRepository>();
   const cursors = new Set<string>();
   let cursor: string | null = null;
 
@@ -289,18 +344,17 @@ async function discoverGitHubRepositories(
 
     for (const repository of connection.nodes) {
       if (!repository?.pushedAt) continue;
-      if (Date.parse(repository.pushedAt) < cutoff) return repositories;
+      if (Date.parse(repository.pushedAt) < cutoff)
+        return [...repositories.values()];
       if (!repository.defaultBranchRef?.target) continue;
       const key = repository.nameWithOwner.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      repositories.push({
+      if (repositories.has(key)) continue;
+      repositories.set(key, {
         fullName: repository.nameWithOwner,
-        url: `https://${host}/${repository.nameWithOwner}.git`,
         revision: repository.defaultBranchRef.target.oid.toLowerCase(),
       });
     }
-    if (!connection.pageInfo.hasNextPage) return repositories;
+    if (!connection.pageInfo.hasNextPage) return [...repositories.values()];
     cursor = connection.pageInfo.endCursor;
     if (!cursor || cursors.has(cursor))
       throw new Error("GitHub returned invalid repository pagination.");
@@ -314,25 +368,15 @@ function repositoryId(fullName: string): string {
   return `${id.slice(0, 111)}-${createHash("sha256").update(fullName).digest("hex").slice(0, 16)}`;
 }
 
-async function validateWizardOutput(outputDir: string): Promise<void> {
-  let metadata;
-  try {
-    metadata = await lstat(outputDir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-  if (!metadata.isDirectory()) {
-    throw new Error("The scan output must be a real directory.");
+async function validateWizardOutput(outputDir: string, metadata: BigIntStats) {
+  requireOutputDirectoryOwnership({ uid: Number(metadata.uid) }, outputDir);
+  if (process.platform !== "win32" && (metadata.mode & 0o022n) !== 0n) {
+    throw new Error("Scan output must not be group- or world-writable.");
   }
 
-  for (const name of ["repositories.csv", "manifest.json", "results.jsonl"]) {
-    try {
-      await lstat(join(outputDir, name));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
-    }
+  for (const name of [INVENTORY_FILENAME, "manifest.json", "results.jsonl"]) {
+    if (!(await lstat(join(outputDir, name)).catch(nullIfMissingFile)))
+      continue;
     throw new Error(
       "The selected output directory already contains a repository list or scan. Choose a new directory or resume the existing scan.",
     );
@@ -341,6 +385,30 @@ async function validateWizardOutput(outputDir: string): Promise<void> {
 
 function promptChoice<Value>({ label, value, short }: PromptOption<Value>) {
   return { name: label, value, short };
+}
+
+function folded(value: string) {
+  return value.normalize("NFD").toLowerCase().normalize("NFC");
+}
+
+export function pickerSource<Value>(options: readonly SearchOption<Value>[]) {
+  const entries = options.map((option) => ({
+    choice: promptChoice(option),
+    label: folded(option.label),
+    searchText:
+      option.searchText && option.searchText !== option.label
+        ? folded(option.searchText)
+        : undefined,
+  }));
+  return (term = "") => {
+    const query = folded(term);
+    const matches = [];
+    for (const { label, searchText, choice } of entries) {
+      if (label.includes(query) || searchText?.includes(query))
+        matches.push(choice);
+    }
+    return matches;
+  };
 }
 
 export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
@@ -402,16 +470,7 @@ export function createTerminalPrompt(output: PromptOutput): BulkScanPrompt {
                     searchTerm: (term: string) => `${term}\n  ${header}`,
                   },
                 },
-          source: (term) => {
-            const query = term?.toLowerCase() ?? "";
-            return options
-              .filter(
-                ({ label, searchText }) =>
-                  label.toLowerCase().includes(query) ||
-                  searchText?.toLowerCase().includes(query),
-              )
-              .map(promptChoice);
-          },
+          source: pickerSource(options),
         },
         context(signal),
       );

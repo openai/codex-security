@@ -3,7 +3,8 @@ import {
   resolveCodexPath,
   snapshotWorkerEnvironment,
   appendItemDiagnostic,
-  parseDeepScan,
+} from "./support/deep-scan-executor-module.ts";
+import {
   temporaryDirectories,
   fakeCodexFixture,
   workerRequest,
@@ -21,19 +22,25 @@ import {
   workerGitEnvironment,
   workerRuntimeEnvironment,
   workerScanEnvironment,
-  restoreEnv,
-  replaceEnvironment,
 } from "./support/fake-codex-source.ts";
+import {
+  replaceEnvironment,
+  saveEnvironment,
+  setEnv,
+} from "./support/environment.ts";
 import {
   deniedWorkerPermissionProfile,
   emptyWorkerPermissionProfile,
   trustedParentSandbox,
   trustedParentSandboxWithDenials,
 } from "./support/fake-codex-fixture.ts";
-import { importSource } from "./import-module.ts";
+import { importSource, syncBuiltinMocks } from "./import-module.ts";
+import os from "node:os";
+import { resolveDeepWorkerParentSandbox } from "./support/parent-sandbox.ts";
 import { readJson, writeJson } from "./support/json.ts";
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-settings.ts";
+import { promises as fs, type PathLike, statSync } from "node:fs";
 import {
   assertConfigOverrides,
   assertFlagPair,
@@ -51,6 +58,7 @@ import {
   copyFile,
   mkdtemp,
   mkdir,
+  open,
   readFile,
   readdir,
   realpath,
@@ -71,16 +79,29 @@ import { testWorkerSelectedProfileFiles } from "./deep_scan_profile_file_cases.t
 import { testDeepScanContextSnapshots } from "./deep_scan_context_snapshot_cases.ts";
 import { testWorkerCyberAccessSettings } from "./deep_scan_worker_settings_cases.ts";
 
-const { resolveDeepWorkerParentSandbox } = await importSource(
-  "src/deep-scan/parent-sandbox.ts",
-);
 const sdkRequire = createRequire(import.meta.resolve("@openai/codex-sdk"));
 const nativeLauncher = path.join(
   path.dirname(sdkRequire.resolve("@openai/codex/package.json")),
   "bin",
   "codex.js",
 );
-const previousMarker = process.env.FAKE_CODEX_MARKER;
+const failedArtifactTool = {
+  type: "mcp_tool_call",
+  server: "cs_artifacts",
+  tool: "record_codex_security_scan_draft",
+  status: "failed",
+};
+
+const inputError = `-32602: Input validation error: Invalid arguments for tool ${failedArtifactTool.tool}: invalid draft`;
+
+function nativeError(message: string) {
+  return { result: null, error: { message: `Mcp error: ${message}` } };
+}
+
+function resultWithText(text: string) {
+  return { content: [{ type: "text", text }] };
+}
+
 const ipcFrameError =
   "code-mode delegate response exceeds the IPC frame limit: code-mode IPC frame length 76008279 exceeds 67108864 bytes";
 
@@ -88,7 +109,14 @@ try {
   await test("Deep worker lifecycle", async (t) => {
     await check(t, testWorkerCancellation, "worker cancellation");
     await check(t, testWorkerTerminalEvents);
-    await check(t, testCompletedWorkerSettlesWithoutWaitingForProcessExit);
+    await check(t, testDraftSubmissionLimit);
+    for (const mode of ["completed", "capped", "profiled cap"] as const) {
+      await check(
+        t,
+        () => testWorkerShutdown(mode),
+        `worker shutdown (${mode})`,
+      );
+    }
     if (process.platform !== "win32") {
       await check(t, testStreamTerminationWithoutTerminalEventFails);
     }
@@ -99,10 +127,31 @@ try {
     testWorkerRuntimeSettings,
   );
 
+  await test("a resumed worker removes only the inputs it created", async (t) => {
+    const root = await temporaryDirectories.create("worker-inputs-");
+    const scan = await configureScan(root, "snapshot");
+    t.after(replaceEnvironment(scan.ambient));
+    const inputs: PathLike[] = [];
+    t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+      if (args[1] === "wx") {
+        inputs.push(args[0]);
+        if (inputs.length === 2)
+          await writeFile(args[0], "another worker", { flag: "wx" });
+      }
+      return open(...args);
+    });
+
+    await assert.rejects(scan.run(true), { code: "EEXIST" });
+    assert.equal(inputs.length, 2);
+    await assert.rejects(readFile(inputs[0]), { code: "ENOENT" });
+    assert.equal(await readFile(inputs[1], "utf8"), "another worker");
+  });
+
   await test("Deep worker runtime settings", async (t) => {
     await check(t, testManagedWorkerApprovals);
     await check(t, testLargeScopeTransport);
     await check(t, testOpenAiCredentialsReachWorker);
+    await check(t, testExternalProviderCredentialsReachWorker);
     await check(t, testWorkerSelectedProfileFiles, "selected profile files");
     await check(t, testUnsupportedProviderSnapshotFailsBeforeLaunch);
     await check(t, testWorkerCyberAccessSettings, "cyber access settings");
@@ -120,8 +169,8 @@ try {
       await check(t, testRuntimePermissionProfileFallbackStopsAndDiscards);
       await check(t, testSdkInvocationAndThreadCapture);
       await check(t, testBedrockCredentialsReachWorker);
-      await check(t, testExternalProviderCredentialsReachWorker);
     }
+    await check(t, testExternalProviderCredentialsReachWorker);
   });
 
   await test("Deep worker executable selection", async (t) => {
@@ -162,7 +211,6 @@ try {
     }
   });
 } finally {
-  restoreEnv("FAKE_CODEX_MARKER", previousMarker);
   await temporaryDirectories.cleanup();
 }
 
@@ -265,7 +313,7 @@ async function testWindowsRootRelativePathsStayBoundToOriginalDrive() {
   await symlink(target, path.join(root, "link"), "junction");
 
   const previousCwd = process.cwd();
-  const previousCodexHome = process.env.CODEX_HOME;
+  const restore = saveEnvironment(["CODEX_HOME"]);
   try {
     process.chdir(root);
     const rootRelativeHome = `\\${path.relative(path.parse(root).root, root)}\\link\\..\\home`;
@@ -293,7 +341,7 @@ process.stdout.write(JSON.stringify({ cwd: process.cwd(), codexHome: process.env
     });
   } finally {
     process.chdir(previousCwd);
-    restoreEnv("CODEX_HOME", previousCodexHome);
+    restore();
   }
 }
 
@@ -313,8 +361,7 @@ async function testWindowsLongExecutableLaunches() {
   await writeFile(promptPath, "fixture long executable worker\n");
   await copyFile(process.execPath, executable);
   assert.ok(executable.length > 260);
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousCodexHome = process.env.CODEX_HOME;
+  const restore = saveEnvironment(["CODEX_CLI_PATH", "CODEX_HOME"]);
   const originalSpawn = childProcess.spawn;
   const launchedCommands: string[] = [];
   const children: ChildProcess[] = [];
@@ -386,8 +433,7 @@ async function testWindowsLongExecutableLaunches() {
         });
       }),
     );
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("CODEX_HOME", previousCodexHome);
+    restore();
   }
 }
 
@@ -773,10 +819,12 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
   const expectedHome = await realpath(relativeHome);
   assert.notEqual(path.resolve(originalCwd, relativeHome), expectedHome);
 
-  const previousCodexPath = process.env.CODEX_CLI_PATH;
-  const previousCodexHome = process.env.CODEX_HOME;
-  const previousSearchPath = process.env.PATH;
-  const previousLowercaseSearchPath = process.env.path;
+  const restore = saveEnvironment([
+    "CODEX_CLI_PATH",
+    "CODEX_HOME",
+    "PATH",
+    "path",
+  ]);
   process.env.CODEX_HOME = relativeHome;
   process.env.path = path.relative(originalCwd, nonExecutableDirectory);
   process.env.PATH = [
@@ -794,7 +842,7 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
       [linkParent + "/codex", ""],
       [executableLink + "/../codex", ""],
     ] as const) {
-      restoreEnv("CODEX_CLI_PATH", configured);
+      setEnv("CODEX_CLI_PATH", configured);
       process.env.PATH = searchPath;
       assert.equal(
         await realpath(resolveCodexPath()),
@@ -829,10 +877,7 @@ async function testPreflightBindsExecutableAndHomeBeforeChangingCwd() {
     assertReadOnlyWorkerPolicy(invocation.argv);
     assertWorkerSubagentPolicy(invocation.argv, 0);
   } finally {
-    restoreEnv("CODEX_CLI_PATH", previousCodexPath);
-    restoreEnv("CODEX_HOME", previousCodexHome);
-    restoreEnv("PATH", previousSearchPath);
-    restoreEnv("path", previousLowercaseSearchPath);
+    restore();
   }
 }
 
@@ -890,8 +935,9 @@ async function testSdkInvocationAndThreadCapture() {
 async function testRuntimeSnapshotReadRetry() {
   await withWorkerFixture(async (fixture, promptPath, workingDirectory) => {
     const configPath = path.join(fixture.root, "runtime.toml");
-    const savedPath = process.env.CODEX_SECURITY_CONFIG_PATH;
-    process.env.CODEX_SECURITY_CONFIG_PATH = configPath;
+    const restore = replaceEnvironment({
+      CODEX_SECURITY_CONFIG_PATH: configPath,
+    });
     try {
       const executor = new CodexSdkWorkerExecutor({
         parentSandbox: trustedParentSandbox,
@@ -905,7 +951,7 @@ async function testRuntimeSnapshotReadRetry() {
         model_reasoning_effort: "low",
       });
     } finally {
-      restoreEnv("CODEX_SECURITY_CONFIG_PATH", savedPath);
+      restore();
     }
   });
 }
@@ -1254,67 +1300,58 @@ env_key = "CODEX_API_KEY"
 }
 
 async function testUnsupportedProviderSnapshotFailsBeforeLaunch() {
-  const fixture = await fakeCodexFixture();
-  const configPath = path.join(fixture.root, "config.toml");
-  const deepPath = path.join(fixture.root, "deep.toml");
-  const promptPath = path.join(fixture.root, "prompt.md");
-  await writeFile(configPath, "");
-  await writeFile(promptPath, "synthetic provider upgrade fixture");
-  await writeFile(
-    deepPath,
-    stringifyToml({
-      worker_runtime: {
-        model_provider: "synthetic.gateway",
-        model_providers: {
-          "synthetic.gateway": {
-            name: "Synthetic gateway",
-            env_key: "SYNTHETIC_GATEWAY_KEY",
+  await withWorkerFixture(async (fixture, prompt, output) => {
+    const deepPath = path.join(fixture.root, "deep.toml");
+    await writeFile(prompt, "synthetic worker");
+    const restore = replaceEnvironment({
+      CODEX_HOME: fixture.root,
+      CODEX_SECURITY_CONFIG_PATH: path.join(fixture.root, "config.toml"),
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepPath,
+    });
+    async function reject(
+      worker_runtime: Record<string, unknown>,
+      message: RegExp,
+    ) {
+      await writeFile(deepPath, stringifyToml({ worker_runtime }));
+      await assert.rejects(runWorker(prompt, output), {
+        name: "DeepScanNonRetryableError",
+        message,
+      });
+    }
+    try {
+      await reject(
+        {
+          model_provider: "synthetic.gateway",
+          model_providers: {
+            "synthetic.gateway": {
+              name: "Synthetic gateway",
+              env_key: "SYNTHETIC_GATEWAY_KEY",
+            },
           },
         },
-      },
-    }),
-  );
-  const restore = replaceEnvironment({
-    CODEX_SECURITY_CONFIG_PATH: configPath,
-    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deepPath,
-  });
-  try {
-    await assert.rejects(
-      runWorker(promptPath, fixture.root),
-      (error: Error) =>
-        error.name === "DeepScanNonRetryableError" &&
-        error.message.includes("Update the SDK and bundled plugin together"),
-    );
-    await assert.rejects(
-      readFile(fixture.preflightMarkerPath),
-      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
-    );
-    for (const nativeProfile of ["../outside", "C:\\outside", "", "scan\n"]) {
-      await writeFile(
-        deepPath,
-        stringifyToml({ worker_runtime: { native_profile: nativeProfile } }),
+        /Update the SDK and bundled plugin together/,
       );
-      await assert.rejects(
-        runWorker(promptPath, fixture.root),
-        (error: Error) =>
-          error.name === "DeepScanNonRetryableError" &&
-          error.message.includes("invalid --profile value"),
-      );
+      for (const native_profile of ["../outside", "C:\\outside", "", "scan\n"])
+        await reject({ native_profile }, /invalid --profile value/);
+      await assert.rejects(readFile(fixture.preflightMarkerPath), {
+        code: "ENOENT",
+      });
+      await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
+    } finally {
+      restore();
     }
-    await assert.rejects(
-      readFile(fixture.preflightMarkerPath),
-      (error: NodeJS.ErrnoException) => error.code === "ENOENT",
-    );
-  } finally {
-    restore();
-  }
+  });
 }
 
 function plainToml(text: string) {
   return JSON.parse(JSON.stringify(parseToml(text)));
 }
 
-async function configureScan(root: string, mode: "inherited" | "snapshot") {
+async function configureScan(
+  root: string,
+  mode: "inherited" | "snapshot",
+  launchRoot?: string,
+) {
   const explicit = mode === "snapshot";
   const dir = path.join(root, mode);
   const home = path.join(
@@ -1322,7 +1359,12 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     process.platform === "win32" ? "[home]" : "[home] ",
   );
   const config = path.join(dir, "[scan].toml");
-  const deep = path.join(dir, "[worker].toml");
+  const deep = launchRoot
+    ? path.join(
+        await mkdtemp(path.join(launchRoot, "worker-")),
+        "deep-scan-config.toml",
+      )
+    : path.join(dir, "[worker].toml");
   const plugin = path.join(dir, "plugin");
   const knowledge = path.join(dir, "knowledge");
   const cache = path.join(dir, "cache ");
@@ -1364,10 +1406,12 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
         access: "deny",
         path: { type: "glob_pattern", pattern },
       })),
-      ...[...literalFilesystemDenies, deep, home, literal].map((path) => ({
-        access: "deny",
-        path: { type: "path", path },
-      })),
+      ...[...literalFilesystemDenies, launchRoot ?? deep, home, literal].map(
+        (path) => ({
+          access: "deny",
+          path: { type: "path", path },
+        }),
+      ),
     ],
   };
   const permissionProfile = { type: "managed", file_system };
@@ -1383,7 +1427,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       glob_scan_max_depth: explicit ? 4 : 3,
       [source]: { ".": "read" },
       [literal]: "deny",
-      [deep]: { ".": "deny" },
+      [launchRoot ?? deep]: { ".": "deny" },
       [home]: { ".": "deny" },
       ...(explicit && { [plugin]: { ".": "read" } }),
       ...((explicit || process.platform !== "linux") && {
@@ -1410,6 +1454,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     env_http_headers: {
       "X-Test": "SYNTHETIC_HEADER_VALUE",
       "X-Api-Key": headerKey,
+      "X-Missing": "FIREWORKS_API_KEY",
     },
     aws: { region: "us-east-2", profile: mode },
     experimental_bearer_token: "private-input-bearer",
@@ -1438,6 +1483,8 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       : path.basename(process.execPath),
     CODEX_HOME: home,
     CODEX_SECURITY_CONFIG_PATH: config,
+    CODEX_SECURITY_POLICY_BASE: (explicit ? "b" : "a").repeat(40),
+    CODEX_SECURITY_LITERAL_EXCLUSIONS: explicit ? "1" : undefined,
     CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: explicit ? deep : undefined,
     OPENAI_API_KEY: undefined,
     CODEX_API_KEY: undefined,
@@ -1445,7 +1492,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     SYNTHETIC_GATEWAY_KEY: undefined,
     SYNTHETIC_HEADER_VALUE: explicit ? "ambient-header" : undefined,
     OPENROUTER_API_KEY: undefined,
-    FIREWORKS_API_KEY: undefined,
+    FIREWORKS_API_KEY: explicit ? "private-input-stale" : undefined,
     CODEX_SECURITY_PLUGIN_ROOT: path.join(root, "host plugin"),
     CODEX_MCP_NODE_PATH: node,
     _CODEX_SECURITY_SDK_NODE_SEARCH_PATH: tools,
@@ -1522,7 +1569,10 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       inherit: "none",
       include_only: ["PATH"],
       exclude: ["EXCLUDED"],
-      set: { SHELL_MARKER: `private-input-shell-${mode}` },
+      set: {
+        SHELL_MARKER: `private-input-shell-${mode}`,
+        SYNTHETIC_HEADER_VALUE: "private-input-overridden",
+      },
     },
     features: {
       goals: true,
@@ -1614,6 +1664,7 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
           ...sdk,
           ...forbidden,
           environment: selectedEnv,
+          artifact_environment_id: "windows",
           native_profile: mode,
         },
       }),
@@ -1682,6 +1733,14 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       launch.environment.SYNTHETIC_HEADER_VALUE,
       selectedEnv?.SYNTHETIC_HEADER_VALUE,
     );
+    assert.equal(
+      launch.environment.CODEX_SECURITY_POLICY_BASE,
+      ambient.CODEX_SECURITY_POLICY_BASE,
+    );
+    assert.equal(
+      launch.environment.CODEX_SECURITY_LITERAL_EXCLUSIONS,
+      ambient.CODEX_SECURITY_LITERAL_EXCLUSIONS,
+    );
     if (model === undefined) assert.ok(!launch.args.includes("--model"));
     else assertFlagPair(launch.args, "--model", model);
     const check = launches.find(
@@ -1719,6 +1778,17 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
             }
           : {},
       );
+      if (explicit)
+        assertConfigOverrides(child.argv, {
+          "shell_environment_policy.set.SYNTHETIC_GATEWAY_KEY": "",
+          "shell_environment_policy.set.SYNTHETIC_HEADER_VALUE": "",
+          "shell_environment_policy.set.FIREWORKS_API_KEY": "",
+          "shell_environment_policy.set.OPENROUTER_API_KEY": "",
+        });
+      assertConfigOverrides(child.argv, {
+        "shell_environment_policy.set.OPENAI_API_KEY": "",
+        "shell_environment_policy.set.CODEX_API_KEY": "",
+      });
       assert.doesNotMatch(JSON.stringify(child.argv), /private-input-/);
     }
     assert.equal(preflight.stateDirectory, ambient.CODEX_SECURITY_STATE_DIR);
@@ -1790,9 +1860,13 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     });
     const overlay = worker.argv[worker.argv.indexOf("--profile") + 1];
     assert.match(overlay, /^codex_security_worker_/);
-    await assert.rejects(readFile(path.join(home, overlay + ".config.toml")), {
-      code: "ENOENT",
-    });
+    const name = overlay + ".config.toml";
+    assert.equal(
+      worker.profileFile,
+      path.join(await realpath(launchRoot ? path.dirname(deep) : home), name),
+    );
+    await assert.rejects(fs.lstat(path.join(home, name)), { code: "ENOENT" });
+    await assert.rejects(fs.lstat(worker.profileFile), { code: "ENOENT" });
     Object.assign(runtime, plainToml(worker.profileContents));
     if (explicit) {
       assert.deepEqual(model_providers, {
@@ -1866,6 +1940,9 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     ]);
     assert.equal(mcp_servers["codex-security"].enabled, false);
     const writer = mcp_servers.cs_artifacts;
+    assert.equal(writer.environment_id, explicit ? "windows" : undefined);
+    assert.equal(writer.cwd, explicit ? plugin : undefined);
+    assert.equal(runtime.artifact_environment_id, undefined);
     assert.equal(writer.command, process.execPath);
     assert.deepEqual(writer.args, [
       path.join(plugin, "mcp", "server.mjs"),
@@ -1877,6 +1954,10 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
     assert.equal(writer.tool_timeout_sec, 86400);
     assert.equal(writer.env.CODEX_SECURITY_PLUGIN_ROOT, plugin);
     assert.equal(writer.env.CODEX_SECURITY_ARTIFACT_LAYOUT, "worker");
+    assert.equal(
+      writer.env.CODEX_SECURITY_DRAFT_ATTEMPT,
+      worker.deepConfigPath,
+    );
     assert.equal(writer.env.CODEX_SECURITY_DISCOVERY_BOARD_ROOT, board.root);
     assert.equal(writer.env.CODEX_SECURITY_DISCOVERY_WORKER, board.author);
     assert.equal(writer.env.CODEX_SECURITY_INCLUDE_PATHS_JSON, undefined);
@@ -1907,17 +1988,24 @@ async function configureScan(root: string, mode: "inherited" | "snapshot") {
       assert.ok(launch);
       const invocation = await readJson(launch.markerPath);
       const overrides = nativeConfigOverrides(invocation.argv);
+      const overlay = plainToml(invocation.profileContents);
       const selected = {
-        ...plainToml(invocation.profileContents),
+        ...overlay,
         ...plainToml(overrides.join("\n")),
       };
+      assert.deepEqual(
+        overlay.shell_environment_policy,
+        sdk.shell_environment_policy,
+      );
+      assertConfigOverrides(invocation.argv, {
+        "shell_environment_policy.set.SYNTHETIC_HEADER_VALUE": "",
+      });
       for (const name of [
         "analytics",
         "cli_auth_credentials_store",
         "forced_login_method",
         "forced_chatgpt_workspace_id",
         "openai_base_url",
-        "shell_environment_policy",
         "otel",
         "skills",
         "model_catalog_json",
@@ -1956,15 +2044,29 @@ async function testWindowsWorkerProfilePermissions() {
   assert.equal(await readFile(profile, "utf8"), content);
 }
 
-async function testWorkerRuntimeSettings() {
+async function testWorkerRuntimeSettings(t: TestContext) {
   if (process.platform === "win32") await testWindowsWorkerProfilePermissions();
   const fixture = await fakeCodexFixture(deniedWorkerPermissionProfile, true, {
     account: null,
     requiresOpenaiAuth: false,
   });
+  const account = {
+    ...os.userInfo(),
+    homedir: path.join(fixture.root, "[user]"),
+  };
+  t.mock.method(os, "userInfo", () => account);
+  syncBuiltinMocks(t);
+  // The directory may have been created with different casing on NTFS.
+  const launchRoot = path.join(
+    account.homedir,
+    process.platform === "win32"
+      ? ".CODEX-SECURITY-LAUNCHES"
+      : ".codex-security-launches",
+  );
+  await mkdir(launchRoot, { recursive: true, mode: 0o700 });
   const scans = [
     await configureScan(fixture.root, "inherited"),
-    await configureScan(fixture.root, "snapshot"),
+    await configureScan(fixture.root, "snapshot", launchRoot),
   ];
   const pinned = path.join(scans[1].ambient.CODEX_HOME, "snapshot.config.toml");
   const originalProfile = await readFile(pinned, "utf8");
@@ -1983,7 +2085,7 @@ async function testWorkerRuntimeSettings() {
         scans.map((scan) => {
           // Each launch captures its own process environment before its first await.
           for (const [name, value] of Object.entries(scan.ambient))
-            restoreEnv(name, value);
+            setEnv(name, value);
           return scan.run(resumed);
         }),
       );
@@ -2000,7 +2102,22 @@ async function testWorkerRuntimeSettings() {
       assert.doesNotMatch(JSON.stringify(launch.args), /private-input-/);
 
     const spawn = childProcess.spawn;
-    for (const crash of [false, true]) {
+    for (const [failure, expected] of [
+      ["launch", /synthetic worker launch failure/],
+      ["crash", /Codex Exec exited with/],
+      [
+        "cleanup",
+        { name: "DeepScanNonRetryableError", message: /locked marker/ },
+      ],
+    ] as const) {
+      if (failure === "cleanup") {
+        const rm = fs.rm;
+        t.mock.method(fs, "rm", async (...args: Parameters<typeof rm>) => {
+          if (path.basename(String(args[0])).startsWith("limits-"))
+            throw Object.assign(new Error("locked marker"), { code: "EACCES" });
+          return rm(...args);
+        });
+      }
       let temporaryProfile: string | undefined;
       childProcess.spawn = ((
         command: string,
@@ -2016,18 +2133,20 @@ async function testWorkerRuntimeSettings() {
         );
         if (process.platform !== "win32")
           assert.equal(statSync(temporaryProfile).mode & 0o777, 0o600);
-        if (!crash) throw new Error("synthetic worker launch failure");
+        if (failure !== "crash")
+          throw new Error("synthetic worker launch failure");
         const child = spawn(command, args, options);
         child.kill("SIGKILL");
         return child;
       }) as typeof childProcess.spawn;
       syncBuiltinESMExports();
-      await assert.rejects(
-        scans[1].run(true),
-        crash ? /Codex Exec exited with/ : /synthetic worker launch failure/,
-      );
+      await assert.rejects(scans[1].run(true), expected);
       assert.ok(temporaryProfile);
-      await assert.rejects(readFile(temporaryProfile), { code: "ENOENT" });
+      await assert.rejects(fs.lstat(temporaryProfile), { code: "ENOENT" });
+      const snapshot = scans[1].ambient.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH!;
+      assert.deepEqual(await readdir(path.dirname(snapshot)), [
+        path.basename(snapshot),
+      ]);
       assert.equal(await readFile(pinned, "utf8"), originalProfile);
     }
   } finally {
@@ -2196,7 +2315,9 @@ async function testExternalProviderCredentialsReachWorker() {
               name: provider,
               base_url: `https://${provider}.example.test/v1`,
               wire_api: "responses",
-              env_key: key,
+              // The snapshot can spell the key differently on Windows. A
+              // header named OPENAI_API_KEY must never become CODEX_API_KEY.
+              env_key: process.platform === "win32" ? key.toLowerCase() : key,
               ...(headerKey === "OPENAI_API_KEY"
                 ? { requires_openai_auth: true }
                 : {}),
@@ -2238,29 +2359,28 @@ async function testExternalProviderCredentialsReachWorker() {
               }),
             );
           }
-          const invocation = await readJson(fixture.markerPath);
-          assert.equal(
-            invocation.providerKey ?? invocation.providerHeaders[key],
-            selectedKey,
-          );
-          assert.deepEqual(invocation.openaiAuthentication, accountHeaders);
-          assertFlagPair(invocation.argv, "--profile", profile);
-          assertConfigOverrides(invocation.argv, {
+          const { argv, providerHeaders, providerKey, openaiAuthentication } =
+            await readJson(fixture.markerPath);
+          if (turn === "resumed")
+            assert.deepEqual(argv.slice(-3), ["resume", "--", "prior"]);
+          assert.equal(providerHeaders[key], selectedKey);
+          assert.equal(providerKey, undefined);
+          assert.deepEqual(openaiAuthentication, accountHeaders);
+          assertFlagPair(argv, "--profile", profile);
+          assertConfigOverrides(argv, {
             model_provider: provider,
             "mcp_servers.codex-security.enabled": false,
             "responses_api_metadata.codex_security_worker_role":
               turn === "compare" ? "compare" : "discovery",
           });
 
-          await writeFile(
-            deepPath,
-            stringifyToml({
-              worker_runtime: {
-                ...settings,
-                environment: { [key]: "changed-snapshot-key" },
-              },
-            }),
-          );
+          if (turn === "fresh") {
+            settings.environment = { [key]: "changed-snapshot-key" };
+            await writeFile(
+              deepPath,
+              stringifyToml({ worker_runtime: settings }),
+            );
+          }
         }
       } finally {
         restore();
@@ -2274,13 +2394,16 @@ async function testExternalProviderCredentialsReachWorker() {
 }
 
 async function testLargeScopeTransport() {
+  const { parseDeepScan }: typeof import("../src/deep-scan/response.js") =
+    await importSource("src/deep-scan/response.ts");
   return withWorkerFixture(async (fixture, prompt, output) => {
     const paths = Array.from(
       { length: 16384 },
       (_, i) => "background jobs/café-" + i + "-" + "a".repeat(110),
     );
     const files = paths.filter((_, i) => i % 2 === 0);
-    const excluded = ["examples"];
+    const excluded = paths.slice(0, 1024);
+    assert.ok(Buffer.byteLength(JSON.stringify(excluded)) > 128 * 1024);
     const { scanId, scope, includePaths, filePaths, excludePaths } =
       parseDeepScan({
         deepScan: {
@@ -2314,23 +2437,64 @@ async function testLargeScopeTransport() {
         excludePaths,
       },
     });
-    await writeFile(prompt, "Read scope");
-    await executor.run(
-      workerRequest(prompt, output, {
-        resumeThreadId: "scope",
-        artifactContext: { root: output, layout: "worker" },
+    const { renderDiscoveryPrompt } = await importSource(
+      "src/deep-scan/templates.ts",
+    );
+    await writeFile(
+      prompt,
+      renderDiscoveryPrompt({
+        scanId,
+        scope,
+        includePaths,
+        excludePaths,
+        pluginRoot: fixture.root,
+        targetPath: fixture.root,
+        workerLabel: "discovery-0001",
+        subagents: 0,
       }),
     );
-    const { scopeInput, scanExclusions, argv } = await readJson(
-      fixture.markerPath,
+    const config = path.join(fixture.root, "restricted.toml");
+    await writeFile(
+      config,
+      '[shell_environment_policy]\ninclude_only = ["PATH"]\n',
     );
-    assert.deepEqual(scopeInput.paths, paths);
-    assert.deepEqual(scopeInput.filePaths, files);
-    assert.deepEqual(scopeInput.excludePaths, excluded);
-    assert.deepEqual(JSON.parse(scanExclusions), excluded);
-    assert.doesNotMatch(argv.join(" "), /background jobs\/café-/);
-    assert.ok(path.isAbsolute(scopeInput.file));
-    await assert.rejects(readFile(scopeInput.file), { code: "ENOENT" });
+    const restore = replaceEnvironment({
+      CODEX_HOME: fixture.root,
+      CODEX_SECURITY_CONFIG_PATH: config,
+    });
+    try {
+      for (const resumed of [false, true]) {
+        await executor.run(
+          workerRequest(prompt, output, {
+            ...(resumed && {
+              resumeThreadId: "scope",
+              continuationPrompt: "Continue the review.",
+            }),
+            artifactContext: { root: output, layout: "worker" },
+          }),
+        );
+        const { scopeInput, scanExclusions, argv, stdin, profileContents } =
+          await readJson(fixture.markerPath);
+        const settings = {
+          ...plainToml(profileContents ?? ""),
+          ...plainToml(nativeConfigOverrides(argv).join("\n")),
+        };
+        assert.deepEqual(settings.shell_environment_policy.include_only, [
+          "PATH",
+        ]);
+        assert.deepEqual(scopeInput.paths, paths);
+        assert.deepEqual(scopeInput.filePaths, files);
+        assert.deepEqual(scopeInput.excludePaths, excluded);
+        assert.equal(JSON.parse(scanExclusions).file, scopeInput.file);
+        assert.ok(stdin.includes(JSON.stringify(scopeInput.file)));
+        assert.doesNotMatch(stdin, /background jobs\/café-/);
+        assert.doesNotMatch(argv.join(" "), /background jobs\/café-/);
+        assert.ok(path.isAbsolute(scopeInput.file));
+        await assert.rejects(readFile(scopeInput.file), { code: "ENOENT" });
+      }
+    } finally {
+      restore();
+    }
   });
 }
 
@@ -2341,6 +2505,10 @@ function writerFixture(
   model?: string,
 ) {
   const executor = new CodexSdkWorkerExecutor({
+    deepScanConfig: {
+      ...DEFAULT_DEEP_SCAN_SETTINGS,
+      stopAfterConsecutiveErrors: 2,
+    },
     model,
     parentSandbox: trustedParentSandbox,
     artifactContext: { pluginRoot: root, repoRoot: root, scanId: randomUUID() },
@@ -2383,47 +2551,55 @@ async function testManagedWorkerApprovals() {
       autoReview: { requiredOnModels: [model] },
     });
     try {
-      for (const [launch, requirements] of [
-        [run, { ...managed, allowedApprovalsReviewers: ["auto_review"] }],
-        [run, autoReview("inherited")],
-        [explicit, autoReview("override")],
-        [run, { allowedApprovalPolicies: ["untrusted"] }],
+      for (const [launch, id, requirements] of [
+        [
+          run,
+          "saved",
+          { ...managed, allowedApprovalsReviewers: ["auto_review"] },
+        ],
+        [run, undefined, autoReview("inherited")],
+        [explicit, "saved", autoReview("override")],
+        [run, undefined, { allowedApprovalPolicies: ["untrusted"] }],
       ] as const) {
         process.env.FAKE_CODEX_REQUIREMENTS = JSON.stringify(requirements);
-        for (const id of [undefined, "saved"]) {
-          await assert.rejects(launch(id), {
-            name: "DeepScanNonRetryableError",
-            message: /approval_policy.*approvals_reviewer.*Standard scan/,
-          });
-          await assert.rejects(readFile(fixture.markerPath), {
-            code: "ENOENT",
-          });
-        }
+        await assert.rejects(launch(id), {
+          name: "DeepScanNonRetryableError",
+          message: /approval_policy.*approvals_reviewer.*Standard scan/,
+        });
       }
-      for (const [requirements, policy, reviewer] of [
-        [null, "never", "auto_review"],
-        [managed, "on-request", "user"],
-        [{ ...autoReview("override"), ...user }, "on-request", "user"],
+      await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
+
+      const bothPolicies = {
+        ...user,
+        allowedApprovalPolicies: ["on-request", "never"],
+      };
+      for (const [launch, id, requirements, policy, reviewer] of [
+        [run, undefined, null, "never", "auto_review"],
+        [run, "saved", bothPolicies, "never", "user"],
+        [run, "saved", managed, "on-request", "user"],
         [
-          { ...user, allowedApprovalPolicies: ["on-request", "never"] },
-          "never",
+          run,
+          undefined,
+          { ...autoReview("override"), ...user },
+          "on-request",
           "user",
         ],
+        [explicit, "saved", autoReview("inherited"), "on-request", "user"],
       ] as const) {
         process.env.FAKE_CODEX_REQUIREMENTS = JSON.stringify(requirements);
-        for (const id of [undefined, "saved"]) {
-          await run(id);
-          const { argv } = await readJson(fixture.markerPath);
-          if (id) assert.deepEqual(argv.slice(-3), ["resume", "--", id]);
-          assert.ok(!argv.includes("--model"));
-          assert.deepEqual(
-            nativeConfigOverrides(argv)
-              .filter((flag) => flag.startsWith("approval"))
-              .sort(),
-            [`approval_policy="${policy}"`, `approvals_reviewer="${reviewer}"`],
-          );
-          assertWorkerPermissionProfile(argv, emptyWorkerPermissionProfile);
-        }
+        await launch(id);
+        const { argv } = await readJson(fixture.markerPath);
+        if (id) assert.deepEqual(argv.slice(-3), ["resume", "--", id]);
+        if (launch === explicit)
+          assertFlagPair(argv, "--model", "provider/override");
+        else assert.ok(!argv.includes("--model"));
+        assert.deepEqual(
+          nativeConfigOverrides(argv)
+            .filter((flag) => flag.startsWith("approval"))
+            .sort(),
+          [`approval_policy="${policy}"`, `approvals_reviewer="${reviewer}"`],
+        );
+        assertWorkerPermissionProfile(argv, emptyWorkerPermissionProfile);
       }
       const warn = (field: string, value: string) => {
         const message = `Configured value for \`${field}\` is disallowed by requirements; falling back to required value ${value}. Details: synthetic policy`;
@@ -2494,15 +2670,10 @@ async function testWorkerWriterPreflight() {
 async function testDraftCallTracking() {
   await withWorkerFixture(async (fixture, prompt, output) => {
     const run = writerFixture(fixture.root, prompt, output);
+    await writeFile(prompt, "original prompt");
     const call = (status: string, server = "cs_artifacts") => ({
       type: status === "in_progress" ? "item.started" : "item.completed",
-      item: {
-        id: "draft",
-        type: "mcp_tool_call",
-        server,
-        tool: "record_codex_security_scan_draft",
-        status,
-      },
+      item: { ...failedArtifactTool, id: "draft", server, status },
     });
     for (const [events, expected] of [
       [[call("failed")], "failed"],
@@ -2511,8 +2682,8 @@ async function testDraftCallTracking() {
       [[call("failed"), call("completed")], "completed"],
     ] as const) {
       const input = "STREAM_EVENTS\n" + JSON.stringify(events);
-      await writeFile(prompt, input);
       const result = await run("resumed", input);
+      assert.equal(result.threadId, "resumed");
       assert.equal(result.draftCall, expected);
     }
   });
@@ -2564,15 +2735,6 @@ function testFailedWorkerItems() {
 }
 
 function testCodeModeFrameDiagnosticBoundaries() {
-  const failedArtifactTool = {
-    type: "mcp_tool_call",
-    server: "cs_artifacts",
-    tool: "record_codex_security_scan_draft",
-    status: "failed",
-  };
-  const resultWithText = (text: string) => ({
-    content: [{ type: "text", text }],
-  });
   for (const item of [
     { type: "error", message: ipcFrameError },
     { ...failedArtifactTool, error: { message: ipcFrameError } },
@@ -2647,7 +2809,11 @@ async function testStreamTerminationWithoutTerminalEventFails() {
   );
 }
 
-async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
+async function testWorkerShutdown(
+  mode: "completed" | "capped" | "profiled cap",
+) {
+  const profiled = mode !== "capped";
+  const capped = mode !== "completed";
   const fixture = await fakeCodexFixture();
   const deep = path.join(fixture.root, "worker.toml");
   await writeFile(
@@ -2659,11 +2825,24 @@ async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
     'model_provider = "openai"\n',
   );
   const prompt = path.join(fixture.root, "prompt.md");
-  await writeFile(prompt, "COMPLETE_THEN_HANG_IGNORE_TERMINATION");
+  const hang = "COMPLETE_THEN_HANG_IGNORE_TERMINATION";
+  const schemaError = profiled
+    ? nativeError(inputError)
+    : { result: resultWithText(`MCP error ${inputError}`) };
+  const failure = {
+    type: "item.completed",
+    item: { ...failedArtifactTool, ...schemaError },
+  };
+  await writeFile(
+    prompt,
+    capped
+      ? `STREAM_EVENTS ${hang}\n${JSON.stringify([failure, failure])}`
+      : hang,
+  );
   const restore = replaceEnvironment({
     CODEX_HOME: fixture.root,
     CODEX_SECURITY_CONFIG_PATH: path.join(fixture.root, "config.toml"),
-    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: deep,
+    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: profiled ? deep : undefined,
   });
   let worker: ChildProcess | undefined;
   const restoreSpawn = mockWorkerSpawn(fixture.executablePath, (child) => {
@@ -2671,30 +2850,35 @@ async function testCompletedWorkerSettlesWithoutWaitingForProcessExit() {
   });
   const deadline = Promise.withResolvers<never>();
   const timer = setTimeout(
-    () =>
-      deadline.reject(
-        new Error("profiled worker did not settle after turn.completed"),
-      ),
+    () => deadline.reject(new Error("worker did not settle")),
     10_000,
   );
   const controller = new AbortController();
-  const execution = runWorker(prompt, fixture.root, {
-    resumeThreadId: "resumed",
-    signal: controller.signal,
-  });
+  const execution = capped
+    ? writerFixture(fixture.root, prompt, fixture.root)()
+    : runWorker(prompt, fixture.root, {
+        resumeThreadId: "resumed",
+        signal: controller.signal,
+      });
   try {
     const result = await Promise.race([execution, deadline.promise]);
     controller.abort("canceled siblings");
+    assert.ok(worker);
+    assert.notEqual(worker.exitCode ?? worker.signalCode, null);
+    if (process.platform !== "win32")
+      assert.equal(worker.signalCode, "SIGKILL");
+    const { argv } = await readJson(fixture.markerPath);
+    if (profiled) assertFlagPair(argv, "--profile", "completion_fixture");
+    else assert.ok(!argv.includes("--profile"));
+    if (capped) {
+      assert.equal(result.draftSubmissionFailure, "rejected");
+      return;
+    }
     assert.equal(result.threadId, "resumed");
     assert.equal(result.usage?.cache_write_input_tokens, 0);
     assert.equal(result.usage?.cache_write_input_tokens_reported, false);
     assert.equal(result.usage?.input_tokens, 2);
     assert.equal(result.usage?.total_tokens, 4);
-    assertFlagPair(
-      (await readJson(fixture.markerPath)).argv,
-      "--profile",
-      "completion_fixture",
-    );
   } finally {
     clearTimeout(timer);
     controller.abort();
@@ -2755,29 +2939,19 @@ async function testMalformedCommandEventsRemainRetryable() {
 }
 
 async function testMissingParentSandboxFailsBeforeWorkerLaunch() {
-  const fixture = await fakeCodexFixture();
-  const previousPath = process.env.CODEX_CLI_PATH;
-  process.env.CODEX_CLI_PATH = fixture.executablePath;
-  try {
+  await withWorkerFixture(async (fixture, prompt, output) => {
     await assert.rejects(
-      new CodexSdkWorkerExecutor().run(
-        workerRequest(
-          path.join(fixture.root, "missing-prompt.md"),
-          path.join(fixture.root, "artifacts"),
-        ),
-      ),
-      (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-        error?.name === "DeepScanNonRetryableError" &&
-        /verified parent sandbox metadata/i.test(error.message),
+      new CodexSdkWorkerExecutor().run(workerRequest(prompt, output)),
+      {
+        name: "DeepScanNonRetryableError",
+        message: /verified parent sandbox metadata/i,
+      },
     );
-    await assert.rejects(
-      readFile(fixture.markerPath, "utf8"),
-      (error: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) =>
-        error?.code === "ENOENT",
-    );
-  } finally {
-    restoreEnv("CODEX_CLI_PATH", previousPath);
-  }
+    await assert.rejects(readFile(fixture.preflightMarkerPath), {
+      code: "ENOENT",
+    });
+    await assert.rejects(readFile(fixture.markerPath), { code: "ENOENT" });
+  });
 }
 
 async function testDisallowedWorkerProfileFailsBeforeWorkerLaunch() {
@@ -2862,6 +3036,63 @@ async function withWorkerFixture<Result>(
   } finally {
     restoreSpawn();
   }
+}
+
+async function testDraftSubmissionLimit() {
+  const saved = { ...failedArtifactTool, status: "completed" };
+  const rejected = {
+    ...failedArtifactTool,
+    result: {
+      ...resultWithText("Invalid input at threatModel"),
+      structured_content: { code: "invalid_worker_draft" },
+    },
+  };
+  await withWorkerFixture(async ({ root }, prompt, output) => {
+    let index = 0;
+    async function run(...items: object[]) {
+      const file = prompt + ++index;
+      const events = items.map((item) => ({ type: "item.completed", item }));
+      await writeFile(
+        file,
+        "STREAM_EVENTS COMPLETE_THEN_HANG\n" + JSON.stringify(events),
+      );
+      return writerFixture(root, file, output)();
+    }
+    const [failed, successful, transient] = await Promise.all([
+      run(rejected, { ...saved, tool: "read_deep_scan_peer_notes" }, rejected),
+      run(rejected, saved, rejected, { ...rejected, server: "other" }),
+      run(rejected, {
+        ...failedArtifactTool,
+        error: { message: "Disconnected" },
+      }),
+    ]);
+    for (const response of [
+      { result: {} },
+      { result: resultWithText("Injected checkpoint write failure") },
+      nativeError(inputError.replace(failedArtifactTool.tool, "other")),
+      nativeError(inputError.replace("-32602", "-32603")),
+    ]) {
+      const item = { ...failedArtifactTool, ...response };
+      assert.equal(
+        (await run(rejected, item)).draftSubmissionFailure,
+        "transport",
+      );
+    }
+    assert.equal(failed.draftSubmissionFailure, "rejected");
+    assert.equal(failed.draftCall, "failed");
+    assert.equal(failed.usage, undefined);
+    assert.equal(successful.usage?.total_tokens, 2);
+    assert.equal(
+      failed.diagnostics?.at(-1)?.message,
+      "Invalid input at threatModel",
+    );
+    assert.equal(successful.draftSubmissionFailure, undefined);
+    assert.equal(transient.draftSubmissionFailure, "transport");
+    assert.deepEqual(
+      transient.diagnostics?.slice(-2).map((d) => d.message),
+      ["Invalid input at threatModel", "Disconnected"],
+    );
+  });
 }
 
 async function testWorkerTerminalEvents() {

@@ -121,11 +121,11 @@
       )
         return;
       event.preventDefault();
-      pageTo(new URL(link.href), true);
+      void pageTo(new URL(link.href), true);
     });
-    window.addEventListener("popstate", () =>
-      pageTo(new URL(location.href), false),
-    );
+    window.addEventListener("popstate", () => {
+      void pageTo(new URL(location.href), false);
+    });
   }
 
   function requestID() {
@@ -477,7 +477,7 @@
     for (const form of document.querySelectorAll("form[data-mutation]")) {
       form.addEventListener("submit", (event) => {
         event.preventDefault();
-        mutate(form);
+        void mutate(form);
       });
       if (storage.get(pendingKey(form))) {
         lock(form, "retry");
@@ -571,7 +571,8 @@
       const copy = item.querySelector("[data-copy]");
       const status = item.querySelector('[role="status"]');
       let pending = false;
-      item.addEventListener("toggle", async () => {
+      item.addEventListener("toggle", () => void loadEvent());
+      async function loadEvent() {
         if (!item.open || pending || !copy.hidden) return;
         pending = true;
         status.textContent = "Loading event…";
@@ -596,14 +597,14 @@
           status.after(output);
           status.textContent = "";
           copy.hidden = false;
-          copy.addEventListener("click", () => copyText(copy, text));
+          copy.addEventListener("click", () => void copyText(copy, text));
         } catch {
           status.textContent =
             "Could not load this event. Reopen to retry, or open the original text.";
         } finally {
           pending = false;
         }
-      });
+      }
     }
   }
 

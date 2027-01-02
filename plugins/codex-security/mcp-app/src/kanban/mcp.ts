@@ -5,7 +5,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { authorClient } from "./author-client.ts";
 
-export function operatorServer() {
+function operatorServer() {
   const server = new McpServer({ name: "agent-kanban", version: "1.0.0" });
   const s = z.string(),
     n = z.number().int().nonnegative();

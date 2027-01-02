@@ -5,6 +5,7 @@ import {
   normalizedScanRelativePath,
   portableRelativePath,
 } from "../contract-values";
+import type { Worker } from "./deep-workers";
 import { archivedPath } from "./deep-manifest";
 import { isRecord } from "../record";
 import { openScanReadRoot } from "../scan-read-root";
@@ -14,6 +15,7 @@ import { getWorkerOutputs } from "./worker-archives";
 import { hasFindingLocations, type LocatedFinding } from "../finding-scope";
 import { selectWorkerCheckpoint } from "./worker-checkpoint";
 import { prepareWorkerReview } from "./worker-review";
+import { onlyDraftFields } from "./parent-checkpoints";
 import { readWorkerDraft } from "./deep-worker-history";
 
 type Fields = Record<string, unknown>;
@@ -30,15 +32,16 @@ export type WorkerDraft = {
   review: Fields;
 };
 
-export type SavedWorker = {
-  id: string;
-  kind: string;
-  status: string;
-  attempt: number;
-  artifactDir: string;
-  resultManifestPath: string | null;
-  completedAt: string | null;
-};
+export type SavedWorker = Pick<
+  Worker,
+  | "id"
+  | "kind"
+  | "status"
+  | "attempt"
+  | "artifactDir"
+  | "resultManifestPath"
+  | "completedAt"
+>;
 
 export function savedWorkers(db: DatabaseSync, scanId: string) {
   // Keep opaque IDs and paths intact across SQLite bindings.
@@ -127,21 +130,7 @@ export function observeWorkers(
         if (!payload) continue;
         // A published reducer or a partial result with revision history
         // cannot be treated as this worker's independent observation.
-        if (
-          payload.scanId !== scan.id ||
-          Object.keys(payload).some(
-            (key) =>
-              ![
-                "scanId",
-                "findings",
-                "reviewState",
-                "coverage",
-                "complete",
-                "scope",
-                "threatModel",
-              ].includes(key),
-          )
-        )
+        if (payload.scanId !== scan.id || !onlyDraftFields(payload, "coverage"))
           return;
         const draft = readWorkerDraft(
           payload,

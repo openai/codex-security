@@ -353,6 +353,14 @@ test("an instance named only in one description distinguishes reports with diffe
     ["raw.packet/id", "Leaks raw.packet/id.", 1],
     ["raw-packet", "Input is raw. Packet leaks", 0],
     ["raw-packet", "Draw-packet or raw-packets", 0],
+    ["raw.packet/id", "draw.packet/idの後にRAW.PACKET/IDが続く", 1],
+    ["raw-packet", "ヘッダーraw-packetがそのまま転送される", 1],
+    ["raw-packet", "未经验证的raw-packet被直接转发", 1],
+    ["raw-packet", "검증되지 않은 raw-packet이 전달된다", 1],
+    ["raw-packet", "未検証のdraw-packetsが転送される", 0],
+    ["server", "serverα and βserver share a socket", 0],
+    ["s", "Delayed by 500µs", 0],
+    ["raw-packet", "raw-packet〇", 0],
   ] as const) {
     const packet = {
       ...base,
@@ -713,6 +721,30 @@ test("a report too large for even pairwise comparison cannot block later merges"
     [read.title, alias.title],
   ]);
   assert.match(result.scope?.limitations?.join(" ") ?? "", /context window/);
+});
+
+test("a failed smaller assignment keeps earlier matches and explains the interrupted retry", async () => {
+  const result = empty();
+  await merge(
+    result,
+    { worker: [read, alias, broad] },
+    {
+      grade(rows) {
+        if (rows.length === 3 && rows[0].title === read.title) throw tooLarge;
+        if (rows[0].title === broad.title) throw unavailable;
+        return all(rows);
+      },
+      review: () => [],
+    },
+  );
+  assert.deepEqual(sourceTitles(result), [
+    [read.title, alias.title],
+    [broad.title],
+  ]);
+  assert.match(
+    result.scope?.limitations?.join(" ") ?? "",
+    /Smaller comparisons stopped: comparison unavailable/,
+  );
 });
 
 async function mergedCheckpoint() {

@@ -449,3 +449,14 @@ test("supports documented help, positional arguments, and parser exit statuses",
   }
   expect(validateText("", PLUGIN_ROOT, ["--", "-h"]).status).toBe(1);
 });
+
+test("does not let a second status erase failed verification", () => {
+  const input = JSON.stringify(assessment());
+  const ambiguous = input.replace(
+    '"status":"passed"',
+    String.raw`"status":"failed","stat\u0075s":"passed"`,
+  );
+  expect(ambiguous).not.toBe(input);
+  expect(validateText(ambiguous).status).toBe(1);
+  expect(validateText(input).status).toBe(0);
+});

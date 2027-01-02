@@ -19,6 +19,7 @@ import {
   scanId,
   draftApi,
   snapshotFiles,
+  submittedDraft,
 } from "./scan-draft-recovery-fixture.ts";
 import { reviewSurface } from "./scan-draft-fixture.ts";
 import { readJson, writeJson, snapshotScanDraft } from "./support/json.ts";
@@ -583,6 +584,7 @@ test("repeated publication conflicts re-read the winning terminal and never reve
     },
   );
   assert.equal(result.status, "draft_written");
+  assert.equal(result.complete, true);
   assert.equal(attempts, 10);
   assert.deepEqual(await readdir(path.join(f.root, "drafts")), []);
 });
@@ -785,21 +787,21 @@ test("parent publication builds the bound target and retains semantic finding, e
     ],
     explicitExclusions: [{ pattern: "vendor", reason: "Dependency" }],
   };
-  const result = await f.write({
+  const { draft, result } = await submittedDraft(f.context, {
     ...input,
     findings: [semantic],
     reviewState: state,
   });
-  const published = await f.read();
+  const { manifest, reviewState: published } = draft;
   assert.deepEqual(result, {
     scanId,
+    complete: true,
     findingCount: 1,
     surfaceCount: 1,
     reviewState: published,
     operation: "replace",
     status: "draft_written",
   });
-  const manifest = await readJson(f.root, "scan-manifest.json");
   assert.deepEqual(manifest.scan.target, {
     kind: "git_worktree",
     targetId: "target_example",
@@ -819,7 +821,7 @@ test("parent publication builds the bound target and retains semantic finding, e
   assert.equal("producer" in manifest.scan, false);
   assert.equal("hardening" in manifest.scan, false);
 
-  assert.deepEqual((await readJson(f.findingsPath)).findings, [
+  assert.deepEqual(draft.findings.findings, [
     { ...semantic, identity: { anchor: candidateId } },
   ]);
   assert.equal(published.mode, "repository");
@@ -838,6 +840,14 @@ test("parent publication builds the bound target and retains semantic finding, e
   assert.equal(published.explicitExclusions[0].pattern, "vendor");
 });
 
+async function submitTasks(
+  f: Awaited<ReturnType<typeof fixture>>,
+  deferred: unknown[],
+) {
+  const { draft } = await submittedDraft(f.context, f.draft({ deferred }));
+  return draft.reviewState.deferred;
+}
+
 test("candidate-derived task IDs skip later explicit IDs and preserve every repeated candidate", async (t) => {
   const f = await fixture(t, "standard");
   const task = {
@@ -853,8 +863,7 @@ test("candidate-derived task IDs skip later explicit IDs and preserve every repe
   };
   const second = { candidateId: "reserved", reason: "Second" };
   const original = { candidateId: "unreserved", reason: "First submission" };
-  await f.writeReviewState({ deferred: [task, explicit, second, original] });
-  assert.deepEqual((await f.read()).deferred, [
+  assert.deepEqual(await submitTasks(f, [task, explicit, second, original]), [
     { ...task, id: "reserved-2" },
     explicit,
     { ...second, id: "reserved-3" },
@@ -904,21 +913,37 @@ test("anonymous tasks remain distinct across reordered drafts and their first ch
 test("generated tasks reserve later explicit and candidate owners even when the IDs are genuine collisions", async (t) => {
   const first = { reason: "Check first caller" },
     second = { reason: "Check second caller" };
-  const previous = await fixture(t, "standard");
-  await previous.writeReviewState({ deferred: [first, second] });
-  const [{ id: reserved }, { id: candidate }] = (await previous.read())
-    .deferred;
+  const f = await fixture(t, "standard");
+  const [{ id: reserved }, { id: candidate }] = await submitTasks(f, [
+    first,
+    second,
+  ]);
   const explicit = { id: reserved, reason: "Authored task" };
   const owned = { candidateId: candidate, reason: "Candidate task" };
-  const f = await fixture(t, "standard");
-  await f.writeReviewState({ deferred: [first, second, explicit, owned] });
-  assert.deepEqual((await f.read()).deferred, [
+  assert.deepEqual(await submitTasks(f, [first, second, explicit, owned]), [
     { ...first, id: reserved + "-2" },
     { ...second, id: candidate + "-2" },
     explicit,
     { ...owned, id: candidate },
   ]);
   for (const row of [first, second, owned]) assert.ok(!("id" in row));
+});
+
+test("anonymous and candidate tasks with the same base fill different suffix gaps", async (t) => {
+  const anonymous = { reason: "Review caller" };
+  const f = await fixture(t, "standard");
+  const [{ id }] = await submitTasks(f, [anonymous]);
+  const tasks = [
+    anonymous,
+    { candidateId: id, reason: "Candidate" },
+    { candidateId: id + "-2", reason: "Later candidate" },
+    { id, candidateId: "owner", reason: "Explicit" },
+    anonymous,
+  ];
+  assert.deepEqual(
+    (await submitTasks(f, tasks)).map((row: { id: string }) => row.id),
+    [id + "-3", id + "-2", id + "-2-2", id, id + "-4"],
+  );
 });
 
 test("the manifest references an existing regular, readable hardening portfolio", async (t) => {
@@ -1165,13 +1190,16 @@ for (const [layout, mode, strategy] of [
     Object.assign(f.context.targetContract!.target as object, {
       allowedKinds: ["directory_snapshot"],
     });
-    const clean = await f.writeReviewState({}, true);
+    const { draft, result: clean } = await submittedDraft(
+      f.context,
+      f.draft({}, true),
+    );
     assert.equal(clean.findingCount, 0);
-    assert.deepEqual((await readJson(f.findingsPath)).findings, []);
-    const target = (await readJson(f.root, "scan-manifest.json")).scan.target;
+    assert.deepEqual(draft.findings.findings, []);
+    const target = draft.manifest.scan.target;
     assert.equal(target.kind, "directory_snapshot");
     assert.equal(target.revision, undefined);
-    const saved = await f.read();
+    const saved = draft.reviewState;
     assert.equal(saved.mode, mode);
     assert.equal(saved.inventoryStrategy, strategy);
   });
@@ -1183,8 +1211,8 @@ test("standard coverage reflects the bound include and exclude paths", async (t)
     requiredIncludePaths: included,
     requiredExcludePaths: ["vendor"],
   });
-  await f.write(input);
-  const saved = await f.read();
+  const { draft } = await submittedDraft(f.context, input);
+  const saved = draft.reviewState;
   assert.equal(saved.mode, "scoped_path");
   assert.equal(saved.inventoryStrategy, "scoped_path");
   assert.deepEqual(saved.includePaths, included);
@@ -1204,7 +1232,7 @@ for (const [kind, mode, digest] of [
     "ef022f152e521ecd776addfe710387f3cb68724d3c7218212ead069f3b723f4f",
   ],
 ]) {
-  test(`${kind} binds its snapshot and both revisions in the diff manifest`, async (t) => {
+  test(`${kind} binds its snapshot and both revisions in the manifest and threat model`, async (t) => {
     const f = await fixture(t, "diff");
     const revisions = { baseRevision: "base123", headRevision: "head456" };
     const snapshotDigest = "codex-security-snapshot/v1:sha256:" + digest;
@@ -1216,6 +1244,7 @@ for (const [kind, mode, digest] of [
         ...(kind === "working_tree" ? { contentDigest: snapshotDigest } : {}),
       },
     };
+    f.context.pluginRoot = path.resolve(import.meta.dirname, "../..");
     // A diff can reference a file deleted from the working tree.
     assert.equal((await f.write(input)).warnings, undefined);
     assert.deepEqual(
@@ -1231,6 +1260,14 @@ for (const [kind, mode, digest] of [
     const saved = await f.read();
     assert.equal(saved.mode, mode);
     assert.equal(saved.inventoryStrategy, "diff");
+    const document = await readFile(
+      path.join(f.root, "threatmodel.md"),
+      "utf8",
+    );
+    const lines = document.split("\n");
+    assert.ok(lines.includes("- Diff base: base123"));
+    assert.ok(lines.includes("- Revision: head456"));
+    assert.ok(lines.includes(`- Snapshot: ${snapshotDigest}`));
   });
 }
 

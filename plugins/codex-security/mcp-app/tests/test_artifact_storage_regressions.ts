@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { applicationRoot } from "./build-server.ts";
 import { importSource } from "./import-module.ts";
 import { workbenchPath } from "./support/commands.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 function importStorage(pluginRoot = "") {
   return importSource("src/artifact-storage.ts", {
@@ -58,8 +58,7 @@ test(
     } = await importSource("src/scan-read-root.ts", {
       define: { "process.platform": JSON.stringify("darwin") },
     });
-    const dirs = createTemporaryDirectories(true);
-    t.after(() => dirs.cleanup());
+    const dirs = testDirectories(t);
     const root = await dirs.create("publication-");
     const outside = await dirs.create("other-directory-");
     const parent = path.join(root, "artifacts");
@@ -154,8 +153,7 @@ test(
   "a bundled read propagates an I/O failure after opening a document whose name is reused",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const dirs = createTemporaryDirectories(true);
-    t.after(() => dirs.cleanup());
+    const dirs = testDirectories(t);
     const root = await dirs.create("saved-document-");
     const input = {
       storage: "persistent",
@@ -218,8 +216,7 @@ test("scan writes reject unsafe names and host-owned documents before dispatch",
 
 test("a separately selected workbench resolves canonical standalone targets", async (t) => {
   const root = await fs.realpath(applicationRoot);
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
+  const dirs = testDirectories(t);
   const alternate = await dirs.create("alternate-workbench-");
   const child = path.join(alternate, "child");
   await fs.symlink(root, child, "junction");
@@ -247,8 +244,7 @@ test("a separately selected workbench resolves canonical standalone targets", as
 });
 
 test("a repository can store persistent artifacts in a sibling, including one sharing its name prefix", async (t) => {
-  const dirs = createTemporaryDirectories(true);
-  t.after(() => dirs.cleanup());
+  const dirs = testDirectories(t);
   const root = await dirs.create("storage-paths-");
   const repo = path.join(root, "repository");
   await fs.mkdir(repo);
@@ -282,8 +278,7 @@ test(
   "temporary storage verifies the effective uid on the selected directory for all operations",
   { skip: typeof process.geteuid !== "function" },
   async (t) => {
-    const dirs = createTemporaryDirectories(true);
-    t.after(() => dirs.cleanup());
+    const dirs = testDirectories(t);
     const context = {
       root: await dirs.create("storage-owner-"),
       repoRoot: await dirs.create("storage-repo-"),
@@ -366,8 +361,7 @@ for (const [operation, storage, replacement] of [
     `${operation} stays bound when the ${replacement} is replaced after opening the parent`,
     { skip: process.platform === "win32" },
     async (t) => {
-      const dirs = createTemporaryDirectories(true);
-      t.after(() => dirs.cleanup());
+      const dirs = testDirectories(t);
       const {
         readCodexSecurityArtifact: read,
         saveCodexSecurityArtifact: save,

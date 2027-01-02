@@ -38,10 +38,48 @@ test("only successful native commands become local evidence", () => {
     ...expected,
     sha256: dependencyRecordHash(expected),
   });
+  expect(isCommandEvidence(original)).toBe(true);
+  const emptyOutput = record({ aggregatedOutput: null });
+  expect(emptyOutput && isCommandEvidence(emptyOutput)).toBe(true);
   expect(isCommandEvidence({ ...original, server: "external" })).toBe(false);
   expect(record({ status: "failed" })).toBeUndefined();
   expect(record({ exitCode: 1 })).toBeUndefined();
   expect(record({ type: "agentMessage" })).toBeUndefined();
+});
+
+test("imported, malformed and MCP replies cannot impersonate a native command", () => {
+  const result = { command: "pwd", cwd: "/app", exitCode: 0, output: "/app" };
+  const call = {
+    server: investigationServer,
+    tool: commandEvidenceTool,
+    arguments: {},
+    result,
+  };
+  const receipt = { ...call, sha256: dependencyRecordHash(call) };
+  expect(
+    isCommandEvidence({
+      ...receipt,
+      arguments: { provenance: "caller_imported", verification: "unverified" },
+    }),
+  ).toBe(false);
+  for (const invalid of [
+    { structuredContent: result },
+    { ...result, command: null },
+    { ...result, cwd: 1 },
+    { ...result, exitCode: 1 },
+    { ...result, output: [] },
+  ])
+    expect(isCommandEvidence({ ...receipt, result: invalid })).toBe(false);
+
+  const capture = createDependencyEvidenceCapture({
+    [investigationServer]: {},
+  });
+  expect(
+    capture({
+      method: "item/completed",
+      params: { item: { type: "mcpToolCall", status: "completed", ...call } },
+    }),
+  ).toBeUndefined();
 });
 
 test("an investigator can cite only completed calls to its selected evidence tools", () => {
@@ -80,9 +118,9 @@ test("an investigator can cite only completed calls to its selected evidence too
     result: call.result,
     sha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
   });
-  expect(record({ ...call, arguments: { service: "other" } })?.sha256).not.toBe(
-    captured!.sha256,
-  );
+  const other = record({ ...call, arguments: { service: "other" } });
+  expect(other?.sha256).toMatch(/^[a-f0-9]{64}$/u);
+  expect(other?.sha256).not.toBe(captured?.sha256);
   for (const item of [
     { ...call, server: "other" },
     { ...call, tool: "unlisted" },

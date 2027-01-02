@@ -22,6 +22,7 @@ import { inventory, start } from "../../src/kanban/thorough/engine.ts";
 import type { page, summary } from "../../src/kanban/thorough/presentation.ts";
 import type { PoolResult } from "../../src/kanban/thorough/pool.ts";
 import { openLocalBoard, newId } from "../../src/kanban/index.ts";
+import { toolsFor } from "../../src/server/tool-annotations.ts";
 import { importModule } from "../import-module.ts";
 
 // Use the real tool handlers, Git inventory, board and evidence validators.
@@ -110,7 +111,7 @@ async function fixture(t: TestContext) {
   git("commit", "-qm", "Initial tree");
   const session = async (signal: AbortSignal = t.signal, delegated = false) => {
     const server = new McpServer({ name: "parent", version: "1" });
-    api.registerThoroughTools(server, {
+    api.registerThoroughTools(toolsFor(server, "model"), {
       pluginRoot,
       hostSignal: signal,
       isSubagent: () => delegated,

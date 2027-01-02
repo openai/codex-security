@@ -6,7 +6,7 @@ export const callers = ["src/desk.mjs", "src/kiosk.mjs"] as const;
 export const policy = "SECURITY.md";
 export const sink = "src/labels.mjs";
 export const paths = [policy, ...callers, sink] as const;
-export const hash = (value: string | Buffer) =>
+const hash = (value: string | Buffer) =>
   createHash("sha256").update(value).digest("hex");
 
 // Both the review inventory and the scripted outcomes describe these bytes.

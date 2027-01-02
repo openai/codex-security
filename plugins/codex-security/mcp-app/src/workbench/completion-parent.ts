@@ -1,15 +1,15 @@
+import type { SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { hash } from "node:crypto";
 import { importTargetName } from "../contract-values";
 import { basename } from "node:path";
 import { contractJson, parseContractJson } from "../contract-json";
-import type { ScanManifest } from "../models";
 import { asRecord, isRecord } from "../record";
 import { openScanReadRoot, type FileVersions } from "../scan-read-root";
 import {
   emptyLegacyCoverage,
   manifestIsSealed,
-  trackingReviewState,
+  draftReviewState,
 } from "../sealed-contract";
 import {
   expectedCoverageMode,
@@ -25,8 +25,8 @@ import type { Observations } from "./worker-observation";
 type Document = Record<string, unknown>;
 // Preserve the canonical document order expected by scan finalization.
 export type ScanDocuments = [
-  manifest: Document,
-  findings: Document,
+  manifest: Document & { scan: Document },
+  findings: Document & { findings: unknown },
   coverage: Document,
 ];
 
@@ -64,10 +64,9 @@ export function matchesPendingDraft(
 // Old preparations with separate coverage recorded only the surface count.
 // Check it before a resume or direct completion pins a manifest digest.
 export function verifyLegacySurfaceCount(
-  run: CompletionScan,
+  count: SQLOutputValue,
   surfaces: number,
 ) {
-  const count = run.terminal_reviewed_surface_count;
   if (count !== null && Number(count) !== surfaces)
     throw new Error("Prepared Deep Scan surface count changed.");
 }
@@ -263,7 +262,7 @@ export function captureParent(
   const document = read("findings.json");
   const findings = document?.findings;
   if (!Array.isArray(findings)) return;
-  const scope = isRecord(body.scope) ? body.scope : {};
+  const scope = body.scope ?? {};
   const external = legacy ? read(input) : undefined;
   if (legacy && !external) return;
   // An empty legacy document has no recorded reviews. Derive its inventory
@@ -271,18 +270,20 @@ export function captureParent(
   const coverage: Document =
     external && !emptyLegacyCoverage(body, external)
       ? external
-      : trackingReviewState({
+      : draftReviewState({
           ...(legacy ? { mode: expectedCoverageMode(scan) } : body),
           id: body.id ?? null,
-          scope: { includePaths: [], excludePaths: [], ...scope },
-        } as unknown as ScanManifest["scan"]);
+          scope: isRecord(scope)
+            ? { includePaths: [], excludePaths: [], ...scope }
+            : scope,
+        });
   if (
-    scan.mode === "diff" &&
+    (scan.mode === "diff" || scan.mode === "standard") &&
     scan.status === "failed" &&
     [
       body.id,
       document?.scanId,
-      legacy ? coverage.scanId : asRecord(body.reviewState)?.scanId,
+      external ? external.scanId : asRecord(body.reviewState)?.scanId,
     ].some((id) => id !== undefined && id !== scan.id)
   )
     return;
@@ -447,7 +448,7 @@ export function captureParent(
 export function parentReview(coverage: Document) {
   const review: Document = { openQuestions: [], ...coverage };
   if (Array.isArray(review.surfaces))
-    review.surfaces = review.surfaces.map((row) => ({
+    review.surfaces = review.surfaces.map((row: Document) => ({
       receiptRefs: [],
       ...row,
     }));

@@ -54,7 +54,6 @@ export async function startStandalone(opts: StandaloneOptions = {}) {
   let store: Store | undefined, closing: Promise<void> | undefined;
   const stop = () =>
     (closing ??= (async () => {
-      opts.signal?.removeEventListener("abort", stop);
       try {
         await Promise.all(servers.map(close));
       } finally {
@@ -103,7 +102,6 @@ export async function startStandalone(opts: StandaloneOptions = {}) {
         15_000,
       ));
     opts.signal?.throwIfAborted();
-    opts.signal?.addEventListener("abort", stop, { once: true });
     return { url, shareURL, close: stop };
   } catch (e) {
     await stop();

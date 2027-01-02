@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-release_npm_version=11.12.1
-release_npm_sha512='zcoUuF1kezGSAo0CqtvoLXX3mkRqzuqYdL6Y5tdo8g69NVV3CkjQ6ZBhBgB4d7vGkPcV6TcvLi3GRKPDFX+xTA=='
+release_npm_version=11.21.3
+release_npm_sha512='5Cf+jE+XctbhH/zjOOqXC+ity7eec/Tkk4Ql38tf6w+1htp2wYPHmE4c1R1Es3DY227Ac14+SLrlYJwkBicbTg=='
 release_npm_bin="$RUNNER_TEMP/codex-security-provenance-npm"
 
 verify_release_npm() {
@@ -18,7 +18,10 @@ install_release_npm() {
   local digest
   mkdir "$release_npm_bin" || return 1
   curl -fsS "https://openai.firewall.socket.dev/npm/npm/-/npm-$release_npm_version.tgz" > "$archive" || return 1
-  digest="$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" || return 1
+  digest=$(
+    set -o pipefail
+    openssl dgst -sha512 -binary "$archive" | openssl base64 -A
+  ) || return 1
   if [[ "$digest" != "$release_npm_sha512" ]]; then
     echo "Unexpected release npm archive digest" >&2
     return 1

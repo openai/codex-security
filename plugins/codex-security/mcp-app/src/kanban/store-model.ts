@@ -27,7 +27,7 @@ import {
 export type SavedBoard = Board & { id: string; revision: number };
 type Body = { body: Uint8Array };
 
-export function change(
+function change(
   db: DatabaseSync,
   board: string,
   ticket: string,
@@ -270,7 +270,7 @@ export function saveRevision(
   change(db, t.board_id, t.id, t.revision, now, kind, created);
 }
 
-export function dependsOnOpen(db: DatabaseSync, id: string) {
+function dependsOnOpen(db: DatabaseSync, id: string) {
   return !!get(
     db,
     "SELECT 1 FROM dependencies d JOIN tickets n ON n.id=d.needs WHERE d.ticket=? AND n.closed=0 LIMIT 1",

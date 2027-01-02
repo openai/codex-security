@@ -1,3 +1,4 @@
+import * as z from "zod/v4";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -13,15 +14,15 @@ import type {
   FindingStoreCommands,
 } from "../finding-store";
 import { requireSqliteText } from "./database";
-import { transaction } from "./transaction";
+import { transaction, type SyncValue } from "./transaction";
 
-export interface Finding {
-  findingId: string;
-  fingerprints: { primary: string };
-  ruleId: string;
-  identity: { anchor: string; instance?: string };
-  [key: string]: unknown;
-}
+export const findingIdentity = z.looseObject({
+  findingId: z.string(),
+  fingerprints: z.object({ primary: z.string() }),
+  ruleId: z.string(),
+  identity: z.object({ anchor: z.string(), instance: z.string().optional() }),
+});
+export type Finding = z.infer<typeof findingIdentity>;
 
 export type EmbeddedFinding = Embedded<Finding>;
 
@@ -46,7 +47,7 @@ export const findingTable = {
 
 class FindingConflict extends Error {}
 
-export function writeFindingState<T>(
+export function writeFindingState<T extends SyncValue>(
   database: DatabaseSync,
   update: () => T,
 ): T | { error: "finding_conflict" } {

@@ -11,6 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { afterEach, expect, test } from "bun:test";
 import { parse, stringify } from "smol-toml";
@@ -169,7 +170,7 @@ test.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/flock"))(
         "--input-type=module",
         "-e",
         script,
-        runtime,
+        pathToFileURL(runtime).href,
         PLUGIN_ROOT,
         ...workbenchArgs("set-scan-cost-limit", { scanId, maxCostUsd: 2.5 }),
       ],
@@ -229,6 +230,7 @@ test("successful registration retains private clears when the client closes", as
 type Mode = "standard" | "deep";
 const interrupted = "Stopped after scan registration";
 type Launch = {
+  scanId: string;
   threadId: string;
   config: JsonObject;
   providers: unknown;
@@ -332,7 +334,7 @@ async function prepareDependencies(
   expect(await readJson(path)).toEqual([{ ...match, source: null }]);
   if (existsSync(source))
     await writeJson(path, [{ ...match, source: prefix + codecSource }]);
-  expect(await call("check_sources")).toBe(true);
+  await call("check_sources");
 }
 
 // Use the real recipe producer, workbench and CLI replay. Stop at inference
@@ -396,11 +398,7 @@ async function campaign(
                 review: prompt,
                 reports: await readReports(index, overrides),
               };
-              expect(
-                await investigation("submit_lead_findings", {
-                  findings: [],
-                }),
-              ).toBe(true);
+              await investigation("submit_lead_findings", { findings: [] });
               submitted.resolve();
             } catch (error) {
               submitted.reject(error);
@@ -420,6 +418,7 @@ async function campaign(
             ? parse(await readFile(profile, "utf8"))["model_providers"]
             : undefined;
           launch ??= {
+            scanId: options.env!["CODEX_SECURITY_SCAN_ID"]!,
             threadId: id,
             config: options.config as JsonObject,
             providers,
@@ -510,11 +509,7 @@ async function campaign(
       ["scan", repository, "--mode", mode, "--output-dir", scanDir, ...extra],
       overrides,
     );
-    const scans = (await command(["list-scans", "--repository", repository]))[
-      "scans"
-    ] as { scanId: string }[];
-    expect(scans).toHaveLength(1);
-    const id = scans[0]!.scanId;
+    const id = launch.scanId;
     const recipe = (await command(["get-scan-recipe", "--scan-id", id]))[
       "recipe"
     ] as JsonObject;
@@ -528,8 +523,7 @@ async function campaign(
   return { ...dirs, command, start, attempt };
 }
 
-function mixedSarif() {
-  const run = semgrepSarif().runs[0]!;
+function mixedSarif(run = semgrepSarif().runs[0]!) {
   const result = run.results[0]!;
   const active = [
     { ...result, kind: "review", suppressions: [{ status: "underReview" }] },
@@ -568,8 +562,12 @@ test("SARIF alone runs one reviewer, saves only cited findings and charges one s
   const { root, repository, home, scanDir, environment } = await directories();
   const workbench = workbenchCommand(environment);
   const file = join(root, "alerts.sarif");
-  await writeFile(file, mixedSarif().document);
   const finding = await exampleLeadFinding();
+  const run = semgrepSarif().runs[0]!;
+  const site = run.results[0]!.locations[0]!.physicalLocation;
+  site.artifactLocation.uri = "src/extract.py";
+  site.region.startLine = site.region.endLine = 41;
+  await writeFile(file, mixedSarif(run).document);
   writeSource(
     repository,
     "src/extract.py",
@@ -593,13 +591,11 @@ test("SARIF alone runs one reviewer, saves only cited findings and charges one s
           "features.multi_agent_v2.max_concurrent_threads_per_session=1",
         );
         const call = toolServer(configOverrides!)!;
-        expect(
-          await call("submit_lead_findings", {
-            findings: [
-              { report: "report.sarif", run: 0, result: 0, ruleId, finding },
-            ],
-          }),
-        ).toBe(true);
+        await call("submit_lead_findings", {
+          findings: [
+            { report: "report.sarif", run: 0, result: 0, ruleId, finding },
+          ],
+        });
         await recordTurnUsage(home, "reviewer", scanDir);
         return { events: completedEvents("reviewer") };
       }),
@@ -629,7 +625,11 @@ test("SARIF alone runs one reviewer, saves only cited findings and charges one s
     leadReview: { status: "completed" },
   });
   expect(result.findings.findings).toMatchObject([
-    { title: finding["title"], provenance: { lead: { ruleId } } },
+    {
+      title: finding["title"],
+      provenance: { lead: { ruleId } },
+      codeEvidence: [{ path: "src/extract.py", startLine: 41 }],
+    },
   ]);
 });
 
@@ -705,9 +705,9 @@ async function scanBanner({
   withSarif?: boolean;
   expireBefore?: "dependency" | "chain";
   chain?: (
-    submit: (...findings: object[]) => Promise<boolean>,
+    submit: (...findings: object[]) => Promise<unknown>,
     fixture: Awaited<ReturnType<typeof bannerFixture>>,
-  ) => Promise<boolean | void>;
+  ) => Promise<unknown>;
   maxCostUsd?: number;
 } = {}) {
   const { root, repository, home, scanDir, environment } = await directories();
@@ -832,9 +832,14 @@ async function scanBanner({
       };
     },
   });
+  let matched: number | undefined;
   const result = await client.run(repository, {
     outputDir: scanDir,
     leadSources: withSarif ? ["dependencies", file] : ["dependencies"],
+    onDependencySources(counts) {
+      matched = counts.matched;
+      counts.matched = 0;
+    },
     leadWorkers: 1,
     maxTimeMinutes: 1,
     maxCostUsd,
@@ -842,6 +847,8 @@ async function scanBanner({
   const review = (result.manifest.scan["extensions"] as JsonObject)[
     "leadReview"
   ];
+  expect(matched).toBe(1);
+  expect(review).toMatchObject({ dependencies: { matched } });
   const findings = result.findings.findings;
   expect(findings[0]).toMatchObject({ title: ordinary["title"] });
   if (expireBefore !== "dependency")

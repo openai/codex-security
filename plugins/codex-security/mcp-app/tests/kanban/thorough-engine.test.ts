@@ -4,7 +4,6 @@ import { createHash } from "node:crypto";
 import {
   access,
   chmod,
-  mkdir,
   readFile,
   rm,
   symlink,
@@ -511,6 +510,8 @@ test("packed refs and SHA-256 repositories work without reading target config", 
   assert.equal(inv.plan.commit, f.commit);
   assert.equal(inv.files.length, 1);
   assert.equal(inv.files[0].oid.length, 64);
+  const whole = await f.snapshot({ scope: ["./", "notes.js"] });
+  assert.deepEqual(whole.plan, (await f.snapshot()).plan);
   for (const scope of [["../escape"], ["no-such-file"], ["*"], ["/absolute"]])
     await assert.rejects(f.snapshot({ scope }));
   const next = await f.snapshot({

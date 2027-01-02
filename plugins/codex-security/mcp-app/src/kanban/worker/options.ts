@@ -39,7 +39,7 @@ const units: Record<string, number> = {
   m: 60_000,
   h: 3_600_000,
 };
-export function duration(s: string) {
+function duration(s: string) {
   let rest = s.replace(/^[+-]/, ""),
     value = 0;
   if (rest === "0") return 0;

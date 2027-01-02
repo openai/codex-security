@@ -11,6 +11,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   CandidateExportError,
   snapshotSubmodules,
@@ -18,27 +19,10 @@ import {
   withCheckout,
   withJudge,
 } from "../src/multi-pass/workspace.js";
-import { gitText } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { git } from "./git-fixture.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("multi pass role ");
-afterEach(cleanup);
-
-function git(cwd: string, ...args: string[]) {
-  return gitText(
-    ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args],
-    {
-      cwd,
-      env: {
-        ...process.env,
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  ).trim();
-}
+const temporaryDirectory = useTestDirectory(afterEach, "multi pass role ");
 
 async function fixture(
   format = "sha1",
@@ -79,85 +63,156 @@ async function proposal(source: WorkspaceSource, text = "new") {
   });
 }
 
-test.each(["LF", "CRLF"])(
-  "%s edits give cached and fresh reviewers the configured CRLF file",
-  async (ending) => {
-    const source = await fixture();
-    const { repository } = source;
-    await mkdir(join(repository, "src"));
-    await writeFile(
-      join(repository, ".gitattributes"),
-      "/src/*.txt text eol=crlf\n",
-    );
-    await writeFile(join(repository, "src", "config.txt"), "old\r\n");
-    await writeFile(join(repository, "src", "other.txt"), "same\r\n");
-    git(repository, "add", ".");
-    git(repository, "commit", "-qm", "Pin line endings");
-    source.commit = git(repository, "rev-parse", "HEAD");
-    source.cache = {};
-    const patch = await withCheckout(
-      source,
-      undefined,
-      async (repo, capture) => {
-        await writeFile(
-          join(repo, "src", "config.txt"),
-          ending === "LF" ? "fixed\n" : "fixed\r\n",
-        );
-        await writeFile(join(repo, "src", "other.txt"), "same\n");
-        return capture();
-      },
-      "solver",
-      1,
-    );
-    expect(patch).toContain("+fixed\n");
-    expect(patch).not.toContain("other.txt");
-    for (const cache of [source.cache, {}]) {
-      await withCheckout(
-        { ...source, cache },
-        patch,
-        async (repo) => {
-          expect(await readFile(join(repo, "src", "config.txt"), "utf8")).toBe(
-            "fixed\r\n",
-          );
-          expect(await readFile(join(repo, "src", "other.txt"), "utf8")).toBe(
-            "same\r\n",
-          );
-        },
-        "reviewer",
-        1,
-      );
-    }
-  },
-);
-
-test("changing checkout attributes also refreshes files absent from the patch", async () => {
-  const source = { ...(await fixture()), cache: {} };
+async function reviewCachedAndFresh(
+  source: WorkspaceSource,
+  edit: (repo: string) => Promise<void>,
+  review: (repo: string) => Promise<void>,
+) {
+  source.cache = {};
   const patch = await withCheckout(
     source,
     undefined,
     async (repo, capture) => {
-      await writeFile(
-        join(repo, ".gitattributes"),
-        "target.txt text eol=crlf\n",
-      );
+      await edit(repo);
       return capture();
     },
     "solver",
     1,
   );
-  for (const cache of [source.cache, {}]) {
-    await withCheckout(
-      { ...source, cache },
-      patch,
-      async (repo) => {
-        expect(await readFile(join(repo, "target.txt"), "utf8")).toBe(
-          "old\r\n\r\nanchor\r\n",
-        );
-      },
-      "reviewer",
-      1,
-    );
-  }
+  for (const cache of [source.cache, {}])
+    await withCheckout({ ...source, cache }, patch, review, "reviewer", 1);
+  return patch;
+}
+
+test("solvers, reviewers and judges can read the history of a shallow clone", async () => {
+  const source = await fixture();
+  git(source.repository, "commit", "--allow-empty", "-qm", "latest");
+  const clone = join(await temporaryDirectory(), "clone");
+  git(
+    source.root,
+    "clone",
+    "-q",
+    "--depth=1",
+    pathToFileURL(source.repository).href,
+    clone,
+  );
+  source.repository = clone;
+  source.commit = git(clone, "rev-parse", "HEAD");
+  const checkHistory = async (repo: string) => {
+    expect(git(repo, "log", "--format=%s")).toBe("latest");
+  };
+  await reviewCachedAndFresh(
+    { ...source },
+    async (repo) => {
+      await checkHistory(repo);
+      await writeFile(join(repo, "target.txt"), "new");
+    },
+    checkHistory,
+  );
+  const linked = join(dirname(clone), "linked");
+  git(clone, "worktree", "add", "--quiet", "--detach", linked);
+  const cached = { ...source, cache: {} };
+  await withCheckout(
+    cached,
+    undefined,
+    async (repo, capture) => {
+      await checkHistory(repo);
+      expect(await capture()).toBe("");
+    },
+    "solver",
+    1,
+  );
+  for (const workspace of [cached, { ...source, repository: linked }])
+    await withJudge(workspace, {}, async (directory, _patches, base) => {
+      const [, ...command] = base.inspection_command.split(" ");
+      expect(git(directory, ...command)).toBe(
+        `MULTI_PASS_PATCH_TREE base ${base.tree}`,
+      );
+    });
+});
+
+test.each(["symlink", "dangling symlink", "hard link", "directory"])(
+  "rejects a %s as the shallow file before running a worker",
+  async (kind) => {
+    const source = await fixture();
+    const shallow = join(source.repository, ".git", "shallow");
+    const target = join(source.repository, "target.txt");
+    if (kind === "directory") await mkdir(shallow);
+    else if (kind === "hard link") await filesystem.link(target, shallow);
+    else
+      await symlink(kind === "symlink" ? target : "missing", shallow, "file");
+
+    await expect(
+      withCheckout(source, undefined, async () => {
+        throw new Error("Worker unexpectedly started");
+      }),
+    ).rejects.toThrow(/regular, single-link Git shallow file/);
+  },
+);
+
+test("rejects a shallow file rewritten during the read", async () => {
+  const source = await fixture();
+  const shallow = join(source.repository, ".git", "shallow");
+  await writeFile(shallow, source.commit + "\n");
+  const read = filesystem.readFile;
+  using _hook = spyOn(filesystem, "readFile").mockImplementationOnce((async (
+    ...args: Parameters<typeof read>
+  ) => {
+    const bytes = await read(...args);
+    await writeFile(shallow, "");
+    return bytes;
+  }) as typeof read);
+  await expect(proposal(source)).rejects.toThrow(
+    /single-link Git shallow file/,
+  );
+});
+
+test("LF and CRLF edits give cached and fresh reviewers the configured CRLF files", async () => {
+  const source = await fixture();
+  const { repository } = source;
+  const write = (root: string, name: string, text: string) =>
+    writeFile(join(root, "src", name), text);
+  await mkdir(join(repository, "src"));
+  await writeFile(
+    join(repository, ".gitattributes"),
+    "/src/*.txt text eol=crlf\n",
+  );
+  await write(repository, "lf.txt", "old\r\n");
+  await write(repository, "crlf.txt", "old\r\n");
+  await write(repository, "other.txt", "same\r\n");
+  git(repository, "add", ".");
+  git(repository, "commit", "-qm", "Pin line endings");
+  source.commit = git(repository, "rev-parse", "HEAD");
+  const patch = await reviewCachedAndFresh(
+    source,
+    async (repo) => {
+      await write(repo, "lf.txt", "fixed-lf\n");
+      await write(repo, "crlf.txt", "fixed-crlf\r\n");
+      await write(repo, "other.txt", "same\n");
+    },
+    async (repo) => {
+      const read = (name: string) => readFile(join(repo, "src", name), "utf8");
+      expect(await read("lf.txt")).toBe("fixed-lf\r\n");
+      expect(await read("crlf.txt")).toBe("fixed-crlf\r\n");
+      expect(await read("other.txt")).toBe("same\r\n");
+    },
+  );
+  expect(patch).toContain("+fixed-lf\n");
+  expect(patch).toContain("+fixed-crlf\n");
+  expect(patch).not.toContain("other.txt");
+});
+
+test("changing checkout attributes also refreshes files absent from the patch", async () => {
+  await reviewCachedAndFresh(
+    await fixture(),
+    (repo) =>
+      writeFile(join(repo, ".gitattributes"), "target.txt text eol=crlf\n"),
+    async (repo) => {
+      expect(await readFile(join(repo, "target.txt"), "utf8")).toBe(
+        "old\r\n\r\nanchor\r\n",
+      );
+    },
+  );
 });
 
 test.each(["sha1", "sha256"])(
@@ -240,6 +295,27 @@ test("patch capture ignores solver Git filters and index changes", async () => {
   });
 });
 
+// Model a surviving solver writing just after Git restores the private index.
+async function captureDuringRewrite(
+  capturePatch: () => Promise<string>,
+  rewrite: (index: string) => Promise<void>,
+) {
+  const original = filesystem.utimes;
+  let changed = false;
+  using _hook = spyOn(filesystem, "utimes").mockImplementationOnce(
+    async (...args) => {
+      await original(...args);
+      await rewrite(String(args[0]));
+      changed = true;
+    },
+  );
+  try {
+    return await capturePatch();
+  } finally {
+    expect(changed).toBe(true);
+  }
+}
+
 test("patch capture ignores Git metadata rewritten after its index is prepared", async () => {
   const source = await fixture();
   const patch = await withCheckout(
@@ -251,28 +327,10 @@ test("patch capture ignores Git metadata rewritten after its index is prepared",
       const config =
         (await readFile(join(repo, ".git", "config"), "utf8")) +
         '\n[filter "probe"]\n\tclean = false\n\trequired = true\n';
-      const original = filesystem.utimes;
-      let rewrites = 0;
-      // Deterministically model a surviving solver writing after capture has
-      // initialized Git and restored its index, just before collecting edits.
-      const rewrite = spyOn(filesystem, "utimes").mockImplementation(
-        async (...args) => {
-          await original(...args);
-          expect(String(args[0])).not.toStartWith(dirname(repo) + sep);
-          expect(await readdir(dirname(dirname(String(args[0]))))).toEqual([
-            ".git",
-          ]);
-          await writeFile(join(repo, ".git", "config"), config);
-          rewrites++;
-        },
-      );
-      try {
-        const result = await capturePatch();
-        expect(rewrites).toBe(1);
-        return result;
-      } finally {
-        rewrite.mockRestore();
-      }
+      return captureDuringRewrite(capturePatch, async (index) => {
+        expect(index).not.toStartWith(dirname(repo) + sep);
+        await writeFile(join(repo, ".git", "config"), config);
+      });
     },
   );
   expect(patch).toContain("+changed\n");
@@ -319,27 +377,14 @@ test("patch capture does not follow a worktree replaced after its index is prepa
   await writeFile(join(outside, "private.txt"), "synthetic host secret\n");
   const patch = withCheckout(source, undefined, async (repo, capturePatch) => {
     await writeFile(join(repo, "target.txt"), "changed\n");
-    const original = filesystem.utimes;
-    let replacements = 0;
-    const replace = spyOn(filesystem, "utimes").mockImplementation(
-      async (...args) => {
-        await original(...args);
-        await rename(repo, repo + "-previous");
-        await symlink(
-          outside,
-          repo,
-          process.platform === "win32" ? "junction" : "dir",
-        );
-        replacements++;
-      },
-    );
-    try {
-      const result = await capturePatch();
-      expect(replacements).toBe(1);
-      return result;
-    } finally {
-      replace.mockRestore();
-    }
+    return captureDuringRewrite(capturePatch, async () => {
+      await rename(repo, repo + "-previous");
+      await symlink(
+        outside,
+        repo,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+    });
   });
   await expect(patch).rejects.toThrow("Candidate checkout changed");
   await expect(patch).rejects.not.toThrow("synthetic host secret");
@@ -369,9 +414,6 @@ test("overlapping reviews isolate build output and temporary tracked edits", asy
     });
     await writeFile(join(first, "target.txt"), "candidate\n");
   });
-  await withJudge(source, { abcd: patch }, async (_, entries) => {
-    expect(existsSync(join(entries["abcd"]!.path, "build.log"))).toBe(false);
-  });
 });
 
 test("ignored judge build outputs cannot reach the next round", async () => {
@@ -382,16 +424,34 @@ test("ignored judge build outputs cannot reach the next round", async () => {
   source.commit = git(source.repository, "rev-parse", "HEAD");
   source.cache = {};
   const patches = { abcd: await proposal(source) };
-  await withJudge(source, patches, async (directory, entries) => {
-    await writeFile(join(directory, "repo", "test.log"), "baseline");
-    await writeFile(join(entries["abcd"]!.path, "test.log"), "candidate");
+  // A no-patch report alongside a proposal needs a separate base checkout.
+  const judge = (run: (base: string, candidate: string) => Promise<void>) =>
+    withJudge(
+      source,
+      patches,
+      (directory, entries) =>
+        run(join(directory, "repo"), entries["abcd"]!.path),
+      { abcd: 1 },
+      true,
+    );
+  await judge(async (base, candidate) => {
+    expect(await readFile(join(base, "target.txt"), "utf8")).toBe(
+      "old\n\nanchor\n",
+    );
+    expect(await readFile(join(candidate, "target.txt"), "utf8")).toBe(
+      "new\n\nanchor\n",
+    );
+    await writeFile(join(base, "test.log"), "baseline");
+    await writeFile(join(candidate, "test.log"), "candidate");
+  });
+  await judge(async (base, candidate) => {
+    expect(existsSync(join(base, "test.log"))).toBe(false);
+    expect(existsSync(join(candidate, "test.log"))).toBe(false);
   });
   await expect(
-    withJudge(source, patches, async (directory, entries) => {
-      expect(existsSync(join(directory, "repo", "test.log"))).toBe(false);
-      expect(existsSync(join(entries["abcd"]!.path, "test.log"))).toBe(false);
-      await writeFile(join(entries["abcd"]!.path, "extra.txt"), "unexpected");
-    }),
+    judge((_, candidate) =>
+      writeFile(join(candidate, "extra.txt"), "unexpected"),
+    ),
   ).rejects.toThrow("Unexpected untracked files");
 });
 
@@ -430,23 +490,26 @@ test("judge can inspect independent pinned trees without writing the index", asy
   expect(await readdir(source.root)).toEqual([]);
 });
 
-test.each(["patch", "tracked", "untracked", "staged"])(
+test.each([
+  ["patch", "../candidate.patch", "Candidate patch file changed"],
+  ["tracked", "target.txt", "Working files differ"],
+  ["untracked", "extra.txt", "Unexpected untracked files"],
+  ["staged", "target.txt", "Staged candidate tree changed"],
+])(
   "reject %s changes during review and clean up",
-  async (change) => {
+  async (change, file, reason) => {
     const source = await fixture();
     const patch = await proposal(source);
     await expect(
       withCheckout(source, patch, async (repo) => {
-        const path =
-          change === "patch"
-            ? join(dirname(repo), "candidate.patch")
-            : join(repo, change === "untracked" ? "extra.txt" : "target.txt");
+        const path = join(repo, file);
         await writeFile(path, "tampered\n");
-        if (change === "staged") git(repo, "add", "target.txt");
+        if (change === "staged") {
+          git(repo, "add", file);
+          await writeFile(path, "new\n\nanchor\n");
+        }
       }),
-    ).rejects.toThrow(
-      /patch file changed|Working files|untracked files|Staged candidate tree/u,
-    );
+    ).rejects.toThrow(reason);
     expect(await readdir(source.root)).toEqual([]);
   },
 );

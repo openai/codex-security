@@ -393,28 +393,34 @@ export class Store {
       if (db.isTransaction !== false) db.exec("ROLLBACK");
       throw error;
     } finally {
-      if (shard.attached) {
-        try {
-          db.exec("DETACH DATABASE boarddb");
-        } catch (e) {
-          db.close();
-          throw e;
-        } // Never reuse a handle still attached to someone else's board.
-      }
-      // On an ambiguous commit, only unlink after checking the registry.
-      if (
-        shard.path &&
-        (shard.created || op === "board-delete") &&
-        !get(db, "SELECT 1 FROM main.registry WHERE id=?", shard.id)
-      ) {
-        this.initialized.delete(shard.id);
-        unlinkSync(shard.path);
-        syncFolder(dirname(shard.path));
-      }
+      this.releaseShard(shard, op);
     }
     if (reply.error) throw reply.error;
     // Match JSON callers and persisted replays, including omitting absent fields.
     return JSON.parse(JSON.stringify(reply.value)) as unknown;
+  }
+
+  private releaseShard(shard: Shard, op: string) {
+    const db = this.db;
+    if (shard.attached) {
+      try {
+        db.exec("DETACH DATABASE boarddb");
+      } catch (e) {
+        // Never reuse a handle still attached to another board.
+        db.close();
+        throw e;
+      }
+    }
+    // On an ambiguous commit, only unlink after checking the registry.
+    if (
+      shard.path &&
+      (shard.created || op === "board-delete") &&
+      !get(db, "SELECT 1 FROM main.registry WHERE id=?", shard.id)
+    ) {
+      this.initialized.delete(shard.id);
+      unlinkSync(shard.path);
+      syncFolder(dirname(shard.path));
+    }
   }
 
   private route(
@@ -515,10 +521,3 @@ export class Store {
     }
   }
 }
-
-export const openStore = (
-  dir: string,
-  hasFile?: (digest: string) => boolean,
-  recovering = false,
-  checkAttachment?: AttachmentCheck,
-) => new Store(dir, hasFile, recovering, checkAttachment);

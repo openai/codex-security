@@ -26,7 +26,7 @@ import {
 } from "./schemas.ts";
 
 export type Predecessor = { id: string; hash?: string };
-export function waiting(t: Ticket, stage: string, receipts = 0) {
+function waiting(t: Ticket, stage: string, receipts = 0) {
   if (t.closed || t.stage !== stage)
     throw Error("Expected an open " + stage + " ticket.");
   reports(t, receipts);

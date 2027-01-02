@@ -1,14 +1,5 @@
 import { isAscii } from "node:buffer";
-
-// XML can signal its byte order with a BOM or the opening '<' code unit.
-function initialEncoding(bytes: Buffer) {
-  const [first, second] = bytes;
-  if ((first === 0xff && second === 0xfe) || (first === 0x3c && second === 0))
-    return "utf-16le";
-  if ((first === 0xfe && second === 0xff) || (first === 0 && second === 0x3c))
-    return "utf-16be";
-  return "utf-8";
-}
+import { xmlEncoding } from "./xml-encoding.js";
 
 // Keep the XML declaration in the first block, even across short reads.
 // Its characters are ASCII in every supported encoding, or UTF-16 code units.
@@ -26,7 +17,7 @@ function* reportBlocks(chunks: Iterable<Buffer>) {
     if (state === "prefix") {
       if (length < 14) continue; // BOM and '<?xml ' in UTF-16
       const start = Buffer.concat(prefix, 14);
-      const text = new TextDecoder(initialEncoding(start)).decode(start);
+      const text = new TextDecoder(xmlEncoding(start)).decode(start);
       if (/^<\?xml\s/u.test(text)) state = "declaration";
     }
     if (state === "declaration" && !bytes.includes(0x3e)) continue;
@@ -38,7 +29,7 @@ function* reportBlocks(chunks: Iterable<Buffer>) {
 }
 
 export function reportEncoding(bytes: Buffer) {
-  const detected = initialEncoding(bytes);
+  const detected = xmlEncoding(bytes);
   const utf8Bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
   if (detected === "utf-8" && bytes[utf8Bom ? 3 : 0] !== 0x3c) return detected;
   const end = bytes.indexOf(0x3e);

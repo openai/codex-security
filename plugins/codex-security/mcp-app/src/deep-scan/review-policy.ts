@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { ThreadEvent } from "@openai/codex-sdk";
+import type { ItemCompletedEvent } from "@openai/codex-sdk";
 import {
   McpPageBytes,
   snapshotServer,
@@ -206,8 +206,8 @@ export class SourceObservations {
   constructor(path?: string) {
     this.path = path;
   }
-  observe(event: ThreadEvent) {
-    if (!this.path || event.type !== "item.completed") return;
+  observe(event: ItemCompletedEvent) {
+    if (!this.path) return;
     const { item } = event;
     if (
       item.type !== "mcp_tool_call" ||

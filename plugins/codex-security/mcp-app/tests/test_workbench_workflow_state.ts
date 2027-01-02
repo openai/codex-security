@@ -42,6 +42,11 @@ test(
       action: "bind",
       binding: { repositoryPath: repository, scanDir, scanId },
     });
+    for (const stage of [undefined, "toString", ["scan"]])
+      await assert.rejects(
+        direct({ action: "begin", stage }),
+        /Unknown workflow stage/,
+      );
     const replay = { action: "get", replay: true, binding: { scanId } };
     assert.deepEqual(await direct(replay), await cli(replay));
     const writer = new DatabaseSync(join(state, "workbench.sqlite3"));
@@ -98,24 +103,28 @@ test(
     );
     await rm(extra);
     const stage = "dedupe";
-    for (const action of [
-      { action: "get" },
-      { action: "bind", binding: { scope: { allRepositories: true } } },
-      { action: "begin", stage },
-      {
-        action: "prepare-dedupe",
-        stage,
-        pendingWrite: ["pending"],
-        result: { count: 2 },
-      },
-      { action: "fail", stage, error: "retry\0here" },
-      { action: "begin", stage },
-      { action: "complete", stage, result: [] },
-      { action: "fail", stage, error: "ignored" },
-    ]) {
-      assert.deepEqual(await direct(action), await cli({ action: "get" }));
-    }
+    const scope = { allRepositories: true };
+    const pendingWrite = ["pending"];
+    const result = { count: 2 };
+    await direct({ action: "bind", binding: { scope } });
+    await direct({ action: "begin", stage });
+    await direct({ action: "prepare-dedupe", stage, pendingWrite, result });
+    await direct({ action: "fail", stage, error: "retry\0here" });
+    const { workflow } = await cli({ action: "begin", stage });
+    assert.deepEqual(workflow.scope, scope);
+    assert.deepEqual(workflow.stages.dedupe, {
+      status: "running",
+      previousError: "retry\0here",
+      pendingWrite,
+      result,
+    });
+    await direct({ action: "complete", stage, result: [] });
+    await direct({ action: "fail", stage, error: "ignored" });
     const before = await cli({ action: "get" });
+    assert.deepEqual(before.workflow.stages.dedupe, {
+      status: "completed",
+      result: [],
+    });
     await assert.rejects(
       direct({ action: "bind", binding: { scanId: "other" } }),
       /different scanId/,
@@ -127,15 +136,9 @@ test(
       evidence: true,
       optional: true,
     };
-    assert.deepEqual(
-      await direct(optionalEvidence),
-      await cli(optionalEvidence),
-    );
+    assert.deepEqual(await cli(optionalEvidence), { source: null });
     await symlink(repository, extra);
-    assert.deepEqual(
-      await direct(optionalEvidence),
-      await cli(optionalEvidence),
-    );
+    assert.deepEqual(await cli(optionalEvidence), { source: null });
     await rm(extra);
     const ignored = join(repository, "private");
     await writeFile(ignored, "private");
@@ -150,6 +153,30 @@ test(
     }
   },
 );
+
+test("workflow binding keys round-trip through SQLite or fail before writing", async (t) => {
+  const db = open(t);
+  const id = "test-\ufffd";
+  await assert.rejects(
+    findingWorkflow(db, { id: "test-\ud800", action: "bind" }),
+    /valid Unicode/,
+  );
+  for (const binding of [
+    { scope: { repositoryId: "x", allRepositories: true } },
+    { scanId: 123 },
+    { scanId: "a\ud800" },
+  ])
+    await assert.rejects(findingWorkflow(db, { id, action: "bind", binding }));
+  assert.deepEqual(await findingWorkflow(db, { id, action: "get" }), {
+    workflow: null,
+  });
+  const binding = { scope: { repositoryId: "test" } };
+  const result = await findingWorkflow(db, { id, action: "bind", binding });
+  assert.deepEqual(
+    await findingWorkflow(db, { id, action: "bind", binding }),
+    result,
+  );
+});
 
 test("stage replay preserves completed results, pending writes and workflow ownership", async (t) => {
   const db = open(t);
@@ -288,12 +315,31 @@ test("workflow review checkpoints belong to one workflow and require explicit va
   assert.deepEqual(get(), { decision: "DISTINCT" });
   save("DUPLICATE", true, "scan-validation");
   assert.deepEqual(get(), { decision: "DUPLICATE" });
+  for (const invalid of [
+    { version: "1" },
+    { source: { repository: "/repo" } },
+    { scope: { repositoryId: "repo", allRepositories: true } },
+  ]) {
+    assert.throws(
+      () =>
+        workflowReview(db, {
+          id,
+          key,
+          action: "save-review",
+          replace: true,
+          binding: { ...binding, stage: "scan-validation", ...invalid },
+          result: {},
+        }),
+      /Invalid workflow review binding/,
+    );
+    assert.deepEqual(get(), { decision: "DUPLICATE" });
+  }
 });
 
 test("concurrent scan registrations cannot replace the workflow severity rubric", async (t) => {
   const {
     command,
-    scanRoot,
+    registerScan,
     targetPath: repository,
     openDatabase,
   } = await createWorkbenchFixture(t);
@@ -312,22 +358,14 @@ test("concurrent scan registrations cannot replace the workflow severity rubric"
       )
     ).workflow;
   await workflow("begin");
-  async function register(name: string, revision = 1, workflowId = id) {
-    const scanDir = join(scanRoot, name);
-    await mkdir(scanDir, { recursive: true, mode: 0o700 });
+  function register(name: string, revision = 1, workflowId = id) {
     const markdown = "Policy";
-    const recipe = {
-      repository,
-      target: { kind: "repository", paths: [] },
-      mode: "standard",
-      config: {},
-      severityRubric: { markdown, revision, sha256: hash("sha256", markdown) },
+    const severityRubric = {
+      markdown,
+      revision,
+      sha256: hash("sha256", markdown),
     };
-    return command(
-      "register-cli-scan",
-      { repository, scanDir, registrationJsonStdin: true },
-      JSON.stringify({ workflowId, recipe }),
-    );
+    return registerScan(name, { workflowId, recipe: { severityRubric } });
   }
   const first = await register("first");
   await assert.rejects(register("stale", 2), /different severity rubric/);

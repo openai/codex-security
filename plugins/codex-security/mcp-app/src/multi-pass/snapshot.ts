@@ -1,7 +1,8 @@
 // Pin directories with chdir in a separate process. Only open changed files,
 // and feed Git the checked handles rather than asking it to reopen their paths.
 import { execFileSync } from "node:child_process";
-import fs, { type BigIntStats } from "node:fs";
+import fs from "node:fs";
+import type { BigIntStats } from "node:fs";
 
 type Identity = Pick<BigIntStats, "dev" | "ino">;
 const [source, metadata, device, inode, executable, hashLength] =

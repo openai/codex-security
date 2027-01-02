@@ -4,16 +4,23 @@ import { writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { stringify } from "smol-toml";
+import * as z from "zod/v4";
+import { CodexSdkWorkerExecutor } from "./support/deep-scan-executor-module.ts";
 import {
-  CodexSdkWorkerExecutor,
   captureWorkerLaunches,
   fakeCodexFixture,
   workerRequest,
 } from "./deep_scan_executor_fixture.ts";
-import { replaceEnvironment, restoreEnv } from "./support/fake-codex-source.ts";
+import { replaceEnvironment, setEnv } from "./support/environment.ts";
 import { trustedParentSandbox as parentSandbox } from "./support/fake-codex-fixture.ts";
 import { assertFlagPair, assertConfigOverrides } from "./assertions.ts";
 import { readJson } from "./support/json.ts";
+
+const launchSchema = z.object({
+  argv: z.array(z.string()),
+  requests: z.array(z.object({ method: z.string() })).optional(),
+  openaiAuthentication: z.object({ CODEX_API_KEY: z.string() }).optional(),
+});
 
 export async function testWorkerCyberAccessSettings() {
   const fixture = await fakeCodexFixture();
@@ -148,11 +155,8 @@ export async function testWorkerCyberAccessSettings() {
   try {
     for (const c of cases) {
       await saveProgram(c.parentProgram);
-      restoreEnv("CODEX_SECURITY_CONFIG_PATH", c.config && configPath);
-      restoreEnv(
-        "CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH",
-        c.snapshot && deepPath,
-      );
+      setEnv("CODEX_SECURITY_CONFIG_PATH", c.config && configPath);
+      setEnv("CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH", c.snapshot && deepPath);
       if (c.config) await writeFile(configPath, stringify(c.config));
       if (c.snapshot)
         await writeFile(deepPath, stringify({ worker_runtime: c.snapshot }));
@@ -179,12 +183,14 @@ export async function testWorkerCyberAccessSettings() {
         launches.length = 0;
         await executor.run({ ...request, resumeThreadId });
         const records = await Promise.all(
-          launches.map((l) => readJson(l.markerPath)),
+          launches.map(async ({ markerPath }) =>
+            launchSchema.parse(await readJson(markerPath)),
+          ),
         );
-        const requested = (record: Record<string, any>, method: string) =>
-          record.requests?.some(
-            (req: { method: string }) => req.method === method,
-          );
+        const requested = (
+          record: z.infer<typeof launchSchema>,
+          method: string,
+        ) => record.requests?.some((req) => req.method === method);
         const preflight = records.find((r) => requested(r, "config/read"));
         const worker = records.find((r) => r.argv[0] === "exec");
         assert.ok(preflight, c.name);
@@ -208,7 +214,7 @@ export async function testWorkerCyberAccessSettings() {
           assertFlagPair(worker.argv, "--cyber-access-program", c.program);
         else assert.ok(!worker.argv.includes("--cyber-access-program"));
         assert.equal(
-          worker.openaiAuthentication.CODEX_API_KEY,
+          worker.openaiAuthentication?.CODEX_API_KEY,
           "synthetic-worker-api-key",
         );
       }

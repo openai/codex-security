@@ -1,29 +1,33 @@
-import { temporaryDirectory } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
+import { testDirectories } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
 import { readJson } from "../../plugins/codex-security/mcp-app/tests/support/json.ts";
+import { resolveCodexCommand } from "../../sdk/typescript/dist/runtime.js";
+import {
+  nativeLogin,
+  signIn,
+} from "../../sdk/typescript/tests-ts/support/native-login.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import childProcess, { spawn } from "node:child_process";
-import {
+import fs, {
   access,
   chmod,
   copyFile,
   mkdir,
-  mkdtemp,
   readFile,
   readdir,
-  rename,
-  rm,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 import { delimiter, dirname, join, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import { Codex } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import { codexSettings, preflightEval } from "./harness.mts";
+import {
+  Codex,
+  openCodexStdio,
+} from "../../sdk/typescript/scripts/eval-sdk.mjs";
+import { codexSettings, preflightEval, semanticDraft } from "./harness.mts";
 import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
   withEvalState,
@@ -34,12 +38,9 @@ const tomlUrl = new URL(
   "../../sdk/typescript/node_modules/smol-toml/dist/index.js",
   import.meta.url,
 ).href;
-const createHome = (root = tmpdir()) => mkdtemp(join(root, "eval-home-test-"));
 
-async function temp(t: TestContext) {
-  const dir = await temporaryDirectory("eval-test-", true);
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  return dir;
+function temp(t: TestContext) {
+  return testDirectories(t).create("eval-test-");
 }
 
 test("a temporary home shares login refreshes and keeps ambient configuration private", async (t) => {
@@ -49,7 +50,7 @@ test("a temporary home shares login refreshes and keeps ambient configuration pr
   if (process.platform !== "win32") await chmod(auth, 0o640);
   const { mode } = await stat(auth);
   await writeFile(join(ambient, "config.toml"), "private");
-  await withEvalState(createHome, ambient, async ({ home }) => {
+  await withEvalState(ambient, async ({ home }) => {
     assert.equal(dirname(home), ambient);
     assert.deepEqual(await readdir(home), ["auth.json"]);
     assert.equal((await stat(join(home, "auth.json"))).mode, mode);
@@ -67,7 +68,7 @@ test("a temporary home shares login refreshes and keeps ambient configuration pr
 
 test("missing file login creates an empty temporary home", async (t) => {
   const ambient = await temp(t);
-  await withEvalState(createHome, ambient, async ({ home }) => {
+  await withEvalState(ambient, async ({ home }) => {
     assert.deepEqual(await readdir(home), []);
   });
 });
@@ -81,7 +82,7 @@ test(
     const auth = join(store, "saved");
     await writeFile(auth, "saved");
     await symlink(auth, join(ambient, "auth.json"));
-    await withEvalState(createHome, ambient, async ({ home }) => {
+    await withEvalState(ambient, async ({ home }) => {
       assert.equal(dirname(home), store);
       await writeFile(join(home, "auth.json"), "refresh");
     });
@@ -89,17 +90,55 @@ test(
   },
 );
 
-test("a concurrent replacement login survives a refresh of the old file", async (t) => {
+test("a refused login link stops the eval without consuming the saved token", async (t) => {
   const ambient = await temp(t);
   const auth = join(ambient, "auth.json");
-  await writeFile(auth, "original");
-  await withEvalState(createHome, ambient, async ({ home }) => {
-    await rename(auth, join(ambient, "old-auth.json"));
-    await writeFile(auth, "replacement");
-    await writeFile(join(home, "auth.json"), "refresh");
+  await writeFile(auth, "saved");
+  const refused = t.mock.method(fs, "symlink", async () => {
+    throw Object.assign(new Error("Synthetic refusal"), { code: "EPERM" });
   });
-  assert.equal(await readFile(auth, "utf8"), "replacement");
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      withEvalState(ambient, async () => assert.fail("eval started")),
+      /requires permission to create a symbolic link/u,
+    );
+    assert.deepEqual(await readdir(ambient), ["auth.json"]);
+    assert.equal(await readFile(auth, "utf8"), "saved");
+  } finally {
+    refused.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
+
+for (const replace of [false, true]) {
+  test(
+    replace
+      ? "native Codex preserves a replacement login"
+      : "native Codex saves a login renewed during an eval",
+    unixOnly,
+    async (t) => {
+      const ambient = await temp(t);
+      const auth = join(ambient, "auth.json");
+      await signIn(auth);
+      const native = await nativeLogin(
+        resolveCodexCommand({}).command,
+        openCodexStdio,
+      );
+      t.after(native.close);
+      const change = replace
+        ? () => signIn(auth, "replacement", 1, "two")
+        : undefined;
+      await withEvalState(ambient, ({ home }) => native.renew(home, change));
+      if (!replace) await native.renew(ambient);
+      assert.deepEqual(native.attempts, replace ? [] : ["token-1", "token-2"]);
+      assert.equal(
+        (await readJson(auth)).tokens.refresh_token,
+        replace ? "replacement" : "token-3",
+      );
+    },
+  );
+}
 
 async function asWindows<T>(action: () => T) {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -262,11 +301,18 @@ if (kind === "preflight") {
     const code = readFileSync(join(cwd, path), "utf8").split("\\n")[startLine - 1];
     return {
       taxonomy: { category:"credential", cwe:["CWE-798"] },
-      locations: [{path, startLine}], codeEvidence: [{path, startLine, code}],
+      ruleId: "fixture", title: "Credential", summary: "", remediation: "",
+      severity: {level:"low", rationale:""}, confidence: {level:"high", rationale:""},
+      rootCause: {summary:""}, validation: {summary:"", limitations:[]},
+      attackPath: {dataflow: {summary:""}, reachability: {summary:""}},
+      locations: [{path, startLine, endLine: null, role: "root_control"}],
+      codeEvidence: [{path, startLine, code, id: "demo", label:"", explanation:""}],
     };
   }
   function report(id, findings) {
-    send({ type:"item.completed", item: {id, type:"agent_message", text: JSON.stringify({ findings }) } });
+    const threatModel = {summary: "", assets: [], trustBoundaries: [], attackerCapabilities: [], securityObjectives: [], assumptions: []};
+    const reviewState = {surfaces: [], explicitExclusions: [], deferred: [], openQuestions: []};
+    send({ type:"item.completed", item: {id, type:"agent_message", text: JSON.stringify({ findings, threatModel, reviewState }) } });
   }
   report("intermediate", [finding("src/client.ts", 3)]);
   report("final", [finding("src/retired.ts", 2), finding("config/.env", 1)]);
@@ -297,15 +343,10 @@ async function launch(t: TestContext, mode = "complete") {
   const sdk = join(directory, "sdk/typescript");
   const source = new URL("../../sdk/typescript/", import.meta.url);
   await mkdir(join(sdk, "dist"), { recursive: true });
-  for (const name of ["node_modules", "dist/auth.js"]) {
-    await symlink(new URL(name, source), join(sdk, name));
-  }
+  await symlink(new URL("scripts", source), join(sdk, "scripts"));
   await writeFile(
     join(sdk, "dist/runtime.js"),
-    `
-export { createIsolatedHome } from ${JSON.stringify(new URL("dist/runtime.js", source).href)};
-export const resolveCodexCommand = () => ({ command: ${JSON.stringify(executable)} });
-`,
+    `export const resolveCodexCommand = () => ({ command: ${JSON.stringify(executable)} });`,
   );
   for (const name of ["runtime.mts", "harness.mts"]) {
     await symlink(join(import.meta.dirname, name), join(base, name));
@@ -353,7 +394,7 @@ test(
   unixOnly,
   async (t) => {
     const { directory, home, executable, finish } = await launch(t);
-    const { output, stderr } = await finish(1); // two of six declarations found
+    const { output, stderr } = await finish(1); // two of eight exposures found
     assert.deepEqual(
       (await readdir(output)).sort(),
       ["report.json", "result.json"],
@@ -367,7 +408,7 @@ test(
         { id: "dotenv-url", found: true },
       ],
     );
-    assert.equal(report.recall, 2 / 6);
+    assert.equal(report.recall, 2 / 8);
     assert.deepEqual(report.errors, ["missing retained secret findings"]);
     assert.partialDeepStrictEqual(report.usage, {
       input_tokens: 12,
@@ -375,14 +416,17 @@ test(
       output_tokens: 7,
     });
     assert.equal(report.requestedModel, "fixture-model");
-    const result = await readJson(join(output, "result.json"));
+    const { findings } = semanticDraft.parse(
+      await readJson(join(output, "result.json")),
+    );
+    const expectedLocation = (path: string, startLine: number) => [
+      { path, startLine, endLine: null, role: "root_control" },
+    ];
     assert.deepEqual(
-      result.findings.map(
-        (finding: { locations: unknown }) => finding.locations,
-      ),
+      findings.map(({ locations }) => locations),
       [
-        [{ path: "src/retired.ts", startLine: 2 }],
-        [{ path: "config/.env", startLine: 1 }],
+        expectedLocation("src/retired.ts", 2),
+        expectedLocation("config/.env", 1),
       ],
     );
 

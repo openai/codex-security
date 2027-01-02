@@ -264,7 +264,7 @@ function endToEnd(headers: IncomingHttpHeaders) {
 
 // Runs in the guest network namespace. The destination is always the mounted,
 // inference-only socket, including when the client supplies an absolute URL.
-export function inferenceProxy(socket: string) {
+function inferenceProxy(socket: string) {
   return createServer(
     { headersTimeout: 10_000, requestTimeout: 0 },
     (req, res) => {

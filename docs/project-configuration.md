@@ -1,7 +1,8 @@
 # Project configuration
 
 Save reusable scan and validation settings in a UTF-8 YAML or JSON file. The CLI and SDK
-reject invalid UTF-8 before applying settings. Select the file with `-c FILE`
+reject invalid UTF-8 and duplicate JSON keys before applying settings.
+Select the file with `-c FILE`
 (or `--config FILE`) on `scan`, `bulk-scan`, `scan-components`, `validate`, or `info`.
 Scan commands take their own target arguments. `info` needs no target.
 
@@ -37,6 +38,13 @@ Exclusions are literal paths relative to each scanned repository and take preced
 over inclusions. The agent can still read excluded files as context for in-scope
 code, but findings located only in excluded paths are filtered from the results.
 Repeat `--exclude-path PATH` on `scan` to replace the configured list for one run.
+
+For new local repository and path scans, the saved scope also records the
+spelling on disk when the filesystem treats two names as the same entry.
+If `alias` links to `src`, selecting `--path alias --exclude-path alias/skip`
+also saves `src/skip` as an exclusion. Selecting `--path src` directly with
+that same exclusion leaves `src/skip` in scope. Hosted and resumed scans use
+their registered exclusions without expanding aliases.
 
 ```sh
 # Inspect the settings and where each one came from.
@@ -208,7 +216,7 @@ when `$CODEX_HOME` is unset.
 | `scan.scope`                      | Exactly one of `paths: [src]`, `diff: {base: HEAD}`, or `working_tree: {}`           | Whole repository                   |
 | `scan.exclude_paths`              | Literal repository-relative files or directories to exclude                          | Empty list                         |
 | `scan.knowledge_base`             | Context files or directories                                                         | Empty list                         |
-| `scan.instructions_file`          | Additional scan instructions                                                         | Unset                              |
+| `scan.instructions_file`          | Additional scan instructions, including [credential reporting][credentials]          | Unset                              |
 | `scan.validation_file`            | Custom validation instructions; incompatible with active deep mode                   | Built-in validation                |
 | `scan.validation.provider`        | Default for `validate --scan` and `scan --validate`                                  | None                               |
 | `scan.owner_suggestions`          | Generate an owner-suggestions report after a committed Git scan                      | `false`                            |
@@ -218,6 +226,8 @@ when `$CODEX_HOME` is unset.
 | `limits.max_cost_usd_per_scan`    | Estimated USD limit for one scan attempt                                             | No limit                           |
 | `policy.fail_on_severity`         | Exit threshold: `critical`, `high`, `medium`, or `low`                               | Report-only                        |
 | `output.directory`                | Artifact directory outside the scanned Git worktree                                  | Existing private artifact location |
+
+[credentials]: ../sdk/typescript/docs/cli.md#checked-in-credentials
 
 See [owner suggestions](../sdk/typescript/docs/cli.md#scan-options-and-output) for
 supported scan types, cost-limit behavior, and the saved report.
@@ -494,6 +504,13 @@ ranges. Zero subagents is valid, and discovery time cannot exceed 96 hours.
 resets when new findings appear.
 `max_discovery_runs` includes failures. On resume, runs interrupted by
 coordinator shutdown no longer count toward the limit.
+
+`stop_after_consecutive_errors` (default 3) limits consecutive failed workers
+and consecutive failed draft submissions within each attempt. At the submission
+limit, the host stops the worker and checks for a complete draft. If another
+attempt is needed and available, a confirmed input validation error triggers
+an immediate correction. Storage and transport failures use the usual retry
+delay.
 
 `scan.max_time_minutes` accepts positive fractional minutes: an optional advisory
 allowance in Standard, or the enforced discovery limit in Deep (default and

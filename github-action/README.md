@@ -157,55 +157,14 @@ and check the options in your pinned CLI's `scan --help`.
 Set `provider: amazon-bedrock` and supply the exact Bedrock model ID your AWS
 identity can invoke. No OpenAI API key or Codex login is needed.
 
-This workflow uses GitHub OIDC to assume an AWS role and passes the temporary
-credentials only to the scan step. Configure repository variables `AWS_REGION`,
+Copy the [Bedrock workflow](examples/bedrock.yml) into `.github/workflows`.
+It uses GitHub OIDC to assume an AWS role and passes the temporary credentials
+only to the scan step. Configure repository variables `AWS_REGION`,
 `AWS_ROLE_ARN`, and `BEDROCK_MODEL_ID`. The role needs permission to invoke that
 model, and its OIDC trust policy must restrict access to your repository and
 approved branches or environments. See
 [AWS credentials configuration](https://github.com/aws-actions/configure-aws-credentials#oidc-configuration-details)
 for the role and identity-provider setup.
-
-```yaml
-name: Codex Security Bedrock
-on:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  security:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Assume the Bedrock role
-        id: aws
-        uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c # v6.2.4
-        with:
-          aws-region: ${{ vars.AWS_REGION }}
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          role-duration-seconds: 3600
-          output-env-credentials: false
-          output-credentials: true
-      - name: Scan with Bedrock
-        id: security
-        uses: openai/codex-security@REPLACE_WITH_REVIEWED_COMMIT
-        with:
-          provider: amazon-bedrock
-          model: ${{ vars.BEDROCK_MODEL_ID }}
-          effort: high
-        env:
-          AWS_REGION: ${{ vars.AWS_REGION }}
-          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
-          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
-          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
-```
 
 Follow the [quick start](#quick-start) to pin the Action. By default, the job
 reports Bedrock findings in its summary. You can also configure a severity
@@ -432,6 +391,10 @@ Keep unrelated credentials and deployment steps in separate jobs.
 - Set `paths` to newline-separated files or folders to scan part of a repository.
   Names such as `src/[slug]/page.tsx` are literal paths; glob characters are not expanded.
   This requires repository scope.
+- PR diff scans use the unique merge base by default. If Git finds multiple
+  merge bases, the Action fails before scanning. Update the PR branch from
+  its target branch or set `diff-base` to the commit you want to compare
+  with the PR head.
 - For diff scans outside PR events, set `diff-base`. Use a full ref such as
   `refs/heads/release` or a commit ID if a branch and tag share a name.
   The Action checks that the scan identifies the requested base and head.
@@ -537,7 +500,7 @@ Set `id: security` on the scan step, then add this step after it:
 ```yaml
 - name: Upload security findings
   if: ${{ always() && steps.security.outputs.sarif-upload-ready == 'true' }}
-  uses: github/codeql-action/upload-sarif@b96794f015dfd88f77b49b1c93e0fa7110f94c63 # v4.38.0
+  uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
   with:
     sarif_file: ${{ steps.security.outputs.sarif-path }}
     sha: ${{ steps.security.outputs.scanned-sha }}
@@ -584,20 +547,16 @@ under `pull_request_target`.
 ## Runtime
 
 The Action installs a pinned CLI release from npm using a committed dependency
-lock. It runs on Linux x64 with the GitHub Actions Node 24 runtime. Codex uses
-the system Bubblewrap from `PATH`. See [Ubuntu sandbox setup](#ubuntu-sandbox-setup)
-for VM setup and requirements for self-hosted runners and job containers.
+lock. The release workflow updates the lock after verifying the published CLI.
+The Action runs on Linux x64 with the runner’s built-in Node 24 runtime.
+The pinned CLI requires Node 24.15.0 or later in the 24.x series. Its
+helpers run without Python. Codex uses the system Bubblewrap from `PATH`.
+See [Ubuntu sandbox setup](#ubuntu-sandbox-setup) for VM setup and requirements
+for self-hosted runners and job containers.
 
 Install npm and Node.js outside the checkout. The Action searches the runner’s
 `PATH` and skips checkout directories and links back into them. Use
 `actions/setup-node` to select an installation.
-
-The development lock pins CLI 0.6.0. Releases with the legacy database helper
-also need Python 3.11 or later outside the checkout. GitHub-hosted Ubuntu 24.04
-includes Python. Use `actions/setup-python` to select another installation.
-Python helpers preserve the selected virtual environment and library settings.
-The release workflow updates the lock after verifying the published CLI.
-Node-only releases skip interpreter discovery.
 
 The scan coordinator and Deep Scan workers retain the runner's process tracking
 marker. Pass the environment variables listed under [Inference providers](#inference-providers)
@@ -669,8 +628,8 @@ containers supply their own sandbox.
 
 ## Development
 
-From the repository root, use Node.js 24 to check the committed files and audit
-both dependency locks.
+From the repository root, use Node.js 24.15.0 or later in the 24.x series to
+check the committed files and audit both dependency locks.
 
 ```bash
 npm --prefix github-action ci --ignore-scripts --no-audit --no-fund
@@ -700,10 +659,9 @@ bundles. CI tests the result adapter against the pinned CLI and SARIF exporter
 with synthetic scans; a local inference fixture checks request attribution and
 the analytics opt-out with synthetic credentials. Neither calls an external model.
 
-The `@openai/codex-security` dependency in `runtime/package.json` determines the
-installed CLI version. Main uses an already published CLI baseline so checks can
-run while a release PR prepares the next version; that baseline may lag the
-latest release. To upgrade it, update the dependency, regenerate
+The [runtime manifest](runtime/package.json) pins `@openai/codex-security` to
+a published CLI release so checks can run while a release PR prepares the next
+version. To upgrade the development baseline, update the pin, regenerate
 `runtime/package-lock.json`, rebuild the bundles, and run validation.
 
 See [the release process](../RELEASING.md) for publication, verification, and
@@ -722,7 +680,7 @@ Inputs are strings. Quote booleans and use newline-separated literal paths for l
 | `repository` | `${{ github.workspace }}` | Checkout root. Use paths to select folders within the checkout. |
 | `scope` | `repository` | repository scans the checkout or selected paths; diff scans changes from a base revision. |
 | `paths` | Unset | Files or folders relative to the checkout, one literal path per line. Requires scope: repository; glob patterns are not expanded. |
-| `diff-base` | Unset | Diff base revision. Defaults to the PR merge base; required outside PRs when scope is diff. |
+| `diff-base` | Unset | Comparison revision for diff scans. Defaults to the PR's unique merge base. Required when there is no PR or no unique merge base. |
 | `mode` | `standard` | standard or deep. Deep supports repository scans, including selected paths; not diff scans. |
 | `provider` | `openai` | Inference provider: openai, openrouter, fireworks, or amazon-bedrock. Pass its credentials to the scan step. |
 | `model` | Unset | Model used for the scan. Defaults to gpt-5.6-sol for OpenAI; other providers require an explicit model ID. Cost limits require CLI pricing support for the model. |

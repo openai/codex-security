@@ -224,8 +224,6 @@ export class KanbanError extends Error implements ErrorResponse {
   }
 }
 
-export { newId as newID };
-
 export interface EmptyClaim extends Omit<Claim, "id" | "board"> {
   id: "";
   board: { name: ""; stages: null };

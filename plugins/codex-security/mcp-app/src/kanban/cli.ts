@@ -120,7 +120,7 @@ const admin = [
   "instance-reopen",
   "migrate",
 ];
-export const usage = `Agent Kanban · Markdown tickets for Codex workers
+const usage = `Agent Kanban · Markdown tickets for Codex workers
 
 Usage: kanban COMMAND [options]
 

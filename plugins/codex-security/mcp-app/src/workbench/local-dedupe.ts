@@ -10,6 +10,7 @@ import {
 import { decodeUtf8 } from "../helpers/utf8";
 import { iterateRows } from "./sqlite-rows";
 import { databaseEncoding, requireSqliteText } from "./database";
+import { asRecord } from "../record";
 import { findingTable, writeFindingState, type Finding } from "./findings";
 import { stableTargetId } from "./repository-migrations";
 
@@ -261,8 +262,13 @@ function prepare(
     const key = cacheKey(payload.space, document!);
     cacheKeys.set(id!, key);
     // A cache hit does not parse or rewrite the stored document.
-    if (key !== savedKey)
-      findingsToEmbed.push(orderedFinding(parseBody(document!)));
+    if (key !== savedKey) {
+      const finding = parseBody(document!);
+      // Historical BLOB keys are rejected at serialization, after the transaction.
+      if (typeof id === "string" && asRecord(finding)?.findingId !== id)
+        throw new LocalDedupeError("finding_not_indexed");
+      findingsToEmbed.push(orderedFinding(finding));
+    }
   }
   return { cacheKeys, findingsToEmbed };
 }
@@ -334,7 +340,6 @@ function embed(database: DatabaseSync, payload: EmbeddingBatch) {
     requireSqliteText([model, entry.cacheKey]);
     save.run(entry.findingId, model, stringifyJson(vector, 0), entry.cacheKey);
   }
-  return {};
 }
 
 export function localDedupe(
@@ -349,14 +354,15 @@ export function localDedupe(
       if (payload.action === "embed") return embed(database, payload);
       throw new LocalDedupeError("invalid_request");
     });
-    if ("cacheKeys" in result && result.cacheKeys instanceof Map) {
-      // Unsupported JSON object keys fail at the response boundary after commit.
-      for (const key of result.cacheKeys.keys())
-        if (key instanceof Uint8Array)
-          throw new TypeError("Finding cache keys cannot contain bytes.");
-      return { ...result, cacheKeys: Object.fromEntries(result.cacheKeys) };
-    }
-    return result;
+    if (!result) return {};
+    if ("error" in result) return result;
+    // Unsupported JSON object keys fail at the response boundary after commit.
+    const entries = result.cacheKeys.entries().map(([key, value]) => {
+      if (key instanceof Uint8Array)
+        throw new TypeError("Finding cache keys cannot contain bytes.");
+      return [String(key), value] as const;
+    });
+    return { ...result, cacheKeys: Object.fromEntries(entries) };
   } catch (error) {
     if (error instanceof LocalDedupeError || error instanceof SyntaxError)
       return { error: error.message };

@@ -1,9 +1,10 @@
 import { statSync } from "node:fs";
+import { z } from "zod";
 import { isRecord } from "./record.js";
+import { graphemes } from "./terminal-columns.js";
 import { parseJson } from "./value.js";
 
 const MAX_ACTIVITY_PATHS = 8;
-const MAX_PROSE_CHARACTERS = 1_000;
 const SHELL_TOKEN = /"(?:\\.|[^"\\])*"|'[^']*'|[^\s|;&<>]+/gu;
 // A leading # starts a comment. A # inside a word is literal.
 const POSIX_TOKEN =
@@ -15,118 +16,97 @@ const POWERSHELL_VALUE_OPTION =
 
 type SameDirectory = (repository: string, candidate: string) => boolean;
 
-export type ScanActivityStatus = "running" | "completed" | "failed";
+export const hostedActivitySchema = z.strictObject({
+  id: z.string(),
+  kind: z.enum(["command", "tool", "reasoning", "message"]),
+  status: z.enum(["running", "completed", "failed"]),
+  description: z.string(),
+  paths: z.array(z.string()),
+  worker: z.number().int().optional(),
+});
 
-export interface ScanActivity {
-  id: string;
-  kind: "command" | "tool" | "reasoning" | "message";
-  status: ScanActivityStatus;
-  description: string;
-  paths: string[];
+export interface ScanActivity extends z.infer<typeof hostedActivitySchema> {
   worker?: number;
 }
+
+export type ScanActivityStatus = ScanActivity["status"];
 
 export function scanActivitiesFromEvent(
   event: Readonly<Record<string, unknown>>,
   repository: string,
   sameDirectory?: SameDirectory,
 ): ScanActivity[] {
-  const activity = scanActivityFromEvent(event, repository, sameDirectory);
-  if (activity === null) return [];
+  const eventType = event["type"];
+  if (
+    eventType !== "item.started" &&
+    eventType !== "item.updated" &&
+    eventType !== "item.completed"
+  )
+    return [];
 
   const item = event["item"];
-  if (
-    activity.kind !== "reasoning" ||
-    !isRecord(item) ||
-    typeof item["text"] !== "string"
-  ) {
-    return [activity];
-  }
-
-  const heading = /\*\*([^*\r\n]+)\*\*/gu;
-  const summaries = Array.from(item["text"].matchAll(heading));
-  if (
-    summaries.length < 2 ||
-    item["text"].replaceAll(heading, "").trim() !== ""
-  ) {
-    return [activity];
-  }
-
-  return summaries.map((summary, index) => ({
-    ...activity,
-    id: index === 0 ? activity.id : `${activity.id}:${index}`,
-    description: summary[1]!.trim(),
-  }));
-}
-
-export function scanActivityFromEvent(
-  event: Readonly<Record<string, unknown>>,
-  repository: string,
-  sameDirectory?: SameDirectory,
-): ScanActivity | null {
-  if (
-    (event["type"] !== "item.started" &&
-      event["type"] !== "item.updated" &&
-      event["type"] !== "item.completed") ||
-    !isRecord(event["item"])
-  ) {
-    return null;
-  }
-
-  const item = event["item"];
-  if (typeof item["id"] !== "string") return null;
+  if (!isRecord(item)) return [];
+  const id = item["id"];
+  if (typeof id !== "string") return [];
 
   const status: ScanActivityStatus =
     item["status"] === "failed"
       ? "failed"
-      : event["type"] === "item.completed"
+      : eventType === "item.completed"
         ? "completed"
         : "running";
 
   const command = item["command"];
-  if (item["type"] === "command_execution" && isCommand(command)) {
-    return {
-      id: item["id"],
-      kind: "command",
-      status,
-      ...commandDetails(command, repository, item["shell"], sameDirectory),
-    };
+  const type = item["type"];
+  if (type === "command_execution" && isCommand(command)) {
+    const details = commandDetails(
+      command,
+      repository,
+      item["shell"],
+      sameDirectory,
+    );
+    return [{ id, kind: "command", status, ...details }];
   }
 
-  if (item["type"] === "mcp_tool_call" && typeof item["tool"] === "string") {
-    const arguments_ = isRecord(item["arguments"]) ? item["arguments"] : {};
+  if (type === "mcp_tool_call") {
+    const tool = item["tool"];
+    if (typeof tool !== "string") return [];
+    const input = item["arguments"];
+    const arguments_ = isRecord(input) ? input : {};
     const value = arguments_["cmd"] ?? arguments_["command"];
     const details =
-      item["tool"] === "exec" && isCommand(value)
+      tool === "exec" && isCommand(value)
         ? commandDetails(
             value,
             repository,
             arguments_["shell"] ?? item["shell"],
             sameDirectory,
           )
-        : toolDetails(
-            item["tool"],
-            arguments_,
-            item["arguments"],
-            repository,
-            sameDirectory,
-          );
-    return { id: item["id"], kind: "tool", status, ...details };
+        : toolDetails(tool, arguments_, input, repository, sameDirectory);
+    return [{ id, kind: "tool", status, ...details }];
   }
 
-  if (
-    (item["type"] === "reasoning" || item["type"] === "agent_message") &&
-    typeof item["text"] === "string"
-  ) {
-    return proseActivity(
-      item["id"],
-      item["type"] === "reasoning" ? "reasoning" : "message",
-      status,
-      item["text"],
-    );
-  }
+  if (type !== "reasoning" && type !== "agent_message") return [];
+  const text = item["text"];
+  if (typeof text !== "string") return [];
+  const activity = proseActivity(
+    id,
+    type === "reasoning" ? "reasoning" : "message",
+    status,
+    text,
+  );
+  if (!activity) return [];
+  if (type !== "reasoning") return [activity];
 
-  return null;
+  const heading = /\*\*([^*\r\n]+)\*\*/gu;
+  const summaries = Array.from(text.matchAll(heading));
+  if (summaries.length < 2 || text.replaceAll(heading, "").trim() !== "")
+    return [activity];
+  return summaries.map((summary, index) => ({
+    ...activity,
+    id: index === 0 ? id : `${id}:${index}`,
+    description: summary[1]!.trim(),
+  }));
 }
 
 function isCommand(value: unknown): value is string | string[] {
@@ -219,7 +199,7 @@ function unwrapCommand(command: string) {
     }
   }
   const match =
-    /^((?:\/(?:usr\/)?bin\/)?[a-z]+(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
+    /^((?:\/[\w./+-]+|[a-z]+)(?:[ \t]+[\w+-]+)+)[ \t]+(["'].*)$/su.exec(
       normalized,
     );
   const argv = match?.[1]?.split(/\s+/u);
@@ -380,8 +360,8 @@ export function proseActivity(
   return description ? { id, kind, status, description, paths: [] } : null;
 }
 
-function prose(text: string, limit?: number): string {
-  const normalized = text
+function prose(text: string): string {
+  return text
     .split(
       /((?<!`)`{3,}[^`\r\n]*(?:\r?\n[\s\S]*?(?:\r?\n[ \t]*`{3,}[ \t]*(?=\r?\n|$)|$)|$)|`[^`\r\n]+`)/gu,
     )
@@ -397,11 +377,15 @@ function prose(text: string, limit?: number): string {
       return `${result}${result.endsWith("\n") ? plain.trimStart() : plain}`;
     }, "")
     .trim();
-  if (limit === undefined) return normalized;
-  const characters = Array.from(normalized);
-  return characters.length <= limit
-    ? normalized
-    : `${characters.slice(0, limit - 1).join("")}…`;
+}
+
+function preview(text: string) {
+  const plain = prose(text);
+  // On overflow, reserve the 1,000th code point for the ellipsis.
+  const prefix = plain.match(/^.{999}(?=..)/su)?.[0];
+  if (!prefix) return plain;
+  const { index } = graphemes.segment(plain).containing(prefix.length)!;
+  return plain.slice(0, index) + "…";
 }
 
 function customShellCommand(name: string, value: unknown): string | null {
@@ -412,7 +396,8 @@ function customShellCommand(name: string, value: unknown): string | null {
     )?.[1];
   if (quoted === undefined) return null;
   if (quoted.startsWith('"')) {
-    return parseJson(() => quoted) as string | null;
+    const value = parseJson(() => quoted);
+    return typeof value === "string" ? value : null;
   }
   return quoted.slice(1, -1).replaceAll(/\\(['`\\])/gu, "$1");
 }
@@ -440,13 +425,11 @@ function toolDescription(
   if (name === "send_message" || name === "followup_task") {
     const target = arguments_["target"] ?? arguments_["recipient"];
     const message = arguments_["message"] ?? arguments_["text"];
-    return `${name}${typeof target === "string" ? ` → ${target}` : ""}${typeof message === "string" ? `: ${prose(message, MAX_PROSE_CHARACTERS)}` : ""}`;
+    return `${name}${typeof target === "string" ? ` → ${target}` : ""}${typeof message === "string" ? `: ${preview(message)}` : ""}`;
   }
   if (name === "spawn_agent") {
     const task = arguments_["message"] ?? arguments_["task"];
-    return typeof task === "string"
-      ? `spawn_agent · ${prose(task, MAX_PROSE_CHARACTERS)}`
-      : name;
+    return typeof task === "string" ? `spawn_agent · ${preview(task)}` : name;
   }
   if (name === "exec" && typeof input === "string") {
     if (/\b(?:exec_command|shell_command)\s*\(/u.test(input)) {
@@ -491,6 +474,12 @@ function windowsActivityRoot(path: string): string {
   return root
     .replaceAll("\\", "/")
     .replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
+}
+
+/** Compare Windows drives and servers without folding share or directory names. */
+export function windowsPathKey(path: string): string {
+  const root = windowsActivityRoot(path);
+  return root + path.slice(root.length).replaceAll("\\", "/");
 }
 
 /** Check a case alias while observing its source host. Replays lack this evidence. */

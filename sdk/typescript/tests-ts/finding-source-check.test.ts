@@ -7,11 +7,9 @@ import { dependencies, type OnCodex } from "./cli-fixtures.js";
 import { git, initGitFixture } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { writeJson } from "./support/json.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("finding-source-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "finding-source-");
 
 const path = "src/api.ts";
 const service = "services/payments";

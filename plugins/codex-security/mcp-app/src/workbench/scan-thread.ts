@@ -1,9 +1,10 @@
+import { lstatSync } from "node:fs";
 import { dirname } from "node:path";
 import { compareCodePoints } from "../helpers/json";
 import { databaseDecoder } from "./database";
 import { usageReceipts } from "./usage-receipts";
 import { timestamp } from "./usage-values";
-import { scanUuid } from "../workbench-arguments";
+import { scanLookup, shortScanPrefixMessage } from "../workbench-arguments";
 import { stripScanText } from "./scan-text";
 import type { DatabaseSync } from "node:sqlite";
 import * as z from "zod/v4";
@@ -14,17 +15,22 @@ const binding = z.object({
   timeBudgetStartedAt: z.string().optional(),
 });
 
+// Opening a missing profile would initialize it even when the scan lookup fails.
+export function requireScanHistory(path: string, requested: string) {
+  if (lstatSync(path, { throwIfNoEntry: false })) return;
+  if (!scanLookup(requested)) throw new Error(shortScanPrefixMessage);
+  throw new Error("Codex Security scan not found.");
+}
+
 export function resolveScanId(database: DatabaseSync, requested: string) {
-  const id = scanUuid(requested, "lookup");
-  if (id) return id;
-  const length = Array.from(requested).length;
-  if (length < 8)
-    throw new Error("Scan ID prefixes must be at least eight characters.");
+  const lookup = scanLookup(requested);
+  if (!lookup) throw new Error(shortScanPrefixMessage);
+  if (lookup.uuid !== undefined) return lookup.uuid;
   const matches = database
     .prepare(
-      "SELECT json_quote(id) AS id FROM scans WHERE substr(id, 1, ?) = ? LIMIT 2",
+      "SELECT json_quote(id) AS id FROM scans WHERE instr(id, ?) = 1 LIMIT 2",
     )
-    .all(length, requested.toLowerCase());
+    .all(lookup.prefix);
   if (!matches.length) throw new Error("Codex Security scan not found.");
   if (matches.length > 1)
     throw new Error(
@@ -120,6 +126,32 @@ export function threads(ids: (string | null)[]) {
   );
 }
 
+export type SessionLinks = Map<string, string | null>;
+
+// This optional write runs after the scan state commits. Reconciliation
+// without native logs must not erase an earlier verified parent.
+export function saveScanSessions(
+  db: DatabaseSync,
+  scanId: string,
+  links: SessionLinks,
+) {
+  if (!links.size) return;
+  try {
+    db.prepare(
+      `INSERT INTO scan_session_links(scan_id, thread_id, parent_thread_id)
+      SELECT ?, key, value FROM json_each(?) WHERE key != ''
+      ON CONFLICT(scan_id, thread_id) DO UPDATE SET
+        parent_thread_id=excluded.parent_thread_id
+        WHERE parent_thread_id IS NULL AND excluded.parent_thread_id IS NOT NULL`,
+    ).run(scanId, JSON.stringify(Object.fromEntries(links)));
+  } catch (error) {
+    console.error(
+      "Could not save scan session relationships:",
+      (error as Error).message,
+    );
+  }
+}
+
 export function scanThreadFields(database: DatabaseSync, scanId: string) {
   const { owners, workers, dedicated } = scanThreads(database, scanId);
   const row = database
@@ -130,6 +162,8 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
     FROM scans WHERE id=?`,
     )
     .get(scanId)!;
+  const links: SessionLinks = new Map();
+  for (const id of threads([...owners, ...workers])) links.set(id, null);
   if (row.file instanceof Uint8Array && row.file.length) {
     try {
       const begin = timestamp(row.started_at);
@@ -142,6 +176,7 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
           begin,
           end,
           true,
+          links,
         );
         workers.push(...[...sessionIds].sort(compareCodePoints));
       }
@@ -149,8 +184,29 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
       // Unavailable usage telemetry must not prevent opening a saved scan.
     }
   }
+  const threadIds = [...threads([...owners, ...workers])];
+  try {
+    const read = scanTextReader(database);
+    for (const row of database
+      .prepare(
+        `SELECT ${textColumn("thread_id")} AS thread, ${textColumn("parent_thread_id")} AS parent
+         FROM scan_session_links WHERE scan_id=? ORDER BY thread_id`,
+      )
+      .all(scanId)) {
+      const id = read(row.thread);
+      const parent = read(row.parent);
+      // A damaged parent must not match a parentless native session.
+      if (id && (row.parent === null || parent)) links.set(id, parent);
+    }
+  } catch {
+    // Older or damaged indexes must not prevent reading or completing a scan.
+  }
   return {
-    threadIds: [...threads([...owners, ...workers])],
+    threadIds,
+    rolloutSessions: Array.from(links, ([threadId, parentThreadId]) => ({
+      threadId,
+      parentThreadId,
+    })),
     executionThreadIds: [
       ...threads(dedicated ? [owners[0], ...workers] : workers),
     ],

@@ -14,15 +14,19 @@ function integer(key: string) {
   return Number(value);
 }
 
-function record(value: unknown): Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value))
-    throw new Error("Expected a JSON object");
-  return value as Record<string, unknown>;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function record(value: unknown) {
+  if (!isRecord(value)) throw new Error("Expected a JSON object");
+  return value;
 }
 
 const root = env("RUNNER_TEMP");
 const scan = join(root, "invoice-desk-scan");
-const completed = env("SCAN_EXIT_CODE") === "0";
+const exitCode = integer("SCAN_EXIT_CODE");
+const completed = exitCode === 0;
 
 function readJson(file: string) {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -46,17 +50,44 @@ function readResult() {
   }
 }
 
-function tokenUsage(value: unknown) {
-  if (value == null) return null;
-  const usage = record(value);
-  const fields = [
-    "input_tokens",
-    "cached_input_tokens",
-    "cache_write_input_tokens",
-    "cache_write_input_tokens_reported",
-    "output_tokens",
-  ];
-  return Object.fromEntries(fields.map((key) => [key, usage[key] ?? null]));
+function tokenUsage(usage: unknown) {
+  if (!isRecord(usage)) return null;
+  const count = (n: unknown) =>
+    typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null;
+  const input = count(usage["input_tokens"]);
+  const cached = count(usage["cached_input_tokens"]);
+  const written = count(usage["cache_write_input_tokens"]);
+  const reported = usage["cache_write_input_tokens_reported"];
+  // Both cache counters are subsets of input. Keep independent measurements.
+  const inconsistent = input !== null && (cached ?? 0) + (written ?? 0) > input;
+  return {
+    input_tokens: input,
+    cached_input_tokens: inconsistent ? null : cached,
+    cache_write_input_tokens: inconsistent ? null : written,
+    cache_write_input_tokens_reported:
+      typeof reported === "boolean" ? reported : null,
+    output_tokens: count(usage["output_tokens"]),
+  };
+}
+
+function costRange(range: unknown) {
+  if (!isRecord(range)) return null;
+  const { min, max } = range;
+  if (
+    typeof min !== "number" ||
+    !Number.isFinite(min) ||
+    min < 0 ||
+    (max !== null &&
+      (typeof max !== "number" || !Number.isFinite(max) || max < min))
+  )
+    return null;
+  return { ...range, min, max };
+}
+
+function paths(value: unknown = []) {
+  if (!Array.isArray(value) || !value.every((path) => typeof path === "string"))
+    throw new Error("Invalid scan scope paths");
+  return value;
 }
 
 const result = readResult();
@@ -66,21 +97,23 @@ function resultSection(name: "turn" | "cost" | "coverage") {
   return record(value);
 }
 
+const levels = ["critical", "high", "medium", "low", "informational"] as const;
 function findingMetrics() {
-  const findingsBySeverity: Record<string, number> = Object.create(null);
+  const findingsBySeverity: Partial<Record<(typeof levels)[number], number>> =
+    {};
   if (!completed) return { findings: null, findingsBySeverity };
   const findings = readJson(join(scan, "findings.json"))["findings"];
   if (!Array.isArray(findings)) throw new Error("Expected a findings array");
   for (const finding of findings) {
-    const level = finding.severity.level;
-    if (level === undefined || (typeof level === "object" && level !== null))
-      throw new Error("Invalid finding severity");
+    const raw = record(record(finding)["severity"])["level"];
+    const level = levels.find((name) => name === raw);
+    if (level === undefined) throw new Error("Invalid finding severity");
     findingsBySeverity[level] = (findingsBySeverity[level] ?? 0) + 1;
   }
   return { findings: findings.length, findingsBySeverity };
 }
 
-const { includePaths = [], excludePaths = [] } = completed
+const { includePaths, excludePaths } = completed
   ? record(record(readJson(join(scan, "scan-manifest.json"))["scan"])["scope"])
   : resultSection("coverage");
 
@@ -93,15 +126,18 @@ const metrics = {
   model: env("INVOICE_DESK_MODEL"),
   mode: env("INVOICE_DESK_MODE"),
   effort: env("INVOICE_DESK_EFFORT"),
-  exitCode: integer("SCAN_EXIT_CODE"),
+  exitCode,
   completed,
   elapsedSeconds: integer("SCAN_ELAPSED_SECONDS"),
   packageCacheReusedFromPreviousRun: env("PREVIOUS_CACHE_HIT") === "true",
   packageCacheRestoredForScan: env("SCAN_CACHE_HIT") === "true",
   ...findingMetrics(),
-  scope: { includePaths, excludePaths },
+  scope: {
+    includePaths: paths(includePaths),
+    excludePaths: paths(excludePaths),
+  },
   tokenUsage: tokenUsage(resultSection("turn")["usage"]),
-  estimatedUsdRange: resultSection("cost")["estimatedUsdRange"] ?? null,
+  estimatedUsdRange: costRange(resultSection("cost")["estimatedUsdRange"]),
   seedRecall: null,
 };
 writeFileSync(
@@ -112,7 +148,6 @@ writeFileSync(
 function outcome({ findings, findingsBySeverity, scope }: typeof metrics) {
   if (findings === null)
     return "The scan did not complete. Check the scan step and any saved reports; this is not a clean security result.";
-  const levels = ["critical", "high", "medium", "low", "informational"];
   const rows = levels.map(
     (level) => `| ${level} | ${findingsBySeverity[level] ?? 0} |`,
   );

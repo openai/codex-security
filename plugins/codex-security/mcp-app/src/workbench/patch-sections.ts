@@ -20,7 +20,7 @@ const escapeCodes: Record<string, string> = {
 };
 
 function decode(name: string) {
-  const value = name.split("\t", 1)[0];
+  const [value = ""] = name.split("\t", 1);
   return value.startsWith('"') && value.endsWith('"')
     ? value
         .slice(1, -1)
@@ -63,17 +63,22 @@ function mailStart(lines: string[]) {
   if (first === -1) return 0;
   // A message can itself quote a header. Locate the diffstat before the
   // first hunk, where a deleted line can also resemble its separator.
-  for (let i = 0; i < lines.length && !lines[i].startsWith("@@ -"); i++) {
-    if (lines[i] !== "---" || !lines[i + 1]?.startsWith(" ")) continue;
-    while (lines[i + 1]?.startsWith(" ")) i++;
-    if (lines[i + 1] === "" && /^(diff --git |Submodule )/.test(lines[i + 2]))
-      return i + 2;
+  for (const [i, line] of lines.entries()) {
+    if (line.startsWith("@@ -")) break;
+    if (line !== "---" || !lines[i + 1]?.startsWith(" ")) continue;
+    let end = i + 2;
+    while (lines[end]?.startsWith(" ")) end++;
+    if (
+      lines[end] === "" &&
+      /^(diff --git |Submodule )/.test(lines[end + 1] ?? "")
+    )
+      return end + 1;
   }
   const file = lines.findIndex(
     (line, i) =>
       line.startsWith("diff --git ") &&
       /^(?:index |--- |@@ |old mode|new mode|new file|deleted file|(?:dis)?similarity index|(?:rename|copy) |GIT binary patch|Binary files |Files |Only in )/.test(
-        lines[i + 1],
+        lines[i + 1] ?? "",
       ),
   );
   if (
@@ -96,20 +101,25 @@ function verifyIndex(
 ) {
   let index: RegExpExecArray | null = null,
     i = start;
-  while (i < lines.length && /^(?!diff )[a-z]/.test(lines[i])) {
-    index ??= /^index ([^\s.]+)\.\.([^\s.]+)(?: [0-7]+[ \t]*)?$/.exec(lines[i]);
-    i++;
+  let line = lines[i];
+  while (line !== undefined && /^(?!diff )[a-z]/.test(line)) {
+    index ??= /^index ([^\s.]+)\.\.([^\s.]+)(?: [0-7]+[ \t]*)?$/.exec(line);
+    line = lines[++i];
   }
-  if (lines[i] === "GIT binary patch") {
-    if (!index)
+  const [, before, after] = index ?? [];
+  if (!before || !after) {
+    if (line === "GIT binary patch")
       throw new Error(
         "A binary patch requires an index line with full object IDs.",
       );
+    return;
+  }
+  if (line === "GIT binary patch") {
     const width = objectWidth();
     if (
-      index[1].length !== width ||
-      index[2].length !== width ||
-      !/^[a-f0-9]+$/i.test(index[1] + index[2])
+      before.length !== width ||
+      after.length !== width ||
+      !/^[a-f0-9]+$/i.test(before + after)
     )
       throw new Error(
         "A binary patch requires full object IDs in the selected target's Git object format.",
@@ -117,19 +127,18 @@ function verifyIndex(
     return;
   }
   if (
-    !index ||
-    lines[i]?.startsWith("@@ ") ||
-    (lines[i]?.startsWith("--- ") &&
+    line?.startsWith("@@ ") ||
+    (line?.startsWith("--- ") &&
       lines[i + 1]?.startsWith("+++ ") &&
       lines[i + 2]?.startsWith("@@ "))
   )
     return;
-  const old = index[1].toLowerCase(),
-    next = index[2].toLowerCase();
+  const old = before.toLowerCase(),
+    next = after.toLowerCase();
   const blob =
-    lines[start].startsWith("deleted file mode ") && /^0+$/.test(next)
+    lines[start]?.startsWith("deleted file mode ") && /^0+$/.test(next)
       ? old
-      : lines[start].startsWith("new file mode ") && /^0+$/.test(old)
+      : lines[start]?.startsWith("new file mode ") && /^0+$/.test(old)
         ? next
         : undefined;
   if (blob !== undefined) {
@@ -149,7 +158,7 @@ export function checkPatchSections(bytes: Buffer, objectWidth: () => number) {
   if (!lines.at(-1)) lines.pop();
   const mail =
     /^From (?:[0-9a-f]{40}|[0-9a-f]{64}) Mon Sep 17 00:00:00 2001$/.test(
-      lines[0],
+      lines[0] ?? "",
     );
   const headers: number[] = [];
   let sections = 0,
@@ -158,8 +167,9 @@ export function checkPatchSections(bytes: Buffer, objectWidth: () => number) {
     header = "",
     summary = false,
     expectHunk = false;
-  for (let i = mail ? mailStart(lines) : 0; i < lines.length; i++) {
-    const line = lines[i];
+  const start = mail ? mailStart(lines) : 0;
+  for (const [i, line] of lines.entries()) {
+    if (i < start) continue;
     if (old || next) {
       if (line.startsWith("\\ ")) continue;
       if (line === "" || line[0] === " " || line[0] === "-") old--;
@@ -194,10 +204,11 @@ export function checkPatchSections(bytes: Buffer, objectWidth: () => number) {
     }
     if (line.startsWith("--- ")) {
       summary = false;
+      const after = lines[i + 1];
       if (
         !header ||
-        (lines[i + 1]?.startsWith("+++ ") &&
-          !matches(header, line.slice(4), lines[i + 1].slice(4)))
+        (after?.startsWith("+++ ") &&
+          !matches(header, line.slice(4), after.slice(4)))
       )
         sections++;
       header = "";

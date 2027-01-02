@@ -29,7 +29,7 @@ export const assessment = z.strictObject({
   verdict: z.enum(["holds", "violated", "unresolved"]),
   evidence: z.array(citation),
 });
-export const decision = z.strictObject({
+const decision = z.strictObject({
   path: z.enum(callers),
   disposition: z.enum(["confirmed", "rejected", "unresolved"]),
   scenario: text,
