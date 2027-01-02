@@ -20,6 +20,7 @@ import * as filesystem from "node:fs/promises";
 import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
 import { ScanCostLimitExceededError } from "../src/errors.js";
+import { workflowDigest } from "../src/finding-workflow.js";
 import { runMultiscan } from "../src/multiscan.js";
 import { OperationTelemetry } from "../src/operation-telemetry.js";
 import { measurementFromUsage } from "../src/scan-measurement.js";
@@ -73,6 +74,18 @@ afterEach(cleanup);
 const testPosix = test.skipIf(process.platform === "win32");
 
 describe("multiscan", () => {
+  test("an interactive campaign uses the approved inventory even if the saved CSV changes", async () => {
+    const { paths } = await repositoryFixture("source", "repo");
+    const inventory = await readFile(paths.input, "utf8");
+    const inputPath = join(paths.root, "saved.csv");
+    await writeFile(inputPath, "not a repository inventory");
+    const config = { ...options(paths, client(completeRun)), inputPath };
+    expect((await runMultiscan({ ...config, inventory })).completed).toBe(1);
+    await expect(runMultiscan(config)).rejects.toThrow();
+    await writeFile(inputPath, inventory);
+    expect((await runMultiscan(config)).skipped).toBe(1);
+  });
+
   test("an incompatible budget leaves the campaign free to retry", async () => {
     const { paths } = await repositoryFixture("source", "repo");
     const run = mock(completeRun);
@@ -1583,6 +1596,29 @@ second,${source.path},${source.revision}
     expect(await readFile(manifest, "utf8")).toBe(before);
   });
 
+  test("preserves an alias-bound manifest only for the original settings", async () => {
+    const { paths } = await repositoryFixture("legacy");
+    const outputDir = join(paths.root, "alias");
+    const scanOptionsByMode = { standard: { outputDir, chaining: false } };
+    const config = options(paths, client(completeRun), { scanOptionsByMode });
+    await runMultiscan(config);
+    const manifest = join(paths.output, "manifest.json");
+    await writeJson(manifest, {
+      ...(await readJson<Record<string, unknown>>(manifest)),
+      configurationDigest: workflowDigest({ scanOptions: scanOptionsByMode }),
+    });
+    const legacy = await readFile(manifest, "utf8");
+    await expect(
+      runMultiscan({
+        ...config,
+        scanOptionsByMode: { standard: { outputDir, chaining: true } },
+      }),
+    ).rejects.toThrow("manifest does not match");
+    expect(await readFile(manifest, "utf8")).toBe(legacy);
+    expect((await runMultiscan(config)).skipped).toBe(1);
+    expect(await readFile(manifest, "utf8")).toBe(legacy);
+  });
+
   test("upgrades legacy interpreter bindings only after verifying the full configuration", async () => {
     const { paths } = await repositoryFixture("legacy");
     const codexOverrides = { model: "selected" };
@@ -1962,3 +1998,31 @@ async function completedConfiguredPaths(
   await reseal(dir);
   return result;
 }
+
+test("optional cost metadata cannot grant or revoke receipt authority", async () => {
+  const { paths } = await repositoryFixture("optional-receipt-cost");
+  const { runs, campaign } = savedCampaign(paths);
+  const { resultsPath } = await expectScanned(campaign);
+  const [receipt] = await results(resultsPath);
+  const cost = {
+    model: "gpt-5.6-sol",
+    inputTokens: 20,
+    cachedInputTokens: 0,
+    outputTokens: 5,
+    estimatedUsd: 0.01,
+  };
+  for (const fields of [
+    { cost: undefined },
+    { cost },
+    { cost: { ...cost, cacheWriteInputTokens: 0 } },
+    { status: "unsupported", cost: { ...cost, cacheWriteInputTokens: 0 } },
+  ]) {
+    const bytes = JSON.stringify({ ...receipt, ...fields }) + "\n";
+    await writeFile(resultsPath, bytes);
+    if (fields.status)
+      await expect(runMultiscan(campaign)).rejects.toThrow("receipt status");
+    else await expectReused(campaign);
+    expect(await readFile(resultsPath, "utf8")).toBe(bytes);
+  }
+  expect(runs).toHaveBeenCalledTimes(1);
+});
