@@ -2,8 +2,8 @@ import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { parse } from "node:path";
 import { promisify } from "node:util";
-import { localToolEnvironment } from "./multi-pass/environment.js";
-import { executablePathForSpawn } from "./executable-path.js";
+import { localToolEnvironment } from "./multi-pass/environment.ts";
+import { executablePathForSpawn } from "./executable-path.ts";
 
 // Only Git reads the caller's config. Do not copy unrelated settings such as
 // http.extraHeader, filters or hooks into a private checkout or helper.
