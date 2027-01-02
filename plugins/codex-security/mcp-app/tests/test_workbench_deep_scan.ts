@@ -87,53 +87,46 @@ test(
   },
 );
 
-for (const invalid of [
-  "linked",
-  "different generation",
-  "malformed",
-  "invalid date",
-]) {
-  test(
-    `A heartbeat with ${invalid} content cannot extend a coordinator lease`,
-    linux,
-    async (t) => {
-      const { claim, expire, dir } = await fixture(t);
-      assert.equal((await claim()).deepScan.coordinatorGeneration, 2);
+test(
+  "only the current valid heartbeat extends a coordinator lease",
+  linux,
+  async (t) => {
+    const { claim, expire, dir } = await fixture(t);
+    assert.equal((await claim()).deepScan.coordinatorGeneration, 2);
+    const faults = ["link", "wrong generation", "malformed", "invalid date"];
+    for (const [index, fault] of faults.entries()) {
+      const generation = index + 2;
       expire();
-      const heartbeat = join(
-        dir,
-        "artifacts/deep_discovery/coordinator-heartbeat-2.json",
-      );
+      const name = `coordinator-heartbeat-${generation}.json`;
+      const heartbeat = join(dir, "artifacts/deep_discovery", name);
       const current = {
-        coordinatorGeneration: 2,
+        coordinatorGeneration: generation,
         updatedAt: new Date().toISOString(),
       };
       await writePrivateFile(heartbeat, JSON.stringify(current));
       assert.equal((await claim()).coordinatorDisposition, "observing");
-      if (invalid === "linked") {
+      if (fault === "link") {
         await rename(heartbeat, heartbeat + ".saved");
         await symlink(heartbeat + ".saved", heartbeat);
-      } else
+      } else {
+        if (fault === "wrong generation") current.coordinatorGeneration++;
+        if (fault === "invalid date") current.updatedAt = "invalid";
         await writeFile(
           heartbeat,
-          invalid === "malformed"
-            ? "{"
-            : JSON.stringify(
-                invalid === "different generation"
-                  ? { ...current, coordinatorGeneration: 3 }
-                  : { ...current, updatedAt: "invalid" },
-              ),
+          fault === "malformed" ? "{" : JSON.stringify(current),
         );
+      }
       const results = await Promise.all([claim(), claim()]);
-      assert.deepEqual(results.map((r) => r.coordinatorDisposition).sort(), [
-        "adopted",
-        "observing",
-      ]);
-      for (const result of results)
-        assert.equal(result.deepScan.coordinatorGeneration, 3);
-    },
-  );
-}
+      assert.deepEqual(
+        results.map((r) => r.coordinatorDisposition).sort(),
+        ["adopted", "observing"],
+        fault,
+      );
+      for (const { deepScan } of results)
+        assert.equal(deepScan.coordinatorGeneration, generation + 1, fault);
+    }
+  },
+);
 test(
   "Legacy discovery observes the active-worker grace period and refunds an abandoned attempt",
   linux,
@@ -154,10 +147,10 @@ test(
 );
 
 test(
-  "Worker updates preserve identity and only accept exact terminal replays",
+  "Worker results and ordered merges accept only exact replays",
   linux,
   async (t) => {
-    const { worker, read } = await fixture(t);
+    const { worker, cmd, read, dir } = await fixture(t);
     const w = await worker("immutable");
     const first = (await read()).workers[0];
     for (const sdkThreadId of [undefined, "worker-thread", "worker-thread"]) {
@@ -193,22 +186,14 @@ test(
         /terminal state is immutable/,
       );
     assert.deepEqual((await read()).workers, accepted.deepScan.workers);
-  },
-);
 
-test(
-  "Recording an iteration rolls back partial merges and replays only the original ordered inputs",
-  linux,
-  async (t) => {
-    const { worker, cmd, read, dir } = await fixture(t);
-    const workers = [await worker("first"), await worker("second")];
-    for (const w of workers) {
-      await writeFile(w.resultPath, "{}");
-      await w.update("succeeded", { resultManifestPath: w.resultPath });
-    }
+    const second = await worker("second");
+    await writeFile(second.resultPath, "{}");
+    await second.update("succeeded", { resultManifestPath: second.resultPath });
     const resultManifestPath = join(dir, "iteration.json");
     await writeFile(resultManifestPath, "{}");
-    const input = workers.map((w) => w.id);
+    // Input order differs from completion order.
+    const input = [second.id, w.id];
     const workerId = randomUUID();
     const record = (inputWorkerId: string[]) =>
       cmd("record-deep-scan-iteration", {
@@ -218,15 +203,28 @@ test(
         noNewStreak: 1,
         consecutiveErrors: 0,
       });
-    await assert.rejects(record([input[0], randomUUID()]));
+    await assert.rejects(
+      record([second.id, randomUUID()]),
+      /not an unmerged completed scan/,
+    );
     assert.deepEqual(
       (await read()).workers.map((w: { mergeState: string }) => w.mergeState),
       ["buffered", "buffered"],
     );
     const saved = await record(input);
     assert.deepEqual((await record(input)).deepScan, saved.deepScan);
-    await assert.rejects(record(input.toReversed()));
-    assert.equal((await read()).workers.length, 3);
+    await assert.rejects(record(input.toReversed()), /other completed scans/);
+    const persisted = await read();
+    assert.deepEqual(persisted, saved.deepScan);
+    assert.equal(persisted.workers.length, 3);
+    assert.deepEqual(
+      persisted.dedupInputs.map((row: object) => ({ ...row })),
+      input.map((discoveryWorkerId, inputOrder) => ({
+        dedupWorkerId: workerId,
+        discoveryWorkerId,
+        inputOrder,
+      })),
+    );
   },
 );
 
