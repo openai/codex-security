@@ -4,7 +4,6 @@ import {
   decodeGitPath,
   diffArgs,
   diffEntries,
-  localChange,
   worktreeDiff,
 } from "../helpers/inventory-git";
 import {
@@ -73,24 +72,18 @@ export function diffPaths(git: string, root: string, diff: Diff) {
   const staged = changes(git, root, ["--cached", baseRevision]);
   const current = changes(git, root, [baseRevision]);
   if (!staged || !current) return;
-  // A deletion and an untracked replacement can share a name. Filter them
-  // independently so skipping a symlink cannot erase the deleted file.
-  const files = [...worktreeDiff(staged, current)];
   const untracked = untrackedNames(git, root);
   if (!untracked) return;
-  for (const name of untracked) files.push([name.replace(/\/$/u, ""), "A"]);
-  const selected = new Set<string>();
-  for (const [name, status] of files) {
-    const change = localChange(root, name, status);
-    if (change === "directory") {
-      // An untracked repository uses its own index and exclusions.
-      for (const child of gitSelection(git, join(root, name)).names)
-        files.push([name + "/" + child, "A"]);
-    } else if (change) selected.add(change[0]);
+  const { files, addUntracked } = worktreeDiff(root, staged, current);
+  for (const name of untracked) {
+    const directory = addUntracked(name);
+    if (!directory) continue;
+    for (const child of gitSelection(git, join(root, directory)).names)
+      untracked.push(directory + "/" + child);
   }
   // Sort path components individually so a directory precedes a sibling
   // with the same prefix even if the next character sorts before '/'.
-  return [...selected].sort((a, b) =>
+  return [...files.keys()].sort((a, b) =>
     compareCodePoints(a.replaceAll("/", "\0"), b.replaceAll("/", "\0")),
   );
 }

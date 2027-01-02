@@ -1459,13 +1459,49 @@ export function diffEntries(fields: string[]) {
   return entries;
 }
 
-export function worktreeDiff(staged: Change[], current: Change[]) {
+export function worktreeDiff(
+  repo: string,
+  staged: Change[],
+  current: Change[],
+) {
   // A staged removal may have been undone. Keep removals from the worktree.
-  const files = new Map<string, string>();
+  const tracked = new Map<string, string>();
   for (const [path, status] of staged)
-    if (status !== "D") files.set(path, status);
-  for (const [path, status] of current) files.set(path, status);
-  return files;
+    if (status !== "D") tracked.set(path, status);
+  for (const [path, status] of current) tracked.set(path, status);
+
+  const files = new Map<string, string>();
+  function deleted(path: string) {
+    // A deleted file can share its name with one that is still there.
+    if (!files.has(path)) files.set(path, "D");
+  }
+  function select(path: string, status: string) {
+    if (isSourceMetadata(path)) return;
+    if (status === "D") return deleted(path);
+    const absolute = append(repo, path);
+    try {
+      // Files below a directory that became a link are gone, even if staged.
+      if (linkedParent(repo, absolute)) {
+        if (status === "M") deleted(path);
+        return;
+      }
+      const entry = lstat(absolute);
+      if (!entry.isFile() && !entry.isDirectory()) return;
+      const stored = inside(repo, canonical(absolute));
+      if (isSourceMetadata(stored)) return;
+      if (entry.isDirectory()) return stored;
+      files.set(stored, status);
+    } catch (error) {
+      if (!isMissingPathError(error)) throw error;
+    }
+  }
+  // Only expand directories from Git's untracked listing. A staged file
+  // may have been replaced by a repository ignored by the parent checkout.
+  for (const change of tracked) select(...change);
+  return {
+    files,
+    addUntracked: (name: string) => select(name.replace(/\/$/u, ""), "A"),
+  };
 }
 
 async function changed(repo: string, args: string[]) {
@@ -1481,30 +1517,6 @@ async function changed(repo: string, args: string[]) {
   return diffEntries(paths(requireSuccess(result)));
 }
 
-/** Return a local file change or a directory that may need its own Git listing. */
-export function localChange(
-  repo: string,
-  path: string,
-  status: string,
-): Change | "directory" | undefined {
-  if (isSourceMetadata(path)) return;
-  if (status === "D") return [path, status];
-  const absolute = append(repo, path);
-  try {
-    // Files below a directory that became a link are gone, even if staged.
-    if (linkedParent(repo, absolute))
-      return status === "M" ? [path, "D"] : undefined;
-    const entry = lstat(absolute);
-    if (!entry.isFile() && !(status === "A" && entry.isDirectory())) return;
-    // An alias such as .SVN can resolve to excluded metadata on disk.
-    const stored = inside(repo, canonical(absolute));
-    if (isSourceMetadata(stored)) return;
-    return entry.isDirectory() ? "directory" : [stored, status];
-  } catch (error) {
-    if (!isMissingPathError(error)) throw error;
-  }
-}
-
 export async function changedPaths(
   repo: string,
   base: string,
@@ -1512,37 +1524,24 @@ export async function changedPaths(
   mode: string,
 ): Promise<Change[]> {
   if (mode === "revisions") return changed(repo, [`${base}..${head}`]);
-  const selected = new Map<string, string>();
-  const select = (path: string, status: string) => {
-    const change = localChange(repo, path, status);
-    if (!change || change === "directory") return;
-    // A deleted file can share its name with one that is still there.
-    if (change[1] !== "D" || !selected.has(change[0])) selected.set(...change);
-  };
-  for (const change of worktreeDiff(
+  const { files, addUntracked } = worktreeDiff(
+    repo,
     await changed(repo, ["--cached", base]),
     await changed(repo, [base]),
-  ))
-    select(...change);
+  );
   for (const path of paths(
     requireSuccess(
       await git(repo, ["ls-files", "--others", "--exclude-standard", "-z"]),
     ),
   )) {
-    if (!path.endsWith("/")) {
-      select(path, "A");
-      continue;
-    }
-    // Git reports an untracked nested repository as a single directory.
-    // Use the nested index and ignore rules, just like a directory scan.
-    const name = path.slice(0, -1);
-    if (localChange(repo, name, "A") !== "directory") continue;
-    const files = await directoryPaths(append(repo, name));
-    if (!files)
+    const directory = addUntracked(path);
+    if (!directory) continue;
+    const children = await directoryPaths(append(repo, directory));
+    if (!children)
       throw new Error("Could not inspect untracked directory: " + path);
-    for (const child of files) select(inside(repo, child), "A");
+    for (const child of children) addUntracked(inside(repo, child));
   }
-  return [...selected];
+  return [...files];
 }
 
 /** Return the requested text, or null for binary blobs. */

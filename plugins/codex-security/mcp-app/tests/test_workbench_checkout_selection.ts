@@ -133,6 +133,21 @@ test("local diffs match the inventory when a link replaces a directory", async (
   }
 });
 
+test("a staged file replaced by an ignored repository stays out of local diffs", async (t) => {
+  const { root, git, init } = await checkout(t);
+  writeFileSync(join(root, ".git/info/exclude"), "nested/\n");
+  const file = join(root, "nested");
+  writeFileSync(file, "staged");
+  git("add", "nested");
+  unlinkSync(file);
+  init("repo/nested");
+  writeFileSync(join(root, "keep.ts"), "untracked");
+  assert.deepEqual(diffPaths(gitPath, root, working), ["keep.ts"]);
+  assert.deepEqual(await changedPaths(root, "HEAD", "HEAD", "worktree"), [
+    ["keep.ts", "A"],
+  ]);
+});
+
 test("an untracked replacement cannot hide a tracked deletion", async (t) => {
   const { root, git, init } = await checkout(t);
   const path = join(root, "README.md");
