@@ -819,19 +819,63 @@ function savedScan(root: string, count: number) {
   };
 }
 
-test("a stopped batch rechecks the saved decision before continuing", async () => {
+async function stoppedBatch(
+  status: Parameters<typeof reportVerification>[1] = "fixed",
+) {
   const f = await fixture();
-  const run = () =>
-    f.cli(["--scan", "example"], {
-      ...savedScan(f.repository, 2),
+  let stop = true;
+  const run = (
+    git: TestDependencies["runRepositoryCommand"] = runRepositoryCommand,
+  ) => {
+    f.turns.length = 0;
+    return f.cli(["--scan", "example"], {
+      ...savedScan(f.repository, 3),
+      runRepositoryCommand: git,
       async runCodex(args, output) {
-        if (output!.appServer!.prompt.includes("Sealed evidence 1"))
-          throw new Error("Usage limit reached.");
+        const { prompt } = output!.appServer!;
+        if (output!.command === "verify-fix") {
+          const id = prompt.includes("occ_0") ? "occ_0" : "occ_1";
+          return reportVerification(output!, status, id);
+        }
+        const [id] = /(?<=Sealed evidence )\d/u.exec(prompt)!;
+        if (stop && id === "2") throw new Error("Usage limit reached.");
+        // Like a real solver, leave code alone that is already fixed.
+        f.script.apply = async (directory) => {
+          const path = join(directory, "value");
+          const text = await readFile(path, "utf8");
+          const fix = `fix ${id}\n`;
+          if (!text.includes(fix)) await writeFile(path, text + fix);
+        };
         return f.codex(args, output);
       },
     });
+  };
   const stopped = await run();
-  expect(stopped.result.patches, stopped.stderr).toHaveLength(1);
+  stop = false;
+  expect(stopped.exitCode, stopped.stderr).toBe(2);
+  expect(stopped.result.patches).toHaveLength(2);
+  return { ...f, run };
+}
+
+test("a stopped batch keeps the last applied patch when listing its files fails", async () => {
+  const f = await stoppedBatch();
+  const failed = await f.run(async (...args) => {
+    if (f.turns.length && args[1].includes("--name-only"))
+      throw new Error("Could not list files.");
+    return runRepositoryCommand(...args);
+  });
+  expect(failed.stderr).toContain("Could not list files.");
+  expect(await readFile(join(f.repository, "value"), "utf8")).toEndWith(
+    "fix 2\n",
+  );
+  const retry = await f.run();
+  expect(retry.exitCode, retry.stderr).toBe(0);
+  expect(retry.result.patches).toHaveLength(3);
+  expect(f.turns).toHaveLength(2);
+});
+
+test("a stopped batch rechecks the saved decision before continuing", async () => {
+  const f = await stoppedBatch();
   const dir = join(f.environment.CODEX_SECURITY_STATE_DIR, "multi-pass-patch");
   for (const entry of await readdir(dir)) {
     const path = join(dir, entry, "state.json");
@@ -843,12 +887,13 @@ test("a stopped batch rechecks the saved decision before continuing", async () =
         JSON.stringify({ ...state, accepted_patch_id: null }),
       );
   }
-  f.turns.length = 0;
-  const retry = await run();
+  const retry = await f.run();
   expect(retry.exitCode).toBe(2);
   expect(retry.stderr).toContain("differs from the reviewed candidate");
   expect(f.turns).toHaveLength(0);
-  expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
+  expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
+    "base\nfix 0\nfix 1\n",
+  );
 });
 
 test.each([
@@ -858,36 +903,9 @@ test.each([
 ] as const)(
   "a stopped batch keeps its applied patches until the final check says %s",
   async (status, exitCode, checks) => {
-    const f = await fixture();
+    const f = await stoppedBatch(status);
     const notes = join(f.repository, "notes");
-    let stop = true;
-    const run = () => {
-      f.turns.length = 0;
-      return f.cli(["--scan", "example"], {
-        ...savedScan(f.repository, 3),
-        async runCodex(args, output) {
-          const { prompt } = output!.appServer!;
-          if (output!.command === "verify-fix") {
-            const id = prompt.includes("occ_0") ? "occ_0" : "occ_1";
-            return reportVerification(output!, status, id);
-          }
-          const [id] = /(?<=Sealed evidence )\d/u.exec(prompt)!;
-          if (stop && id === "2") throw new Error("Usage limit reached.");
-          // Like a real solver, leave code alone that is already fixed.
-          f.script.apply = async (directory) => {
-            const path = join(directory, "value");
-            const text = await readFile(path, "utf8");
-            const fix = `fix ${id}\n`;
-            if (!text.includes(fix)) await writeFile(path, text + fix);
-          };
-          return f.codex(args, output);
-        },
-      });
-    };
-    const stopped = await run();
-    expect(stopped.exitCode).toBe(2);
-    expect(stopped.result.patches).toHaveLength(2);
-    stop = false;
+    const { run } = f;
 
     // After another edit, the batch starts again.
     await writeFile(notes, "local edit\n");

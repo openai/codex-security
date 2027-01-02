@@ -13858,27 +13858,22 @@ async function runMultiPassPatches(
     allowNoPatch: options.allowNoPatch,
     maxRounds,
     autocrlf,
+    runtimeDigest: digest,
+    findings: findings.map((finding) => {
+      const issue =
+        typeof finding === "string" ? finding : JSON.stringify(finding);
+      return hasValidationAssessment(finding)
+        ? issue
+        : STANDALONE_REMEDIATION_EVIDENCE + "\n\n" + issue;
+    }),
   };
-  const issues = findings.map((finding) => {
-    const issue =
-      typeof finding === "string" ? finding : JSON.stringify(finding);
-    return hasValidationAssessment(finding)
-      ? issue
-      : STANDALONE_REMEDIATION_EVIDENCE + "\n\n" + issue;
-  });
   const batch =
     snapshot && !publication
       ? await withPatchIndex(
           repository,
           local,
           (git, worktree) =>
-            openPatchBatch(
-              { ...worker, findings: issues, runtimeDigest: digest },
-              environment,
-              git,
-              worktree,
-              snapshot,
-            ),
+            openPatchBatch(worker, environment, git, worktree, snapshot),
           privateGit,
         )
       : undefined;
@@ -13911,18 +13906,17 @@ async function runMultiPassPatches(
           publication.parent,
           signal,
         );
-      if (batch) batch.commits[i] = commit;
+      batch?.pin(commit);
       const result = await runMultiPassWorker(
         {
           ...worker,
           commit,
           submodules,
           snapshotObjects: snapshots.directory,
-          finding: issues[i]!,
+          index: i,
           onCheckpoint: (path) => progress.note(`  Checkpoint ${path}`),
           onProgress: (event) => progress.repair(event),
         },
-        digest,
         environment,
         runTurn,
       );
@@ -13953,6 +13947,8 @@ async function runMultiPassPatches(
         privateGit,
       );
       if (result.status === "accepted") {
+        if (!saved)
+          await batch?.save(result.after, result.submodules.fingerprint);
         changed = await patchTreePaths(
           repository,
           local,
@@ -14012,7 +14008,6 @@ async function runMultiPassPatches(
     Object.assign(output, { applied: true, filesChanged: files.length, files });
     const { summary, limitations } = candidate.report;
     notify(() => progress.reportRepair(summary, limitations));
-    if (!saved) await batch?.save(after, result.submodules.fingerprint);
 
     if (publication) {
       descriptions.push({ patch, body: candidate.output.pr_desc_md });
