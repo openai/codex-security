@@ -1225,6 +1225,8 @@ test.each([
   [">= 6.0, < 7", "6.0.0", "7.0.0"],
   [">= 0, < 1.2", "0.0.0-canary.1", "1.2.0"],
   [">= 1.2 < 2.0", "2.0.0-rc.1", "1.2.0-rc.1"],
+  ["> 1.2.0, < 1.2.1", "1.2.1-0", "1.2.1"],
+  ["> 1.2.0-rc, < 1.2.0-rc.1", "1.2.0-rc.0", "1.2.0"],
   ["= 1.x, < 1.2", "1.2.0-rc.1", "1.2.0"],
   [">= 1.2, >= 1.1, < 2.0", "1.2.0", "1.2.0-rc.1"],
   ["= 1.2.0, < 2", "1.2.0", "1.2.1"],
@@ -1246,7 +1248,12 @@ test("invalid or conflicting GitHub npm bounds stay inconclusive", () => {
     githubRange("npm", "< 2024+1"),
     githubRange("npm", "< 1.2.0+foo+bar"),
     githubRange("npm", "< 1.0 ||"),
+    githubRange("npm", "< 1.0 || ,"),
     githubRange("npm", ">= 2, < 2"),
+    githubRange("npm", "< 0.0.0-0"),
+    githubRange("npm", "< 0.0.0-0 || < 1.0"),
+    githubRange("npm", "> 1.2.0, < 1.2.1-0"),
+    githubRange("npm", "> 1.2.0-rc, < 1.2.0-rc.0"),
     githubRange("npm", "= 1.x", "1.2.0"),
   ])
     expect(affectedByFrozenVersion(pkg, "1.2.0", [advisory])).toBeUndefined();

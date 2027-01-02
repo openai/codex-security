@@ -1,6 +1,6 @@
 import { nonempty as text } from "./schemas.js";
 import SemVerRange from "semver/classes/range.js";
-import semverParse from "semver/functions/parse.js";
+import semverInc from "semver/functions/inc.js";
 import semverSatisfies from "semver/functions/satisfies.js";
 import semverValidRange from "semver/ranges/valid.js";
 import semverCompare from "semver/functions/compare.js";
@@ -912,8 +912,8 @@ export function affectedByOsvEntry(
 
 // GitHub's `= 12.0` names one release. Ordinary npm ranges keep their
 // wildcard semantics. Leave `>= 0` alone to include 0.0.0 prereleases.
-function githubNpmRange(range: string) {
-  if (range.split("||").some((part) => !part.trim())) return;
+function githubNpmIntervals(range: string) {
+  if (range.split(/,|\|\|/u).some((part) => !part.trim())) return;
   const spec = range
     .replaceAll(",", " ")
     .replace(
@@ -925,7 +925,10 @@ function githubNpmRange(range: string) {
   for (const bound of spec.split(/[\s<>=|~^]+/u))
     if (bound.includes("+") && !semverValid(bound)) return;
   try {
-    return new SemVerRange(spec, { includePrerelease: true });
+    // Parsing the whole union would silently drop an empty interval.
+    return spec
+      .split("||")
+      .map((part) => new SemVerRange(part, { includePrerelease: true }));
   } catch {
     return;
   }
@@ -952,26 +955,29 @@ function githubRange(
   };
 
   if (ecosystem === "npm") {
-    const current = semverParse(version);
-    const parsed = githubNpmRange(range);
-    if (!current || !parsed) return;
-    if (parsed.test(current)) return checkFix(true);
+    const current = semverValid(version);
+    const intervals = githubNpmIntervals(range);
+    if (!current || !intervals) return;
+    if (intervals.some((interval) => interval.test(current)))
+      return checkFix(true);
 
     // A release below all alternatives is unaffected. Above an interval,
     // it may be in the gap before the first fix.
     let pastEnd = false;
-    for (const set of parsed.set) {
-      // Check the exact version or strictest lower bound for conflicts.
-      let start;
-      for (const bound of set) {
-        if (bound.operator.startsWith("<")) continue;
-        if (!start || start.test(bound.semver)) start = bound;
-        if (!bound.operator) break;
+    for (const interval of intervals) {
+      // Test the first possible release. Strict bounds can leave no version
+      // between them, e.g. >1.2.0 and <1.2.1-0 when prereleases count.
+      let first = "0.0.0-0";
+      for (const bound of interval.set[0]!) {
+        if (bound.operator.startsWith("<") || bound.test(first)) continue;
+        first = bound.semver.version;
+        if (bound.operator === ">")
+          first = bound.semver.prerelease.length
+            ? `${first}.0`
+            : semverInc(first, "prepatch")!;
       }
-      if (start && set.some((b) => !start.intersects(b, parsed.options)))
-        return;
-      if (!start || start.test(current) || current.compare(start.semver) > 0)
-        pastEnd = true;
+      if (!interval.test(first)) return;
+      pastEnd ||= semverCompare(current, first) > 0;
     }
     return pastEnd ? checkFix(false) : false;
   }
