@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { hash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { prepareScanLeads } from "../src/scan-leads.js";
@@ -142,6 +143,27 @@ test("a Flawfinder report that links to the CWE taxonomy supplies its inline res
   await expect(read({ taxonomies, results })).rejects.toThrow("self-contained");
 });
 
+test("a report saved by Windows PowerShell reaches the reviewer as UTF-8", async () => {
+  await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
+  const file = join(tmp.path, "alerts.sarif");
+  const tool = { driver: { name: "example" } };
+  const results = [{ ruleId: "active", message: { text: "café" } }];
+  const input =
+    JSON.stringify({ version: "2.1.0", runs: [{ tool, results }] }) + "\r\n";
+  const little = Buffer.from("\uFEFF" + input, "utf16le");
+  for (const bytes of [little, Buffer.from(little).swap16()]) {
+    await writeFile(file, bytes);
+    const leads = await prepareScanLeads({ leadSources: [file] }, tmp.path);
+    const digest = hash("sha256", bytes);
+    expect(leads!.recipe.leadsSha256).toBe(digest);
+    expect(leads!.supplied.get(digest)!.content).toBe(input);
+  }
+  await writeFile(file, little.subarray(0, -1));
+  await expect(
+    prepareScanLeads({ leadSources: [file] }, tmp.path),
+  ).rejects.toThrow("Invalid SARIF 2.1.0 leads file");
+});
+
 test("a link from another run preserves result positions without exposing suppressed alerts", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
   const file = join(tmp.path, "linked.sarif");
@@ -170,9 +192,9 @@ test("a link from another run preserves result positions without exposing suppre
   const leads = (await prepareScanLeads({ leadSources: [file] }, tmp.path))!;
   const [report] = leads.supplied.values();
   expect(leads.preview.leadSources[0]!.alerts).toBe(2);
-  const staged = JSON.parse(report!.content.toString());
+  const staged = JSON.parse(report!.content);
   expect(staged.runs[0].results[1].ruleId).toBe("active");
-  expect(report!.content.toString()).not.toContain("suppressed");
+  expect(report!.content).not.toContain("suppressed");
   expect(report!.runs[0]![0]).toBeUndefined();
   expect(report!.runs[0]![1]).toMatchObject({ ruleId: "active", result: 1 });
 });

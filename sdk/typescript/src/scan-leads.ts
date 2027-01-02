@@ -22,6 +22,7 @@ import {
 import {
   acceptedSarifSuppression,
   array,
+  decodeScannerReport,
   optionalArray,
   record,
   requiredText,
@@ -52,7 +53,7 @@ export async function readScanLeadInputs(
 ) {
   const sources = new Set(resolveLeadSources(leadSources, process.cwd()));
   const inputs: LeadSourcePreview[] = [];
-  const supplied = new Map<string, LeadReport & { content: Buffer }>();
+  const supplied = new Map<string, LeadReport & { content: string }>();
   for (const source of sources) {
     if (source === "dependencies") {
       inputs.push({ source });
@@ -171,7 +172,7 @@ async function dependencyReport(options: DependencyResolution) {
     properties: { ...properties, epss: scores?.[ruleId] },
   }));
   return {
-    content: Buffer.from(JSON.stringify(dependencySarif(results))),
+    content: JSON.stringify(dependencySarif(results)),
     runs: [
       alerts.map(({ ruleId, properties, versions, ids, copies }, result) => ({
         ruleId,
@@ -218,7 +219,7 @@ function inputDigest(inputs: LeadSourcePreview[]) {
 // Keep complete runs together. Rules, artifacts and flow locations are referenced by index.
 function activeReport(bytes: Buffer) {
   try {
-    const input = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const input = decodeScannerReport(bytes);
     const report = record(JSON.parse(input), "SARIF report");
     if (report["version"] !== "2.1.0")
       throw new Error("Expected version 2.1.0.");
@@ -261,11 +262,8 @@ function activeReport(bytes: Buffer) {
       runs.push(ids);
       if (inactive) run["results"] = active;
     }
-    return {
-      alerts,
-      runs,
-      content: inactive ? Buffer.from(JSON.stringify(report)) : bytes,
-    };
+    const content = inactive ? JSON.stringify(report) : input;
+    return { alerts, runs, content };
   } catch (cause) {
     throw new ConfigurationError(
       `Invalid SARIF 2.1.0 leads file: ${errorMessage(cause)}`,
