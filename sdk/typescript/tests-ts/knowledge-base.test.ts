@@ -13,7 +13,7 @@ import * as filesystem from "node:fs/promises";
 import * as os from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { strToU8, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 import { ConfigurationError } from "../src/errors.js";
 import {
   prepareKnowledgeBase,
@@ -548,110 +548,131 @@ test.each([
   expect(await documents(path)).toEqual([expected]);
 });
 
-test("extracts visible DOCX notes and ignores unusable optional note parts", async () => {
-  const ns =
-    'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+const wordNamespace =
+  'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+function withNotes(body: string, footnotes: string, endnotes?: string) {
+  return zipSync({
+    "word/document.xml": strToU8(
+      `<w:document ${wordNamespace}><w:body>${body}</w:body></w:document>`,
+    ),
+    "word/footnotes.xml": strToU8(
+      `<w:footnotes ${wordNamespace}>${footnotes}</w:footnotes>`,
+    ),
+    ...(endnotes === undefined
+      ? {}
+      : {
+          "word/endnotes.xml": strToU8(
+            `<w:endnotes ${wordNamespace}>${endnotes}</w:endnotes>`,
+          ),
+        }),
+  });
+}
+
+test("extracts visible DOCX notes once, skipping separators and orphan notes", async () => {
   const body =
-    `<w:document ${ns}><w:body><w:p><w:r><w:t>Body text.</w:t>` +
-    `<w:footnoteReference w:id="1"/></w:r><w:r><w:endnoteReference w:id="2"/></w:r></w:p>` +
-    `<w:del><w:r><w:footnoteReference w:id="3"/></w:r></w:del>` +
-    `<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:endnoteReference w:id="4"/></w:r></w:p>` +
-    `</w:body></w:document>`;
+    '<w:p><w:r><w:t>Body text.</w:t><w:footnoteReference w:id="1"/><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/>' +
+    '<w:footnoteReference w:id="-1"/><w:footnoteReference w:id="0"/><w:footnoteReference w:id="5"/></w:r></w:p>' +
+    '<w:del><w:r><w:footnoteReference w:id="3"/></w:r></w:del>' +
+    '<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:endnoteReference w:id="4"/></w:r></w:p>';
   const footnotes =
-    `<w:footnotes ${ns}>` +
-    `<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>Separator.</w:t></w:r></w:p></w:footnote>` +
-    `<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:t>Continuation.</w:t></w:r></w:p></w:footnote>` +
-    `<w:footnote w:type="continuationNotice" w:id="5"><w:p><w:r><w:t>Notice.</w:t></w:r></w:p></w:footnote>` +
-    `<w:footnote w:type="normal" w:id="1"><w:p><w:r><w:t>Footnote one.</w:t></w:r></w:p></w:footnote>` +
-    `<w:footnote w:type="normal" w:id="3"><w:p><w:r><w:t>Deleted note.</w:t></w:r></w:p></w:footnote>` +
-    `<w:footnote w:type="normal" w:id="6"><w:p><w:r><w:t>Orphan note.</w:t></w:r></w:p></w:footnote>` +
-    `</w:footnotes>`;
+    '<w:footnote w:type="separator" w:id="-1"><w:p>Separator.</w:p></w:footnote>' +
+    '<w:footnote w:type="continuationSeparator" w:id="0"><w:p>Continuation.</w:p></w:footnote>' +
+    '<w:footnote w:type="continuationNotice" w:id="5"><w:p>Notice.</w:p></w:footnote>' +
+    '<w:footnote w:type="normal" w:id="1"><w:p><w:r><w:t>Footnote one.</w:t></w:r></w:p></w:footnote>' +
+    '<w:footnote w:id="3"><w:p>Deleted note.</w:p></w:footnote>' +
+    '<w:footnote w:id="6"><w:p>Orphan note.</w:p></w:footnote>';
   const endnotes =
-    `<w:endnotes ${ns}>` +
-    `<w:endnote w:id="2"><w:p><w:r><w:t>Endnote two.</w:t></w:r></w:p></w:endnote>` +
-    `<w:endnote w:id="4"><w:p><w:r><w:t>Hidden note.</w:t></w:r></w:p></w:endnote>` +
-    `</w:endnotes>`;
-  const archive = (notes: string, includeEndnotes = false) =>
-    zipSync(
-      {
-        "word/document.xml": strToU8(body),
-        "word/footnotes.xml": strToU8(notes),
-        ...(includeEndnotes ? { "word/endnotes.xml": strToU8(endnotes) } : {}),
-      },
-      { level: 0 },
-    );
-  const path = join(await temporaryDirectory(), "notes.docx");
-  await writeFile(path, archive(footnotes, true));
+    '<w:endnote w:id="2"><w:p>Endnote two.</w:p></w:endnote>' +
+    '<w:endnote w:id="4"><w:p>Hidden note.</w:p></w:endnote>';
+  const path = await document(
+    "notes.docx",
+    withNotes(body, footnotes, endnotes),
+  );
   expect(await documents(path)).toEqual([
     "Body text.\n\nFootnote one.\n\nEndnote two.",
   ]);
+});
 
-  const variants: Uint8Array[] = [archive("not XML")];
-  const badCrc = Buffer.from(archive(footnotes));
-  // Replace one character inside the note part without updating its CRC.
-  const badCrcIndex = badCrc.indexOf(Buffer.from("Footnote one."));
-  badCrc[badCrcIndex + 1] = "0".charCodeAt(0);
-  variants.push(badCrc);
-  const oversized = Buffer.from(
-    zipSync({
-      "word/document.xml": strToU8(body),
-      "word/footnotes.xml": strToU8(footnotes),
-    }),
+test("a damaged or duplicate note part leaves other DOCX text intact", async () => {
+  const body =
+    '<w:p><w:r><w:t>Body</w:t><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/></w:r></w:p>';
+  const foot = '<w:footnote w:id="1"><w:p>Foot</w:p></w:footnote>';
+  const end = '<w:endnote w:id="2"><w:p>End</w:p></w:endnote>';
+  const path = await document("notes.docx", withNotes(body, "<broken>", end));
+  expect(await documents(path)).toEqual(["Body\n\nEnd"]);
+  const archive = Buffer.from(withNotes(body, foot, end));
+  const name = "word/footnotes.xml";
+  const central = archive.lastIndexOf(name) - 46;
+  for (const [offset, value] of [
+    [16, 0],
+    [24, 25 * 1024 * 1024 + 1],
+  ] as const) {
+    const modified = Buffer.from(archive);
+    modified.writeUInt32LE(value, central + offset);
+    await writeFile(path, modified);
+    expect(await documents(path)).toEqual(["Body\n\nEnd"]);
+  }
+  const alias = "word/footnote2.xml";
+  const duplicate = Buffer.from(
+    zipSync({ ...unzipSync(archive), [alias]: strToU8("other") }),
   );
-  const central = oversized.readUInt32LE(oversized.length - 22 + 16);
-  const name = Buffer.from("word/footnotes.xml");
-  let at = oversized.indexOf(name);
-  while (at >= 0) {
-    // Local header size is 8 bytes before the name; central directory is 22.
-    oversized.writeUInt32LE(
-      25 * 1024 * 1024 + 1,
-      at > central ? at - 22 : at - 8,
-    );
-    at = oversized.indexOf(name, at + 1);
-  }
-  variants.push(oversized);
-  for (const variant of variants) {
-    await writeFile(path, variant);
-    expect(await documents(path)).toEqual(["Body text.\n\n"]);
-  }
+  for (const offset of [duplicate.indexOf(alias), duplicate.lastIndexOf(alias)])
+    duplicate.write(name, offset);
+  await writeFile(path, duplicate);
+  expect(await documents(path)).toEqual(["Body\n\nEnd"]);
+});
 
-  const extraBody =
-    `<w:document ${ns}><w:body><w:p><w:r><w:t>Body.</w:t>` +
-    `<w:footnoteReference w:id="1"/><w:footnoteReference w:id="9"/></w:r></w:p>` +
-    `<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>` +
-    `<w:r><w:instrText> NOTE </w:instrText></w:r>` +
-    `<w:r><w:footnoteReference w:id="7"/></w:r>` +
-    `<w:r><w:fldChar w:fldCharType="separate"/></w:r>` +
-    `<w:r><w:t>Result</w:t></w:r>` +
-    `<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>` +
-    `<w:tbl><w:tr><w:trPr><w:del/></w:trPr><w:tc><w:p><w:r>` +
-    `<w:footnoteReference w:id="8"/></w:r></w:p></w:tc></w:tr></w:tbl>` +
-    `</w:body></w:document>`;
-  const notes =
-    `<w:footnotes ${ns}><w:r><w:t>Loose.</w:t></w:r>` +
-    `<w:footnote w:id="1"><w:p><w:r><w:t>Foot.</w:t>` +
-    `<w:endnoteReference w:id="2"/></w:r></w:p></w:footnote>` +
-    `<w:footnote w:type="normal" w:id="9"><w:p><w:r><w:t>Second foot.</w:t></w:r></w:p></w:footnote>` +
-    `<w:footnote w:id="7"><w:p><w:r><w:t>Field note.</w:t></w:r></w:p></w:footnote>` +
-    `<w:footnote w:id="8"><w:p><w:r><w:t>Deleted row note.</w:t></w:r></w:p></w:footnote>` +
-    `</w:footnotes>`;
-  const ends = `<w:endnotes ${ns}><w:endnote w:id="2"><w:p><w:r><w:t>End via footnote.</w:t></w:r></w:p></w:endnote></w:endnotes>`;
-  const extraArchive = (footnotes: string) =>
-    zipSync(
-      {
-        "word/document.xml": strToU8(extraBody),
-        "word/footnotes.xml": strToU8(footnotes),
-        "word/endnotes.xml": strToU8(ends),
-      },
-      { level: 0 },
-    );
-  await writeFile(path, extraArchive(notes));
+test("only a successfully parsed DOCX footnote can reference an endnote", async () => {
+  const body =
+    '<w:p><w:r><w:t>Body.</w:t><w:footnoteReference w:id="1"/><w:footnoteReference w:id="9"/></w:r></w:p>' +
+    '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:instrText> NOTE </w:instrText><w:footnoteReference w:id="7"/>' +
+    '<w:fldChar w:fldCharType="separate"/><w:t>Result</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>' +
+    '<w:tbl><w:tr><w:trPr><w:del/></w:trPr><w:tc><w:p><w:r><w:footnoteReference w:id="8"/></w:r></w:p></w:tc></w:tr></w:tbl>';
+  const footnotes =
+    "<w:r><w:t>Loose.</w:t></w:r>" +
+    '<w:footnote w:id="1"><w:p><w:r><w:t>Foot.</w:t><w:endnoteReference w:id="2"/></w:r></w:p></w:footnote>' +
+    '<w:footnote w:type="normal" w:id="9"><w:p>Second foot.</w:p></w:footnote>' +
+    '<w:footnote w:id="7"><w:p>Field note.</w:p></w:footnote>' +
+    '<w:footnote w:id="8"><w:p>Deleted row note.</w:p></w:footnote>';
+  const endnotes =
+    '<w:endnote w:id="2"><w:p>End via footnote.</w:p></w:endnote>';
+  const path = await document(
+    "extra.docx",
+    withNotes(body, footnotes, endnotes),
+  );
   expect(await documents(path)).toEqual([
     "Body.\nResult\n\nFoot.\n\nSecond foot.\n\nEnd via footnote.",
   ]);
-  // A rejected footnote part must not pull in its referenced endnote.
-  await writeFile(path, extraArchive(notes + "<broken>"));
+  await writeFile(path, withNotes(body, footnotes + "<broken>", endnotes));
   expect(await documents(path)).toEqual(["Body.\nResult\n\n"]);
+});
+
+test("discards DOCX note references with an outer field instruction", async () => {
+  const body =
+    '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="begin"/>' +
+    '<w:fldChar w:fldCharType="separate"/><w:footnoteReference w:id="1"/><w:fldChar w:fldCharType="end"/>' +
+    '<w:fldChar w:fldCharType="separate"/><w:t>Body</w:t><w:footnoteReference w:id="2"/><w:fldChar w:fldCharType="end"/></w:r></w:p>';
+  const footnotes =
+    '<w:footnote w:id="1"><w:p>Instruction</w:p></w:footnote>' +
+    '<w:footnote w:id="2"><w:p>Result</w:p></w:footnote>';
+  const path = await document("fields.docx", withNotes(body, footnotes));
+  expect(await documents(path)).toEqual(["Body\n\nResult"]);
+});
+
+test("only matching DOCX notes can contribute text and references", async () => {
+  const body =
+    '<w:p><w:r><w:t>Body</w:t><w:footnoteReference w:id="001"/><w:endnoteReference w:id="2"/></w:r></w:p>';
+  const footnotes =
+    '<w:endnoteReference w:id="3"/><w:endnote w:id="2"><w:p>Wrong part</w:p></w:endnote>' +
+    '<w:footnote w:id="1"><w:p>Foot</w:p></w:footnote>';
+  const endnotes =
+    '<w:endnote w:id="2"><w:p>End</w:p></w:endnote>' +
+    '<w:endnote w:id="3"><w:p>Loose</w:p></w:endnote>';
+  const path = await document(
+    "notes.docx",
+    withNotes(body, footnotes, endnotes),
+  );
+  expect(await documents(path)).toEqual(["Body\n\nFoot\n\nEnd"]);
 });
 
 test("rejects inconsistent DOCX sizes and truncated central directories", async () => {

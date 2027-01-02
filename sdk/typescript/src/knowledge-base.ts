@@ -396,69 +396,22 @@ async function extractDocx(
   bytes: Buffer,
   signal?: AbortSignal,
 ): Promise<string> {
-  try {
-    const document = await readDocxPart(bytes, "word/document.xml", signal);
+  type Note = "footnote" | "endnote";
+  async function read(notes?: { kind: Note; ids: ReadonlySet<string> }) {
+    const partName = notes ? `word/${notes.kind}s.xml` : "word/document.xml";
+    const document = await readDocxPart(bytes, partName, signal);
     signal?.throwIfAborted();
-    const references = {
-      footnotes: new Set<string>(),
-      endnotes: new Set<string>(),
-    };
-    const text = parseDocxXml(path, document, undefined, references);
-    if (!references.footnotes.size && !references.endnotes.size) return text;
-    const extras: string[] = [];
-    for (const part of ["word/footnotes.xml", "word/endnotes.xml"] as const) {
-      const accepted = {
-        footnotes: new Set<string>(),
-        endnotes: new Set<string>(),
-      };
-      try {
-        const notes = await readDocxPart(bytes, part, signal);
-        signal?.throwIfAborted();
-        const content = parseDocxXml(
-          path,
-          notes,
-          part,
-          references,
-          accepted,
-        ).trim();
-        for (const id of accepted.footnotes) references.footnotes.add(id);
-        for (const id of accepted.endnotes) references.endnotes.add(id);
-        if (content) extras.push(content);
-      } catch (error) {
-        signal?.throwIfAborted();
-      }
-    }
-    return extras.length ? text.trimEnd() + "\n\n" + extras.join("\n\n") : text;
-  } catch (error) {
-    signal?.throwIfAborted();
-    throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
-      cause: error,
-    });
-  }
-}
-
-function parseDocxXml(
-  path: string,
-  document: Buffer,
-  notesPart?: string,
-  references: {
-    footnotes: Set<string>;
-    endnotes: Set<string>;
-  } = {
-    footnotes: new Set<string>(),
-    endnotes: new Set<string>(),
-  },
-  accepted: {
-    footnotes: Set<string>;
-    endnotes: Set<string>;
-  } = references,
-): string {
-  try {
     const xml = decodeText(path, document, xmlEncoding(document));
-    // A text box starts a story. Field markers cannot cross story boundaries.
+    const references = {
+      footnote: new Set<string>(),
+      endnote: new Set<string>(),
+    };
+    // Text boxes and notes start separate stories. A nested field result
+    // inside an instruction is still part of that instruction.
     const scopes: (
-      { story: string[] } | { literal: string[]; result?: string[] }
-    )[] = [{ story: [] }];
+      | { story: string[]; visible: boolean }
+      | { literal: string[]; result?: string[]; visible: boolean }
+    )[] = [{ story: [], visible: true }];
     const parser = new SaxesParser();
     const positions = new Set(["align", "posOffset"]);
     const drawingLayout = new Map([
@@ -476,11 +429,6 @@ function parseDocxXml(
       "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
       "http://purl.oclc.org/ooxml/wordprocessingml/main",
     ]);
-    const separatorTypes = new Set([
-      "separator",
-      "continuationSeparator",
-      "continuationNotice",
-    ]);
     // Saxes namespace mode walks all ancestor tags per name. Index declarations
     // by prefix and decode once so deeply nested document XML stays linear.
     const declarations = new Map<string, string[]>();
@@ -497,9 +445,7 @@ function parseDocxXml(
       ignored?: boolean;
       layout: boolean;
     }[] = [];
-    let documentElement = false;
     let instructionText = false;
-    let noteDepth = 0;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
     const local = (name: string) => name.slice(name.lastIndexOf(":") + 1);
@@ -517,10 +463,16 @@ function parseDocxXml(
       }
       return decodeXml(fallback ?? "");
     };
+    // IDs are decimal integers. Compare without rounding large values.
+    const noteId = (attributes: Record<string, string>) => {
+      const id = wordAttribute(attributes, "id", true).trim();
+      return /^[+-]?\d+$/u.test(id)
+        ? id.replace(/^(?:\+|(-))?0*(?=\d)/u, "$1")
+        : "";
+    };
     const isEnabled = (value: string) =>
       !["0", "false", "off"].includes(value.trim());
     const append = (value: string) => {
-      if (notesPart !== undefined && noteDepth === 0) return;
       const scope = scopes.at(-1)!;
       if ("story" in scope) scope.story.push(value);
       else if (scope.result) scope.result.push(value);
@@ -546,6 +498,11 @@ function parseDocxXml(
       const uri = namespace(name);
       const wordName = wordNamespaces.has(uri) ? localName : undefined;
       const parent = elements.at(-1);
+      if (
+        !parent &&
+        (notes ? wordName !== notes.kind + "s" : localName !== "document")
+      )
+        throw new Error(`Malformed ${partName}.`);
       const paragraph = elements.at(-3);
       // A deletion in paragraph mark properties joins this paragraph to the next.
       if (
@@ -555,8 +512,23 @@ function parseDocxXml(
         paragraph?.wordName === "p"
       )
         paragraph.deletedBreak = true;
+      const row = elements.at(-2);
+      if (
+        wordName === "del" &&
+        parent?.wordName === "trPr" &&
+        row?.wordName === "tr"
+      )
+        row.deletedRow = true;
+      // A note part contributes only matching, referenced, normal notes.
+      const note = notes && elements.length === 1;
       const ignored =
         parent?.ignored ||
+        (note &&
+          (wordName !== notes.kind ||
+            !notes.ids.has(noteId(attributes)) ||
+            !["", "normal"].includes(
+              wordAttribute(attributes, "type", true),
+            ))) ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
         localName === "tabs" ||
         localName === "del" ||
@@ -565,34 +537,14 @@ function parseDocxXml(
         localName === "moveFrom" ||
         (localName === "sdtContent" && placeholders.at(-1)) ||
         // A hidden text box belongs to a separate field scope.
-        (parent?.hidden && localName === "txbxContent") ||
-        // Only notes referenced from visible body text carry document prose.
-        (notesPart !== undefined &&
-          (localName === "footnote" || localName === "endnote") &&
-          (!references[localName === "footnote" ? "footnotes" : "endnotes"].has(
-            wordAttribute(attributes, "id", true),
-          ) ||
-            separatorTypes.has(wordAttribute(attributes, "type", true))));
+        (parent?.hidden && localName === "txbxContent");
       elements.push({
         wordName,
         ignored,
         hidden: parent?.hidden,
+        deletedRow: parent?.deletedRow,
         layout: drawingLayout.get(uri)?.has(localName) ?? false,
       });
-      // w:trPr/w:del marks the enclosing row as deleted in the body.
-      const row = elements.at(-3);
-      if (
-        wordName === "del" &&
-        parent?.wordName === "trPr" &&
-        row?.wordName === "tr"
-      )
-        row.deletedRow = true;
-      if (
-        notesPart !== undefined &&
-        (wordName === "footnote" || wordName === "endnote") &&
-        !ignored
-      )
-        noteDepth++;
       // Hidden wrappers can contain field markers that delimit visible results.
       if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
       if (localName === "sdt") placeholders.push(false);
@@ -607,16 +559,23 @@ function parseDocxXml(
         run?.wordName === "r"
       )
         run.hidden = isEnabled(wordAttribute(attributes, "val", true));
-      if (localName === "txbxContent") scopes.push({ story: [] });
+      const scope = scopes.at(-1)!;
+      const visible = scope.visible && ("story" in scope || !!scope.result);
+      if (localName === "txbxContent" || note)
+        scopes.push({ story: [], visible });
       else if (
-        localName === (notesPart ? basename(notesPart, ".xml") : "document")
-      )
-        documentElement = true;
-      else if (localName === "instrText") instructionText = true;
+        wordName === "footnoteReference" ||
+        wordName === "endnoteReference"
+      ) {
+        const id = noteId(attributes);
+        if (visible && !parent?.deletedRow && id)
+          references[
+            wordName === "footnoteReference" ? "footnote" : "endnote"
+          ].add(id);
+      } else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
-        const scope = scopes.at(-1)!;
-        if (type === "begin") scopes.push({ literal: [] });
+        if (type === "begin") scopes.push({ literal: [], visible });
         else if ("story" in scope) return;
         else if (type === "separate") scope.result ??= [];
         else if (type === "end") {
@@ -626,20 +585,6 @@ function parseDocxXml(
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tab" || localName === "ptab") append("\t");
       else if (localName === "noBreakHyphen") append("-");
-      const captured = notesPart === undefined ? references : accepted;
-      if (wordName === "footnoteReference" || wordName === "endnoteReference") {
-        const scope = scopes.at(-1)!;
-        if (
-          ("story" in scope || scope.result !== undefined) &&
-          !elements.some(
-            (element) =>
-              element.hidden || element.ignored || element.deletedRow,
-          )
-        )
-          captured[
-            wordName === "footnoteReference" ? "footnotes" : "endnotes"
-          ].add(wordAttribute(attributes, "id", true));
-      }
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
       const element = elements.pop();
@@ -649,25 +594,14 @@ function parseDocxXml(
         bindings.pop();
         if (!bindings.length) declarations.delete(key);
       }
-      const closingNote =
-        notesPart !== undefined &&
-        (element?.wordName === "footnote" || element?.wordName === "endnote") &&
-        !element.ignored;
-      if (element?.ignored || element?.hidden) {
-        if (closingNote) noteDepth--;
-        return;
-      }
+      if (element?.ignored || element?.hidden) return;
       const localName = local(name);
       if (localName === "sdt") placeholders.pop();
-      if (localName === "txbxContent") append(finishStory());
+      if (notes && elements.length === 1) append(finishStory() + "\n");
+      else if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
-      if (
-        !isSelfClosing &&
-        (localName === "p" || closingNote) &&
-        !element?.deletedBreak
-      )
+      if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
         append("\n");
-      if (closingNote) noteDepth--;
     });
     // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
@@ -677,7 +611,7 @@ function parseDocxXml(
         element.layout ||
         element.ignored ||
         element.hidden ||
-        (notesPart !== undefined && noteDepth === 0)
+        (notes && elements.length === 1)
       )
         return;
       // Pretty-printing between runs must not split words or add blank lines.
@@ -697,10 +631,33 @@ function parseDocxXml(
     // Keep the existing entity decoder's handling of unusable references.
     // CDATA is literal text, so only undo this escaping in its handler.
     parser.write(xml.replaceAll("&", "&amp;")).close();
-    if (!documentElement) throw new Error("Malformed DOCX XML part.");
-    return finishStory();
+    return { text: finishStory(), ...references };
+  }
+
+  try {
+    const body = await read();
+    const extras: string[] = [];
+    for (const kind of ["footnote", "endnote"] as const) {
+      if (!body[kind].size) continue;
+      try {
+        const part = await read({ kind, ids: body[kind] });
+        if (kind === "footnote")
+          for (const id of part.endnote) body.endnote.add(id);
+        const text = part.text.trim();
+        if (text) extras.push(text);
+      } catch {
+        // A damaged optional part must not discard the body or mask cancellation.
+        signal?.throwIfAborted();
+      }
+    }
+    return extras.length
+      ? [body.text.trimEnd(), ...extras].join("\n\n")
+      : body.text;
   } catch (error) {
-    throw new Error(`Cannot parse DOCX XML part: ${path}`, { cause: error });
+    signal?.throwIfAborted();
+    throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {
+      cause: error,
+    });
   }
 }
 
