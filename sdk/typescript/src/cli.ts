@@ -8433,19 +8433,16 @@ export async function main(
               dependencies.runWorkbench(args, undefined, undefined, {
                 protectedRoots,
               });
-            let scanId = options.scan;
-            if (!scanId || scanId === "latest") {
-              scanId = await latestCompletedScanId(
-                { currentDirectory: () => currentDirectory, runWorkbench },
-                "worktree",
-                "No completed scans found for the current repository.",
-              );
-            }
-            source = await resolveSavedArtifact(
-              scanId,
-              options.artifact,
-              runWorkbench,
-            );
+            const { scan = "latest", artifact } = options;
+            const scanId =
+              scan === "latest"
+                ? await latestCompletedScanId(
+                    { currentDirectory: () => currentDirectory, runWorkbench },
+                    "worktree",
+                    "No completed scans found for the current repository.",
+                  )
+                : scan;
+            source = await resolveSavedArtifact(scanId, artifact, runWorkbench);
           }
           const destination =
             options.output ?? ARTIFACT_EXPORT_FILENAMES[format];

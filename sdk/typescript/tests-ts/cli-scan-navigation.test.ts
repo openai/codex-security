@@ -14,7 +14,7 @@ import {
   mustNotInitializeCodex,
 } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
-import { createCliTest, failingOutput } from "./support/cli-run.js";
+import { failingOutput } from "./support/cli-run.js";
 import { throwing } from "./support/errors.js";
 import { writeJsonLines } from "./support/json.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -98,7 +98,6 @@ describe("scan navigation", () => {
   ])(
     "%s refuses to fall back to a scan from a sibling worktree",
     async (command) => {
-      const cli = createCliTest(main);
       const requests: string[][] = [];
       const deps = dependencies({
         onWorkbench: (args) => {
@@ -106,11 +105,11 @@ describe("scan navigation", () => {
           return { scans: [{ scanId: latestId, inCurrentWorktree: false }] };
         },
       });
-      expect(await cli.runCli(command.split(" "), deps)).toBe(2);
-      expect(cli.stdout.text()).toBe("");
+      const cli = await expectCliExit(2, command.split(" "), deps);
+      expect(cli.stdout).toBe("");
       expect(requests.map(([name]) => name)).toEqual(["list-scans"]);
       expect(requests[0]).toContain("--prefer-worktree");
-      expect(cli.stderr.text()).toContain(`--scan ${latestId}`);
+      expect(cli.stderr).toContain(`--scan ${latestId}`);
     },
   );
 
