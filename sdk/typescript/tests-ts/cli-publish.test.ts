@@ -876,7 +876,8 @@ describe("publish scan", () => {
             {
               scanId: "stale",
               scanDir: second,
-              targetSummary: "stale",
+              targetPath: join(root, "stale"),
+              targetSummary: " stale ",
               progress: complete,
             },
           ],

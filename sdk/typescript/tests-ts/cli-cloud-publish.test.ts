@@ -411,10 +411,9 @@ describe("publish scan to Cloud", () => {
         });
         expect(choices.map(({ value }) => String(value))).toEqual(ids);
         for (const [i, choice] of choices.entries()) {
-          expect(choice.label).toContain(
-            `project · ${scans[i]!.targetSummary}`,
-          );
-          expect(choice.label).not.toContain(scans[i]!.scanDir);
+          const { targetSummary, scanDir } = scans[i]!;
+          expect(choice.label).toContain(`project · ${targetSummary}`);
+          expect(choice.label).not.toContain(scanDir);
         }
         return choices.slice(1).map(({ value }) => value);
       },

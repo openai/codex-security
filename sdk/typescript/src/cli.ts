@@ -5329,8 +5329,7 @@ export async function main(
               errorOutput.isTTY === true &&
               supportsColor(dependencies.environment);
             const rows = scans.map(({ scan, scanId, scanDir }) => {
-              const targetSummary = scan["targetSummary"];
-              const targetPath = scan["targetPath"];
+              const { targetSummary, targetPath } = scan;
               const summary = isNonEmptyString(targetSummary)
                 ? publicationLabel(targetSummary).trim()
                 : "";
@@ -5338,6 +5337,7 @@ export async function main(
                 ? publicationLabel(basename(targetPath)).trim()
                 : "";
               const repository = folder || summary || "unknown repository";
+              const change = summary === repository ? "" : summary;
               const timestamp = [
                 scan["completedAt"],
                 scan["startedAt"],
@@ -5350,11 +5350,8 @@ export async function main(
                   : "unknown findings";
               return {
                 repository,
-                summary,
-                target:
-                  summary && summary !== repository
-                    ? `${repository} · ${summary}`
-                    : repository,
+                change,
+                target: change ? `${repository} · ${change}` : repository,
                 findings,
                 age: publicationScanAge(timestamp ?? "unknown date", now),
                 shortId: `...${publicationLabel(scanId).slice(-6)}`,
@@ -5405,38 +5402,26 @@ export async function main(
               ].join("  ");
             const header = cells("REPOSITORY", "FINDINGS", "AGE", "SCAN ID");
             const choices = rows.map((row) => {
+              const { target, findings, age, shortId } = row;
               // Keep the commit visible even if the folder fills the column.
-              const continuation =
-                row.target !== row.repository &&
-                stringWidth(row.target) > repositoryWidth
-                  ? fitLine(row.summary, width)
-                  : "";
-              const fitted = fitLine(
-                continuation ? row.repository : row.target,
-                repositoryWidth,
-              );
-              const repository = emphasizeRepository
+              const inline = stringWidth(target) <= repositoryWidth;
+              const fitted = inline
+                ? target
+                : fitLine(row.repository, repositoryWidth);
+              const detail = inline ? "" : fitLine(row.change, width);
+              const name = emphasizeRepository
                 ? `\u001B[1m${fitted}\u001B[22m`
                 : fitted;
-              const label = cells(
-                repository,
-                row.findings,
-                row.age,
-                row.shortId,
-              );
-
               return {
-                searchText: row.target,
+                searchText: target,
                 label: [
-                  label,
-                  stacked ? fitLine(row.findings + " · " + row.age, width) : "",
-                  continuation,
+                  cells(name, findings, age, shortId),
+                  stacked && fitLine(`${findings} · ${age}`, width),
+                  detail,
                 ]
                   .filter(Boolean)
                   .join("\n  "),
-                short: [repository, continuation, row.shortId]
-                  .filter(Boolean)
-                  .join(" · "),
+                short: [name, detail, shortId].filter(Boolean).join(" · "),
                 value: row.scanId,
               };
             });
