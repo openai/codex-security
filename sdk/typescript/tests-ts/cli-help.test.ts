@@ -182,9 +182,14 @@ describe("CLI help", () => {
     "%s advertises hosted mode without entering the protocol",
     async (command) => {
       const text = await help([command, "--host", "--help"]);
-      expect(option(text, "--host")).toContain("JSON-RPC stdin/stdout");
-      expect(option(text, "--host")).toContain("use alone");
-      if (command !== "scan") {
+      const host = option(text, "--host");
+      expect(host).toContain("JSON-RPC stdin/stdout");
+      expect(host).toContain("use alone");
+      if (command === "scan") {
+        expect(host).toContain("Standard (v2)");
+        expect(host).toContain("Deep (v3)");
+        expect(host).toContain("--diff REF");
+      } else {
         expect(option(text, "--verification-mode")).toContain("static");
         expect(option(text, "--verification-mode")).toContain("standard");
         const schema = JSON.parse(await help([command, "--schema", "--json"]));
