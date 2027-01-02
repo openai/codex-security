@@ -396,7 +396,8 @@ function docxNoteParts(xml: string, directory: string) {
       parts.has(kind) ||
       (attributes["TargetMode"]?.value ?? "Internal") !== "Internal" ||
       !target ||
-      /[\\:?#\s]|\/\/|[./]$/u.test(target) ||
+      // Only a colon before the first slash can introduce a URI scheme.
+      /^[^/]*:|[\\?#\s]|\/\/|[./]$/u.test(target) ||
       /%(?:00|2e|2f|5c)|%(?![\da-f]{2})/iu.test(target)
     ) {
       parts.set(kind, undefined);

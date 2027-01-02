@@ -610,12 +610,15 @@ test("follows only the DOCX note parts linked to the document", async () => {
   parts["notes/live.xml"] = strToU8(
     `<w:footnotes ${wordNamespace}><w:footnote w:id="1"><w:p>Current</w:p></w:footnote></w:footnotes>`,
   );
+  parts["word/urn:guide.xml"] = parts["notes/live.xml"]!;
   const path = join(await temporaryDirectory(), "linked.docx");
   const live = "Body\n\nCurrent\n\nEnd";
   const onlyEnd = "Body\n\nEnd";
   for (const [child, expected] of [
     [noteLink.replace("footnotes.xml", "../notes/live.xml"), live],
     [noteLink.replace("footnotes.xml", "/NOTES/Live.XML"), live],
+    [noteLink.replace("footnotes.xml", "./urn:guide.xml"), live],
+    [noteLink.replace("footnotes.xml", "urn:guide.xml"), onlyEnd],
     ["", onlyEnd],
     [noteLink.replace("footnotes.xml", "missing.xml"), onlyEnd],
     [noteLink.replace("footnotes.xml", "../../notes/live.xml"), onlyEnd],
