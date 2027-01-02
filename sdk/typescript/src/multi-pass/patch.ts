@@ -1,6 +1,7 @@
-import { lstat } from "node:fs/promises";
+import { lstat, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import { VERSION } from "../version.js";
 import { notify } from "../value.js";
 import { sha256Text } from "../contract-values.js";
@@ -28,17 +29,24 @@ import {
   requireOutputOutsideRepositories,
   requirePrivateOutputDirectory,
 } from "../runtime.js";
+import { readRegularInputFile } from "../prompt-files.js";
+import { writeAtomicJson } from "../publication-state.js";
 import { nullIfMissingFile, trustedGitCommand } from "../targets.js";
 
-export interface MultiPassPatchInput {
-  repository: string;
+export interface MultiPassPatchInput extends PatchSettings {
   snapshotObjects?: string;
-  autocrlf?: string;
   commit: string;
   submodules: SubmoduleSnapshot;
-  finding: string;
+  index: number;
   onProgress?: (event: MultiPassProgress) => void;
   onCheckpoint?: (path: string) => void;
+}
+
+interface PatchSettings {
+  repository: string;
+  runtimeDigest: string;
+  findings: string[];
+  autocrlf?: string;
   candidates?: number;
   allowNoPatch?: boolean;
   maxRounds?: number;
@@ -275,6 +283,19 @@ export async function patchHost(
       prepareOutputDir(undefined, "patch", tmpdir(), (path) =>
         requireOutputOutsideRepositories(roots, path, "temporary"),
       ),
+    async checkpointDirectory(fingerprint: string) {
+      const state = codexSecurityStateDirectory(environment);
+      outside(await canonicalConfigPath(state));
+      const checkpoint = await prepareScanRegistrationOutput(
+        join(state, "multi-pass-patch", fingerprint),
+        "patch",
+        tmpdir(),
+        outside,
+        true,
+      );
+      requirePrivateOutputDirectory(await lstat(checkpoint), checkpoint);
+      return checkpoint;
+    },
   };
 }
 
@@ -328,26 +349,18 @@ export async function withFinalPatch<T>(
 /** Run one pinned finding. Only terminal acceptance authorizes application. */
 export async function runMultiPassWorker(
   input: MultiPassPatchInput,
-  runtimeDigest: string,
   environment: NodeJS.ProcessEnv,
-  run: RunPatchTurn,
+  run?: RunPatchTurn,
 ): Promise<MultiPassPatchResult> {
-  const { signal, repository } = input;
+  const { signal, repository, commit, submodules, autocrlf } = input;
   signal.throwIfAborted();
   const host = await patchHost(repository, environment, signal);
-  const { outside } = host;
-  const state = codexSecurityStateDirectory(environment);
-  outside(await canonicalConfigPath(state));
-  const {
-    commit,
-    finding,
-    candidates,
-    allowNoPatch = false,
-    maxRounds = flow.maxRounds,
-    snapshotObjects,
-    submodules,
-    autocrlf,
-  } = input;
+  const finding = input.findings[input.index]!;
+  const policy = {
+    candidates: input.candidates,
+    allowNoPatch: input.allowNoPatch ?? false,
+    maxRounds: input.maxRounds ?? flow.maxRounds,
+  };
   const fingerprint = canonicalDigest({
     version: VERSION,
     repository,
@@ -355,20 +368,11 @@ export async function runMultiPassWorker(
     submodules: submodules.fingerprint,
     autocrlf,
     finding,
-    runtimeDigest,
-    candidates,
-    allowNoPatch,
-    maxRounds,
+    runtimeDigest: input.runtimeDigest,
+    ...policy,
     flow,
   });
-  const checkpoint = await prepareScanRegistrationOutput(
-    join(state, "multi-pass-patch", fingerprint),
-    "patch",
-    tmpdir(),
-    outside,
-    true,
-  );
-  requirePrivateOutputDirectory(await lstat(checkpoint), checkpoint);
+  const checkpoint = await host.checkpointDirectory(fingerprint);
   notify(() => input.onCheckpoint?.(checkpoint));
   const release = await acquireSqliteExecutionLock(
     join(checkpoint, "lock.sqlite3"),
@@ -376,12 +380,20 @@ export async function runMultiPassWorker(
   );
   let root: string | undefined;
   try {
+    const controller = {
+      checkpoint,
+      fingerprint,
+      ...policy,
+      signal,
+      onProgress: input.onProgress,
+    };
+    if (!run) return await runController(controller, undefined);
     root = await host.openRoot();
     const workspace = {
       repository,
       commit,
       root,
-      snapshotObjects,
+      snapshotObjects: input.snapshotObjects,
       submodules,
       autocrlf,
       git: host.git,
@@ -389,19 +401,86 @@ export async function runMultiPassWorker(
       signal,
     };
     return await runController(
-      {
-        checkpoint,
-        fingerprint,
-        candidates,
-        allowNoPatch,
-        maxRounds,
-        signal,
-        onProgress: input.onProgress,
-      },
+      controller,
       createBackend(workspace, finding, run),
     );
   } finally {
     release();
     if (root) await cleanupSdkDirectory(root);
   }
+}
+
+// Keep only the pins needed to find the original decisions. The worker
+// checkpoints own the reviewed patches and validate them again on resume.
+const savedBatch = z.object({
+  tree: z.string(),
+  submodules: z.string(),
+  commits: z.array(z.string()),
+});
+
+export async function openPatchBatch(
+  input: PatchSettings,
+  environment: NodeJS.ProcessEnv,
+  git: PatchGit,
+  worktree: PatchGit,
+  snapshot: () => Promise<string>,
+) {
+  const { signal, ...settings } = input;
+  const { repository } = settings;
+  const host = await patchHost(repository, environment, signal);
+  const parent = await git(["rev-parse", "--revs-only", "HEAD"]);
+  const directory = await host.checkpointDirectory(
+    canonicalDigest({ ...settings, version: VERSION, parent, flow }),
+  );
+  const path = join(directory, "batch.json");
+  let commits: string[] = [];
+  const results: Awaited<ReturnType<typeof applyMultiPassWinner>>[] = [];
+  const batch = {
+    results,
+    pin: (commit: string) => commits.push(commit),
+    save: (tree: string, submodules: string) =>
+      writeAtomicJson(path, { tree, submodules, commits }),
+    finish: () => rm(path, { force: true }),
+  };
+
+  const text = await readRegularInputFile(path, null).catch(nullIfMissingFile);
+  if (text === null) return batch;
+  const saved = savedBatch.parse(JSON.parse(text));
+  if (saved.tree !== (await snapshot())) return batch;
+  const submodules = await snapshotSubmodules(
+    repository,
+    await git(["ls-tree", "-r", "-z", saved.tree]),
+    signal,
+  );
+  if (saved.submodules !== submodules.fingerprint) return batch;
+
+  // Rebuild the temporary trees in the private index, leaving local edits
+  // and staging alone. Each recovered tree must match its worker's pin.
+  commits = saved.commits;
+  let after = saved.tree;
+  await worktree(["read-tree", after]);
+  for (let i = commits.length - 1; i >= 0; i--) {
+    const commit = commits[i]!;
+    const result = await runMultiPassWorker(
+      { ...input, commit, submodules, index: i },
+      environment,
+    );
+    if (result.status === "accepted") {
+      await worktree(
+        ["apply", "--reverse", "--cached", "--whitespace=nowarn", "-"],
+        result.candidate.output.patch,
+      );
+    }
+    const before = await worktree(["write-tree"]);
+    if ((await pinTree(git, before, parent)) !== commit)
+      throw new CodexSecurityError(
+        "Saved batch differs from the reviewed tree.",
+      );
+    results[i] =
+      result.status === "accepted"
+        ? { ...result, before, after, submodules }
+        : result;
+    after = before;
+  }
+  return batch;
 }

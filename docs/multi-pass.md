@@ -71,10 +71,13 @@ resume.
 The CLI shows the score and the judge’s full feedback in the terminal and
 any draft PR or merge request.
 Use `--json` for each patch’s `score`, `feedback`, checks and limitations.
-Repeat the command with the same checkout and options to resume. A missing
-tree check resumes at the judge, reusing completed reviews. Submodule edits
-start a new checkpoint. Keep checkpoints private because they contain source
-and reviews.
+Repeat the command with the same checkout and options to resume. For a
+stopped local batch, leave the applied patches in place and keep `HEAD`
+unchanged. The CLI checks the saved decisions and continues with the next
+finding. With `--create-pr`, undo the applied patches first so the CLI can
+reapply them from the original checkpoints. A missing tree check resumes at
+the judge, reusing completed reviews. Submodule edits start a new checkpoint.
+Keep checkpoints private because they contain source and reviews.
 
 For each finding, the CLI creates at most one checkout per initial candidate
 across all rounds. It exports the diff directly from each solver's checkout

@@ -13783,8 +13783,12 @@ async function runMultiPassPatches(
       "Multi-pass patch requires the root of a Git working tree.",
     );
 
-  const { applyMultiPassWinner, runMultiPassWorker, withFinalPatch } =
-    await import("./multi-pass/patch.js");
+  const {
+    applyMultiPassWinner,
+    openPatchBatch,
+    runMultiPassWorker,
+    withFinalPatch,
+  } = await import("./multi-pass/patch.js");
   const { digest, runTurn, verifyFinal } = await prepareMultiPassRuntime(
     options,
     repository,
@@ -13847,6 +13851,32 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
+  const worker = {
+    repository,
+    signal,
+    candidates,
+    allowNoPatch: options.allowNoPatch,
+    maxRounds,
+    autocrlf,
+    runtimeDigest: digest,
+    findings: findings.map((finding) => {
+      const issue =
+        typeof finding === "string" ? finding : JSON.stringify(finding);
+      return hasValidationAssessment(finding)
+        ? issue
+        : STANDALONE_REMEDIATION_EVIDENCE + "\n\n" + issue;
+    }),
+  };
+  const batch =
+    snapshot && !publication
+      ? await withPatchIndex(
+          repository,
+          local,
+          (git, worktree) =>
+            openPatchBatch(worker, environment, git, worktree, snapshot),
+          privateGit,
+        )
+      : undefined;
   const descriptions = [];
   let files: string[] = [];
   let finalSubmodules: MultiPassPatchInput["submodules"] | undefined;
@@ -13855,8 +13885,6 @@ async function runMultiPassPatches(
   let rejected = 0;
   for (const [i, finding] of findings.entries()) {
     signal.throwIfAborted();
-    const issue =
-      typeof finding === "string" ? finding : JSON.stringify(finding);
     const id =
       typeof finding === "string" ? {} : { occurrenceId: finding.occurrenceId };
     const progress = findingProgress(
@@ -13878,34 +13906,28 @@ async function runMultiPassPatches(
           publication.parent,
           signal,
         );
+      batch?.pin(commit);
       const result = await runMultiPassWorker(
         {
-          repository,
-          signal,
+          ...worker,
           commit,
           submodules,
-          candidates,
-          allowNoPatch: options.allowNoPatch,
-          maxRounds,
           snapshotObjects: snapshots.directory,
-          autocrlf,
-          finding: hasValidationAssessment(finding)
-            ? issue
-            : STANDALONE_REMEDIATION_EVIDENCE + "\n\n" + issue,
+          index: i,
           onCheckpoint: (path) => progress.note(`  Checkpoint ${path}`),
           onProgress: (event) => progress.repair(event),
         },
-        digest,
         environment,
         runTurn,
       );
       await target?.check();
       return result;
     };
-    let result: Awaited<ReturnType<typeof applyMultiPassWinner>>;
+    const saved = batch?.results[i];
+    let result = saved;
     let changed: string[] = [];
     try {
-      result = await withPatchIndex(
+      result ??= await withPatchIndex(
         repository,
         local,
         (git, worktree) =>
@@ -13925,6 +13947,8 @@ async function runMultiPassPatches(
         privateGit,
       );
       if (result.status === "accepted") {
+        if (!saved)
+          await batch?.save(result.after, result.submodules.fingerprint);
         changed = await patchTreePaths(
           repository,
           local,
@@ -14004,6 +14028,8 @@ async function runMultiPassPatches(
     base === head ||
     publication?.hasChanges === false
   ) {
+    // A run with no accepted patches may be on a different local tree.
+    if (base) await batch?.finish();
     Object.assign(output, { applied: false, filesChanged: 0, files: [] });
     throw new PatchCommandError(
       "NO_PATCH_APPLIED",
@@ -14063,6 +14089,7 @@ async function runMultiPassPatches(
             patches[index]!.finalVerification = verification;
             if (verification.status !== "fixed") {
               const message = `Final verification for ${id}: ${verification.status}. Local edits were kept for review.`;
+              await batch?.finish();
               if (verification.status === "still_vulnerable")
                 throw new PatchCommandError("PATCH_FAILED", message);
               throw new CodexSecurityError(message);
@@ -14110,6 +14137,8 @@ async function runMultiPassPatches(
     );
     if (pullRequest) output["pullRequest"] = pullRequest;
   }
+  // Only a stopped batch continues. This one has its result.
+  await batch?.finish();
   if (rejected)
     throw new PatchCommandError(
       "PATCH_FAILED",

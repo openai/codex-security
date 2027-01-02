@@ -819,6 +819,133 @@ function savedScan(root: string, count: number) {
   };
 }
 
+async function stoppedBatch(
+  status: Parameters<typeof reportVerification>[1] = "fixed",
+  flags: string[] = [],
+) {
+  const f = await fixture();
+  let stop = true;
+  const run = (
+    git: TestDependencies["runRepositoryCommand"] = runRepositoryCommand,
+  ) => {
+    f.turns.length = 0;
+    return f.cli(["--scan", "example", ...flags], {
+      ...savedScan(f.repository, 3),
+      runRepositoryCommand: git,
+      async runCodex(args, output) {
+        const { prompt } = output!.appServer!;
+        if (output!.command === "verify-fix") {
+          const id = prompt.includes("occ_0") ? "occ_0" : "occ_1";
+          return reportVerification(output!, status, id);
+        }
+        const [id] = /(?<=Sealed evidence )\d/u.exec(prompt)!;
+        if (stop && id === "2") throw new Error("Usage limit reached.");
+        // Like a real solver, leave code alone that is already fixed.
+        f.script.apply = async (directory) => {
+          const path = join(directory, "value");
+          const text = await readFile(path, "utf8");
+          const fix = `fix ${id}\n`;
+          if (!text.includes(fix)) await writeFile(path, text + fix);
+        };
+        return f.codex(args, output);
+      },
+    });
+  };
+  const stopped = await run();
+  stop = false;
+  expect(stopped.exitCode, stopped.stderr).toBe(2);
+  expect(stopped.result.patches).toHaveLength(2);
+  return { ...f, run };
+}
+
+test("a retry that applies nothing on another tree keeps the stopped batch", async () => {
+  const flags = ["--allow-no-patch", "--candidates", "1", "--max-rounds", "1"];
+  const f = await stoppedBatch("fixed", flags);
+  const notes = join(f.repository, "notes");
+  await writeFile(notes, "other work");
+  f.script.confirmExistingFix = false;
+  const rejected = await f.cli(["--scan", "example", ...flags], {
+    ...savedScan(f.repository, 3),
+    runCodex: existingFixRun(f.codex),
+  });
+  expect(rejected.result.error.code).toBe("NO_PATCH_APPLIED");
+  await rm(notes);
+  const retry = await f.run();
+  expect(retry.exitCode, retry.stderr).toBe(0);
+  expect(f.turns).toHaveLength(7);
+});
+
+test("a stopped batch keeps the last applied patch when listing its files fails", async () => {
+  const f = await stoppedBatch();
+  const failed = await f.run(async (...args) => {
+    if (f.turns.length && args[1].includes("--name-only"))
+      throw new Error("Could not list files.");
+    return runRepositoryCommand(...args);
+  });
+  expect(failed.stderr).toContain("Could not list files.");
+  expect(await readFile(join(f.repository, "value"), "utf8")).toEndWith(
+    "fix 2\n",
+  );
+  const retry = await f.run();
+  expect(retry.exitCode, retry.stderr).toBe(0);
+  expect(retry.result.patches).toHaveLength(3);
+  expect(f.turns).toHaveLength(2);
+});
+
+test("a stopped batch rechecks the saved decision before continuing", async () => {
+  const f = await stoppedBatch();
+  const dir = join(f.environment.CODEX_SECURITY_STATE_DIR, "multi-pass-patch");
+  for (const entry of await readdir(dir)) {
+    const path = join(dir, entry, "state.json");
+    if (!existsSync(path)) continue;
+    const state = JSON.parse(await readFile(path, "utf8"));
+    if (state.status === "accepted")
+      await writeFile(
+        path,
+        JSON.stringify({ ...state, accepted_patch_id: null }),
+      );
+  }
+  const retry = await f.run();
+  expect(retry.exitCode).toBe(2);
+  expect(retry.stderr).toContain("differs from the reviewed candidate");
+  expect(f.turns).toHaveLength(0);
+  expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
+    "base\nfix 0\nfix 1\n",
+  );
+});
+
+test.each([
+  ["fixed", 0, 2],
+  ["still_vulnerable", 1, 1],
+  ["inconclusive", 2, 1],
+] as const)(
+  "a stopped batch keeps its applied patches until the final check says %s",
+  async (status, exitCode, checks) => {
+    const f = await stoppedBatch(status);
+    const notes = join(f.repository, "notes");
+    const { run } = f;
+
+    // After another edit, the batch starts again.
+    await writeFile(notes, "local edit\n");
+    expect((await run()).result.patches).toEqual([]);
+    await rm(notes);
+
+    const resumed = await run();
+    expect(resumed.exitCode, resumed.stderr).toBe(exitCode);
+    // A solver, three reviews and a judge for the third finding, then the
+    // final checks.
+    expect(f.turns).toHaveLength(5 + checks);
+    expect(resumed.result.patches).toHaveLength(3);
+    expect(resumed.result).toMatchObject({ applied: true, files: ["value"] });
+    expect(await readFile(join(f.repository, "value"), "utf8")).toBe(
+      "base\nfix 0\nfix 1\nfix 2\n",
+    );
+
+    // So does a finished batch.
+    expect((await run()).result.patches).toEqual([]);
+  },
+);
+
 test("a pre-existing edit omitted from publication can invalidate even one accepted fix", async () => {
   const f = await fixture();
   const root = f.repository;
