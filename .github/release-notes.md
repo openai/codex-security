@@ -1,74 +1,48 @@
-<!-- release-version: 0.1.25 -->
+<!-- release-version: 0.17.0 -->
+
+<!-- release-section: highlights:start -->
 
 ## Highlights
 
-- Preserve confirmed finding identities across scans and comparisons, and show
-  related findings with their reasons while keeping distinct findings separate.
-  Large comparisons now use bounded batches without truncating finding text;
-  inputs that cannot fit leave matching explicitly incomplete.
-- Improve deduplication with separate screening and pair reviews, validated
-  pair assignments, and groups that respect explicit `DISTINCT` decisions.
-  Invalid submissions receive one corrective turn; blocked reviews fail without
-  recording a verdict. `DeduplicationReviewError` exposes structured, sanitized
-  failure details. The SDK also adds `deduplicateScanDirectory` for complete,
-  sealed scans outside local history.
-- Generate synthetic Standard scan results with `scan --mock` or the SDK's
-  `mock: true`, without authentication or model calls. Mock results support
-  normal reports, exports, history, and reruns. See
-  [mock scans](https://github.com/openai/codex-security/blob/npm-v0.1.25/sdk/typescript/README.md#generate-mock-scan-results).
-- Increase a running scan's total budget from the interactive dashboard when
-  usage reaches 80% of its limit, or use the SDK's `onBudgetApproaching`
-  callback. The existing limit remains enforced until an increase is saved.
-  See [scan cost limits](https://github.com/openai/codex-security/blob/npm-v0.1.25/sdk/typescript/README.md#progress-and-cost).
-- Recognize existing Codex authentication in CLI and SDK login status. SDK
-  scans, comparisons, and deduplication reviews now honor native command-auth
-  providers, including renewable tokens.
-- Configure the findings service's full embeddings endpoint with
-  `CODEX_SECURITY_EMBEDDINGS_URL`. The new `@openai/codex-security/server`
-  exports support embedding credentials supplied by a callback before each
-  HTTP batch. See
-  [embeddings and storage](https://github.com/openai/codex-security/blob/npm-v0.1.25/sdk/typescript/README.md#embeddings-and-storage).
-- Include PowerShell module (`.psm1`) and data (`.psd1`) files in scan
-  inventories, and recognize BOM-marked UTF-16 source files as text.
-- Preserve scoped scan and component-plan inventories after directory renames
-  that change only letter casing on case-insensitive filesystems.
-- Support long Codex executable paths on Windows, including nested Deep Scan
-  workers, and retry credential snapshots for another `Get-Acl` path-not-found
-  race when a descendant disappears during inspection.
-- Honor case-insensitive Windows environment variable names during finding
-  deduplication, so configured API credentials and private configuration paths
-  are used consistently.
-- Stream tracked binary diffs when hashing repository snapshots, reducing
-  memory use while preserving the existing digest format.
-- Include complete OCI metadata in container image labels and multiarchitecture
-  annotations, with documentation pinned to the source commit and image
-  verification commands in the release workflow summary. See
-  [container metadata and verification](https://github.com/openai/codex-security/blob/npm-v0.1.25/docker/README.md#image-metadata-and-verification).
+`cs patch --mode multi-pass` now applies the best reviewed patch even if every candidate scores below 7/10. The CLI shows the score and the judge’s full feedback in the terminal and in draft pull or merge requests. The [multi-pass skill](https://github.com/openai/codex-security/blob/npm-v0.17.0/docs/multi-pass.md#propose-a-patch-in-the-plugin) returns the reviewed diff and leaves your checkout unchanged.
+
+- **Saved findings.** Run `cs findings show OCCURRENCE_ID` in a terminal to preview the validation method, outcome, evidence and limitations. Check the scan report for the full details.
+- **Dependency investigations.** Validation instructions now tell agents to follow multiline imports and distinguish runtime aliases from type-only imports. Resuming an investigation preserves pending service lookups and the project each file belongs to.
+- **Finding evidence.** Standard and Deep scans now ask reviewers to trace distinct inputs to the same operation, verify each claimed effect and flag unresolved parser behavior in the report. A grouped finding should explain how each input reaches the reported effect.
+- **Scan scope and recovery.** New local scans recognize exclusions when the same file has a different spelling on disk. Deep Scan respects Git ignore rules in selected directories and preserves worker errors during recovery. Stopped scans retain findings with non-Latin identifiers.
+- **Progress and cost.** Worker events count once as saved logs catch up. Component costs use recorded usage, and token totals too large to report accurately are omitted.
+
+<details>
+<summary>How version checks changed for NuGet, RubyGems and Packagist</summary>
+
+`cs validate` now uses each ecosystem’s version rules to check OSV advisory ranges and lists of affected releases.
+
+**Before and after.** In this example, the OSV advisory saved in `run.sqlite` covers every release of `NuGet:Example.Codec` before `6.0.0`. The command is unchanged.
+
+```sh
+echo '{"package":"NuGet:Example.Codec","version":"6.0.0-rc.1"}' |
+  cs validate session is-version-affected --state run.sqlite --json-stdin
+```
+
+| Version checked | `affected` in 0.16.0  | `affected` in 0.17.0 |
+| --------------- | --------------------- | -------------------- |
+| `6.0.0-rc.1`    | `null` (inconclusive) | `true`               |
+| `6.0.0`         | `null` (inconclusive) | `false`              |
+
+To assess exposure, verify which build ran and whether your application can reach the vulnerable code.
+
+</details>
+
+<!-- release-section: highlights:end -->
+
+<!-- release-section: upgrades:start -->
 
 ## Upgrade notes
 
-- Mock mode is opt-in and saves clearly marked synthetic findings in local
-  history; use a separate `CODEX_SECURITY_STATE_DIR` for disposable test data.
-  It supports Standard scans only and does not audit the repository.
-- Interactive budget increases are unavailable in CI, JSON/JSONL, headless,
-  and verbose modes. Existing cost limits continue to apply in those modes.
-- The embeddings URL defaults to the existing OpenAI endpoint. A configured
-  endpoint receives finding inputs and the bearer credential and must support
-  the OpenAI embeddings format. Embeddings credentials remain separate from
-  Codex ChatGPT sign-in.
-- Local history applies an automatic database index migration. Completed scan
-  artifacts remain unchanged.
-- Source builds now use repository-pinned pnpm 11.19.0, including MCP app
-  dependencies, whose configuration requires a seven-day minimum release age.
-  From the repository root, run
-  `pnpm --dir plugins/codex-security/mcp-app install --frozen-lockfile`.
-  See
-  [running without Docker](https://github.com/openai/codex-security/blob/npm-v0.1.25/sdk/typescript/README.md#running-without-docker).
-- Container publication remains separate from npm publication. Existing stable
-  container tags are not updated in place.
+**Breaking change for multi-pass automation.** In 0.16.0, the CLI withheld patches below 7/10. In 0.17.0, `accepted` can include a lower score. If your workflow depends on the old threshold, run [multi-pass patching](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/cli.md#choose-a-patch-mode) in a clean, disposable checkout with `--json` and omit `--create-pr`. Check each accepted patch’s `score` and `feedback` before keeping or publishing the edits. To review a diff before applying it, use the plugin skill or the [resumable workflow](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/hosted-remediation.md#resumable-patches).
 
-Build and CI updates also improve package verification, portable Python checks,
-Windows fixtures, and test scheduling. Documentation clarifies portable
-environment-variable guidance and safe examples.
+- **Validation in CI.** Package reports distinguish a `blocked` investigation from `pending` checks that never started. Treat both as unresolved. The blocked advisory shows the reason and, when available, the affected scope and evidence.
+- **Automated patches.** `cs patch --create-pr` stops before pushing if GitHub or GitLab returns incomplete review data or a full page of 100 results without a match for the source project and commit. Inspect the branch’s open pull or merge requests before publishing the saved commit manually.
+- **GitHub Enterprise Server.** If you use `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN` for [draft patch reviews](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/cli.md#create-or-resume-a-draft-pull-request), set `GH_HOST` to the push host and HTTPS port or use a host-qualified `GH_REPO`.
 
-The categorized list below contains the individual changes.
+<!-- release-section: upgrades:end -->

@@ -1,0 +1,269 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Codex Security triage-finding v0 result",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "repository",
+    "findings"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "triage-finding/v0"
+    },
+    "repository": {
+      "type": "object",
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "$ref": "#/definitions/nonblank"
+        },
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "triage_item_id",
+          "input_id",
+          "source_type",
+          "title",
+          "normalized_input",
+          "verdict",
+          "confidence",
+          "affected_locations",
+          "reachable_path",
+          "boundary_assessment",
+          "exploitability_stack_rank",
+          "evidence",
+          "counterevidence",
+          "proof_gaps",
+          "recommended_next_step",
+          "fix_finding_handoff"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "triage_item_id": {
+            "$ref": "#/definitions/nonblank"
+          },
+          "input_id": {
+            "$ref": "#/definitions/nonblank"
+          },
+          "source_type": {
+            "enum": [
+              "sarif",
+              "cve",
+              "advisory",
+              "scanner_ticket",
+              "bug_bounty",
+              "codex_security_finding",
+              "freeform",
+              "unknown"
+            ]
+          },
+          "title": {
+            "$ref": "#/definitions/nonblank"
+          },
+          "normalized_input": {
+            "type": "object",
+            "required": [
+              "vulnerable_component",
+              "claimed_source",
+              "claimed_sink",
+              "claimed_control",
+              "affected_version_or_path",
+              "preconditions",
+              "impact",
+              "references"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "vulnerable_component": {
+                "$ref": "#/definitions/nonblank"
+              },
+              "claimed_source": {
+                "$ref": "#/definitions/nonblank"
+              },
+              "claimed_sink": {
+                "$ref": "#/definitions/nonblank"
+              },
+              "claimed_control": {
+                "$ref": "#/definitions/nonblank"
+              },
+              "affected_version_or_path": {
+                "$ref": "#/definitions/nonblank"
+              },
+              "preconditions": {
+                "$ref": "#/definitions/textList"
+              },
+              "impact": {
+                "$ref": "#/definitions/nonblank"
+              },
+              "references": {
+                "$ref": "#/definitions/textList"
+              }
+            }
+          },
+          "verdict": {
+            "enum": [
+              "confirmed",
+              "not_actionable",
+              "needs_review"
+            ]
+          },
+          "confidence": {
+            "enum": [
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "affected_locations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "label",
+                "path",
+                "lines",
+                "detail"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "label": {
+                  "$ref": "#/definitions/nonblank"
+                },
+                "path": {
+                  "$ref": "#/definitions/nonblank"
+                },
+                "lines": {
+                  "$ref": "#/definitions/nonblank"
+                },
+                "detail": {
+                  "$ref": "#/definitions/nonblank"
+                }
+              }
+            }
+          },
+          "reachable_path": {
+            "$ref": "#/definitions/textList"
+          },
+          "boundary_assessment": {
+            "type": "object",
+            "required": [
+              "product_surface",
+              "source_trust",
+              "boundary_crossed",
+              "policy_basis"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "product_surface": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "source_trust": {
+                "enum": [
+                  "untrusted",
+                  "trusted_operator",
+                  "trusted_developer_config",
+                  "local_only",
+                  "unknown"
+                ]
+              },
+              "boundary_crossed": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "policy_basis": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          },
+          "exploitability_stack_rank": {
+            "type": "object",
+            "required": [
+              "rank_queue",
+              "rank",
+              "rationale",
+              "drivers"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "rank_queue": {
+                "enum": [
+                  "confirmed",
+                  "needs_review",
+                  null
+                ]
+              },
+              "rank": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              },
+              "rationale": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "drivers": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "\\S"
+                }
+              }
+            }
+          },
+          "evidence": {
+            "$ref": "#/definitions/textList"
+          },
+          "counterevidence": {
+            "$ref": "#/definitions/textList"
+          },
+          "proof_gaps": {
+            "$ref": "#/definitions/textList"
+          },
+          "recommended_next_step": {
+            "$ref": "#/definitions/nonblank"
+          },
+          "fix_finding_handoff": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "nonblank": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "textList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/nonblank"
+      }
+    }
+  }
+}

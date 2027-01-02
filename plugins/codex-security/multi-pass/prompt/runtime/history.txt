@@ -1,0 +1,6 @@
+Read every completed round in shared_history. For a parallel round, read each
+identified patch, its reviews and rating, including unselected candidates.
+Read large files in pieces. If a tool response is truncated, retrieve the
+omitted pieces before drawing conclusions. The selected_patch_id field
+identifies the selected patch. Keep history read-only. Apply a finding to
+another candidate only when the affected code and behavior remain present.

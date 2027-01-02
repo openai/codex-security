@@ -1,184 +1,159 @@
-import { PassThrough } from "node:stream";
-import { describe, expect, test } from "bun:test";
-import { main } from "../src/cli.js";
+import { describe, expect, test, mock } from "bun:test";
+import { ScanInterruptedError } from "../src/errors.js";
 import {
   FakeSignals,
-  capture,
   dependencies,
-  fakePreflight,
   fakeResult,
+  fakeSecurity,
 } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 
 describe("CLI signals", () => {
-  test("maps Ctrl-C and SIGTERM to conventional exits and preserves partial output", async () => {
+  test("maps Ctrl-C and SIGTERM to conventional exits and preserves the output location", async () => {
     for (const [signal, expectedExit, phrase] of [
       ["SIGINT", 130, "Scan canceled by Ctrl-C."],
       ["SIGTERM", 143, "Scan terminated by SIGTERM."],
     ] as const) {
-      const stdout = capture();
-      const stderr = capture();
       const signals = new FakeSignals();
-      let interrupted = false;
-      const exit = await main(
+      const onInterrupt = mock();
+      const { stdout, stderr } = await expectCliExit(
+        expectedExit,
         ["scan", "."],
-        stdout.stream,
-        stderr.stream,
         dependencies({
           signals,
           onRun: () => signals.emit(signal),
-          onInterrupt: () => {
-            interrupted = true;
-          },
+          onInterrupt,
         }),
       );
-      expect(exit).toBe(expectedExit);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(phrase);
-      expect(stderr.text()).toContain("Partial output was kept at /tmp/scan.");
-      expect(interrupted).toBe(true);
+      expect(stdout).toBe("");
+      expect(stderr).toContain(phrase);
+      expect(stderr).toContain("Output directory: /tmp/scan");
+      expect(onInterrupt).toHaveBeenCalled();
       expect(signals.listeners.get(signal)?.size).toBe(0);
     }
   });
 
   test("cancels runtime preparation when a signal arrives", async () => {
-    const stdout = capture();
-    const stderr = capture();
     const signals = new FakeSignals();
     const deps = dependencies({ signals });
-    deps.createSecurity = () => ({
-      run: async (_repository, options) => {
+    deps.createSecurity = () =>
+      fakeSecurity(async (_repository, options) => {
         signals.emit("SIGINT");
         const signal = (options as { signal?: AbortSignal }).signal;
         expect(signal?.aborted).toBe(true);
         throw new DOMException("aborted", "AbortError");
-      },
-      close: async () => {},
-      preflight: async () => fakePreflight(),
-    });
-    expect(await main(["scan", "."], stdout.stream, stderr.stream, deps)).toBe(
+      });
+    const { stdout, stderr } = await expectCliExit(130, ["scan", "."], deps);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Scan canceled by Ctrl-C.");
+    expect(stderr).not.toMatch(/output directory|partial output/i);
+  });
+
+  test("uses the SDK output directory when archive registration is interrupted", async () => {
+    const scanDir = "/tmp/pending-registration";
+    const signals = new FakeSignals();
+    const deps = dependencies({ signals });
+    deps.createSecurity = () =>
+      fakeSecurity(async () => {
+        signals.emit("SIGINT");
+        throw new ScanInterruptedError("Scan interrupted", scanDir);
+      });
+    const { stdout, stderr } = await expectCliExit(
       130,
+      [
+        "scan",
+        ".",
+        "--archive-existing",
+        "--output-dir",
+        "pending-registration",
+      ],
+      deps,
     );
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Scan canceled by Ctrl-C.");
-    expect(stderr.text()).toContain("No partial output was kept.");
+    expect(stdout).toBe("");
+    expect(stderr).toContain(`Output directory: ${scanDir}`);
+    expect(stderr).not.toContain("scans show");
+  });
+
+  test("retains completed scan output when SIGTERM interrupts validation", async () => {
+    const signals = new FakeSignals();
+    const result = fakeResult();
+    const { stdout, stderr } = await expectCliExit(
+      143,
+      ["scan", ".", "--validate"],
+      dependencies({
+        currentDirectory: process.cwd(),
+        result,
+        signals,
+        onWorkbench: () => {
+          signals.emit("SIGTERM");
+          return { scan: { targetPath: process.cwd() } };
+        },
+      }),
+    );
+    expect(stderr).toContain("Validation interrupted.");
+    expect(stdout).toContain(
+      "validation:\n  status: failed\n  findings: 0\n  exitCode: 143",
+    );
+    expect(stdout).toContain(result.scanDir);
   });
 
   test("preserves signals received during client cleanup", async () => {
-    const stdout = capture();
-    const stderr = capture();
     const signals = new FakeSignals();
-    const exit = await main(
+    const { stdout, stderr } = await expectCliExit(
+      143,
       ["scan", "."],
-      stdout.stream,
-      stderr.stream,
       dependencies({
         signals,
         onClose: () => signals.emit("SIGTERM"),
       }),
     );
-    expect(exit).toBe(143);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Scan terminated by SIGTERM.");
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Scan terminated by SIGTERM.");
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   });
 
-  test("lets a later repeated signal escape cleanup while suppressing delivery duplicates", async () => {
-    const stdout = capture();
-    const stderr = capture(true);
-    const signals = new FakeSignals();
-    const forced: string[] = [];
-    const synchronousWrites: string[] = [];
-    let now = 0;
-    const deps = dependencies({ signals });
-    deps.scanInput = Object.assign(new PassThrough(), { isTTY: true });
-    deps.now = () => now;
-    deps.writeSynchronously = (_stream, value) => synchronousWrites.push(value);
-    deps.forceExit = (signal) => forced.push(signal);
-    deps.createSecurity = () => ({
-      run: async (_repository, options) => {
-        options?.onActivity?.({
-          id: "read-1",
-          kind: "command",
-          status: "running",
-          description: "read src/index.ts",
-          paths: ["src/index.ts"],
+  test.each([
+    ["SIGINT", 500, 130, 1000],
+    ["SIGTERM", 100, 143, 0],
+  ] as const)(
+    "forces %s after %i ms and removes both listeners before exit",
+    async (last, delay, exit, start) => {
+      const signals = new FakeSignals();
+      let elapsed = 0;
+      const deps = dependencies({
+        signals,
+        onRun() {
+          signals.emit("SIGINT");
+          if (last === "SIGINT") {
+            elapsed = 499;
+            signals.emit("SIGINT");
+          }
+          elapsed = delay;
+          signals.emit(last);
+        },
+      });
+      deps.now = () => start + elapsed;
+      const writes: string[] = [];
+      deps.writeSynchronously = (_stream, value) => {
+        writes.push(value);
+        if (last === "SIGTERM") throw new Error("terminal unavailable");
+      };
+      const forced: { signal: string; elapsed: number; listeners: number }[] =
+        [];
+      deps.forceExit = (signal) =>
+        forced.push({
+          signal,
+          elapsed,
+          listeners:
+            (signals.listeners.get("SIGINT")?.size ?? 0) +
+            (signals.listeners.get("SIGTERM")?.size ?? 0),
         });
-        expect(stderr.text()).toContain("\u001B[?25l");
-        signals.emit("SIGINT");
-        signals.emit("SIGINT");
-        expect(forced).toEqual([]);
-        now = 1_000;
-        signals.emit("SIGINT");
-        return fakeResult();
-      },
-      close: async () => {},
-      preflight: async () => fakePreflight(),
-    });
-
-    expect(await main(["scan", "."], stdout.stream, stderr.stream, deps)).toBe(
-      130,
-    );
-    expect(forced).toEqual(["SIGINT"]);
-    expect(synchronousWrites).toEqual(["\u001B[?25h"]);
-    expect(stderr.text()).toContain("\u001B[?25h");
-    expect(signals.listeners.get("SIGINT")?.size).toBe(0);
-  });
-
-  test("does not debounce a different termination signal", async () => {
-    const signals = new FakeSignals();
-    const forced: string[] = [];
-    let now = 0;
-    const deps = dependencies({ signals });
-    deps.now = () => now;
-    deps.forceExit = (signal) => forced.push(signal);
-    deps.createSecurity = () => ({
-      run: async () => {
-        signals.emit("SIGINT");
-        now = 100;
-        signals.emit("SIGTERM");
-        return fakeResult();
-      },
-      close: async () => {},
-      preflight: async () => fakePreflight(),
-    });
-
-    await main(["scan", "."], capture().stream, capture().stream, deps);
-    expect(forced).toEqual(["SIGTERM"]);
-  });
-
-  test("forces exit when synchronous terminal restoration fails", async () => {
-    const signals = new FakeSignals();
-    const forced: string[] = [];
-    let now = 0;
-    let restorationAttempts = 0;
-    const deps = dependencies({ signals });
-    deps.scanInput = Object.assign(new PassThrough(), { isTTY: true });
-    deps.now = () => now;
-    deps.writeSynchronously = () => {
-      restorationAttempts += 1;
-      throw new Error("terminal unavailable");
-    };
-    deps.forceExit = (signal) => forced.push(signal);
-    deps.createSecurity = () => ({
-      run: async (_repository, options) => {
-        options?.onActivity?.({
-          id: "read-1",
-          kind: "command",
-          status: "running",
-          description: "read src/index.ts",
-          paths: ["src/index.ts"],
-        });
-        signals.emit("SIGINT");
-        now = 1_000;
-        signals.emit("SIGINT");
-        return fakeResult();
-      },
-      close: async () => {},
-      preflight: async () => fakePreflight(),
-    });
-
-    await main(["scan", "."], capture().stream, capture(true).stream, deps);
-    expect(forced).toEqual(["SIGINT"]);
-    expect(restorationAttempts).toBe(1);
-  });
+      const { stderr } = await expectCliExit(exit, ["scan", "."], deps, {
+        stderr: true,
+      });
+      expect(forced).toEqual([{ signal: last, elapsed: delay, listeners: 0 }]);
+      expect(writes).toEqual(["\u001B[?25h"]);
+      expect(stderr).toContain("\u001B[?25h");
+    },
+  );
 });

@@ -1,427 +1,239 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import { main } from "../src/cli.js";
 import {
+  type CodexSecurityConfig,
   mergedCodexConfig,
   scanModelConfiguration,
-  type ScanModelConfiguration,
 } from "../src/config.js";
-import { CodexSecurityError } from "../src/errors.js";
-import type { ScanOptions } from "../src/index.js";
-import type { CatalogModel } from "../src/model-catalog.js";
+import { AuthenticationRequiredError } from "../src/errors.js";
+import {
+  readScanModels,
+  scanModelAdvice,
+  type CatalogModel,
+} from "../src/scan-model-advice.js";
 import { capture, dependencies } from "./cli-fixtures.js";
 
-const models: CatalogModel[] = [
-  {
-    id: "scan-model-old",
-    model: "scan-model-old",
-    hidden: false,
-    upgrade: "scan-model-new",
-    defaultReasoningEffort: "high",
-    supportedReasoningEfforts: ["high", "xhigh"].map((reasoningEffort) => ({
-      reasoningEffort,
-    })),
-  },
-  {
-    id: "scan-model-new",
-    model: "scan-model-new",
-    hidden: false,
-    defaultReasoningEffort: "high",
-    supportedReasoningEfforts: ["high", "xhigh"].map((reasoningEffort) => ({
-      reasoningEffort,
-    })),
-  },
-];
-
-function captureWarnings(isTTY = false) {
-  const output = capture(isTTY);
-  const warnings: string[] = [];
+function model(
+  name: string,
+  options: Partial<CatalogModel> = {},
+): CatalogModel {
   return {
-    ...output,
-    warnings,
-    stream: {
-      ...output.stream,
-      write(value: string | Uint8Array): boolean {
-        const message = value.toString();
-        if (message.startsWith("codex-security: warning:")) {
-          warnings.push(message);
-        }
-        return output.stream.write(value);
-      },
-    },
+    id: name,
+    model: name,
+    hidden: false,
+    supportedReasoningEfforts: ["high", "xhigh"].map((reasoningEffort) => ({
+      reasoningEffort,
+    })),
+    ...options,
   };
 }
+const models = [model("scan-old", { upgrade: "scan-new" }), model("scan-new")];
 
-function runtimeWithGuidance(
-  environment: NodeJS.ProcessEnv = {},
-  callbacks: {
-    onDiscovery?: () => void;
-    onConfirmation?: () => void;
-    beforeScanStart?: () => void;
-    afterScanStart?: (options: ScanOptions) => void;
+async function run(
+  args: string[] = [],
+  options: {
+    tty?: boolean;
+    input?: boolean;
+    environment?: NodeJS.ProcessEnv;
+    confirm?: () => Promise<boolean>;
+    catalog?: () => Promise<CatalogModel[] | undefined>;
   } = {},
 ) {
+  const stderr = capture(options.tty ?? true);
+  const stdout = capture();
+  let saved: CodexSecurityConfig | undefined;
   const deps = dependencies({
-    environment,
-    activities: [
-      {
-        id: "synthetic-read",
-        kind: "command",
-        status: "running",
-        description: "Reading src/example.ts",
-        paths: ["src/example.ts"],
-      },
-    ],
+    environment: options.environment,
+    onConfig: (config) => {
+      saved = config;
+    },
   });
-  const originalCreate = deps.createSecurity;
-  let selection: ScanModelConfiguration | undefined;
-  let discoveries = 0;
-  let confirmations = 0;
-  const rawModes: boolean[] = [];
-  const input = Object.assign(new EventEmitter(), {
-    isTTY: true,
+  deps.scanInput = Object.assign(new EventEmitter(), {
+    isTTY: options.input ?? true,
     isRaw: false,
     setRawMode(value: boolean) {
-      rawModes.push(value);
       this.isRaw = value;
     },
   });
-  deps.scanInput = input;
-  deps.scanModelPrompt = {
-    isInteractive: () => true,
-    confirm: async (_question, defaultValue) => {
-      expect(defaultValue).toBe(false);
-      confirmations += 1;
-      callbacks.onConfirmation?.();
-      return true;
-    },
-  };
-  deps.createSecurity = (config, selector) => {
-    const runtime = originalCreate(config);
-    return {
-      ...runtime,
-      run: async (repository, options = {}) => {
-        if (selector !== undefined) {
-          selection = await selector(
-            scanModelConfiguration(await mergedCodexConfig(config)),
-            async () => {
-              discoveries += 1;
-              callbacks.onDiscovery?.();
-              return models;
-            },
-            options.signal ?? new AbortController().signal,
-          );
-        }
-        callbacks.beforeScanStart?.();
-        return await runtime.run(repository, {
-          ...options,
-          onScanStarted: () => {
-            options.onScanStarted?.();
-            callbacks.afterScanStart?.(options);
-          },
-        });
-      },
-    };
-  };
-  return {
+  const scanModels = mock(options.catalog ?? (async () => models));
+  const confirm = mock(async (_question: string, defaultValue?: boolean) => {
+    expect(defaultValue).toBe(false);
+    expect(stderr.text()).not.toContain("\x1b[?1049h");
+    return options.confirm ? options.confirm() : true;
+  });
+  deps.scanModels = scanModels;
+  deps.scanModelPrompt = { isInteractive: () => true, confirm };
+  const code = await main(
+    ["scan", "--model", "scan-old", "--effort", "high", ...args],
+    stdout.stream,
+    stderr.stream,
     deps,
-    input,
-    selection: () => selection,
-    discoveries: () => discoveries,
-    confirmations: () => confirmations,
-    rawModes: () => rawModes,
+  );
+  return {
+    code,
+    confirm,
+    scanModels,
+    stderr: stderr.text(),
+    stdout: stdout.text(),
+    settings: saved && scanModelConfiguration(await mergedCodexConfig(saved)),
   };
 }
 
-describe("CLI scan model guidance", () => {
-  test("applies model and effort guidance with one warning and confirmation", async () => {
-    const stderr = captureWarnings(true);
-    const stages: string[] = [];
-    const beforeDashboard = (stage: string) => {
-      stages.push(stage);
-      expect(stderr.text()).not.toContain("\u001B[?1049h");
-      expect(stderr.text()).not.toContain("\u001B[?1049l");
-      expect(runtime.rawModes()).toEqual([]);
-    };
-    const runtime = runtimeWithGuidance(
-      {},
-      {
-        onDiscovery: () => beforeDashboard("catalog"),
-        onConfirmation: () => beforeDashboard("confirmation"),
-        beforeScanStart: () => beforeDashboard("before scan start"),
-        afterScanStart: () => beforeDashboard("scan started"),
-      },
+test("offers a single default-no change before the dashboard, scoped to this command", async () => {
+  for (const accepted of [true, false]) {
+    const result = await run([], { confirm: async () => accepted });
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.scanModels).toHaveBeenCalledTimes(1);
+    expect(result.confirm).toHaveBeenCalledTimes(1);
+    expect(result.confirm.mock.calls[0]![0]).toContain("scan-new with xhigh");
+    expect(result.settings).toEqual(
+      accepted
+        ? { model: "scan-new", reasoningEffort: "xhigh" }
+        : { model: "scan-old", reasoningEffort: "high" },
     );
-    expect(
-      await main(
-        ["scan", "--model", "scan-model-old", "--effort", "high"],
-        capture().stream,
-        stderr.stream,
-        runtime.deps,
-      ),
-    ).toBe(0);
-    expect(runtime.selection()).toEqual({
-      model: "scan-model-new",
-      reasoningEffort: "xhigh",
-    });
-    expect(runtime.confirmations()).toBe(1);
-    expect(runtime.discoveries()).toBe(1);
-    expect(stderr.warnings).toHaveLength(1);
-    expect(stderr.warnings[0]).toContain("scan-model-new");
-    expect(stderr.warnings[0]).toContain("xhigh");
-    expect(stages).toEqual([
-      "catalog",
-      "confirmation",
-      "before scan start",
-      "scan started",
-    ]);
-    expect(stderr.text().split("\u001B[?1049h")).toHaveLength(2);
-    expect(stderr.text().split("\u001B[?1049l")).toHaveLength(2);
-    expect(stderr.text().indexOf(stderr.warnings[0]!)).toBeLessThan(
-      stderr.text().indexOf("\u001B[?1049h"),
-    );
-    expect(runtime.rawModes()).toEqual([true, false]);
-  });
+    expect(result.stderr.match(/available as an upgrade/g)).toHaveLength(1);
+  }
+});
 
-  test.each([
-    { name: "headless", argv: ["--headless"], tty: true, environment: {} },
-    { name: "JSON", argv: ["--json"], tty: true, environment: {} },
-    {
-      name: "JSON lines",
-      argv: ["--format", "jsonl"],
-      tty: true,
-      environment: {},
-    },
-    { name: "CI", argv: [], tty: true, environment: { CI: "true" } },
-    {
-      name: "dumb terminal",
-      argv: [],
-      tty: true,
-      environment: { TERM: "dumb" },
-    },
-    { name: "nonterminal", argv: [], tty: false, environment: {} },
-  ])(
-    "keeps selections and warns during $name scans",
-    async ({ argv, tty, environment }) => {
-      const runtime = runtimeWithGuidance(environment);
-      const stdout = capture();
-      const stderr = captureWarnings(tty);
-      expect(
-        await main(
-          ["scan", "--model", "scan-model-old", "--effort", "high", ...argv],
-          stdout.stream,
-          stderr.stream,
-          runtime.deps,
-        ),
-      ).toBe(0);
-      expect(runtime.selection()).toEqual({
-        model: "scan-model-old",
-        reasoningEffort: "high",
-      });
-      expect(runtime.confirmations()).toBe(0);
-      expect(stderr.warnings).toHaveLength(1);
-      expect(stderr.warnings[0]).toContain("scan-model-new");
-      expect(stderr.warnings[0]).toContain("xhigh");
-      expect(stdout.text()).not.toContain("codex-security: warning:");
-      expect(stderr.text()).not.toContain("\u001B");
-      expect(stderr.text()).not.toContain("\r");
-      expect(runtime.rawModes()).toEqual([]);
-    },
-  );
-
-  test("keeps model guidance noninteractive when stdin is piped", async () => {
-    const runtime = runtimeWithGuidance();
-    runtime.input.isTTY = false;
-    const stderr = captureWarnings(true);
-    expect(
-      await main(
-        ["scan", "--model", "scan-model-old", "--effort", "high"],
-        capture().stream,
-        stderr.stream,
-        runtime.deps,
-      ),
-    ).toBe(0);
-    expect(runtime.selection()).toEqual({
-      model: "scan-model-old",
+test("automation and piped terminals only warn", async () => {
+  for (const { args, options } of [
+    { args: ["--headless"] },
+    { args: ["--json"] },
+    { args: ["--format", "jsonl"] },
+    { options: { input: false } },
+    { options: { tty: false } },
+    { options: { environment: { CI: "true" } } },
+    { options: { environment: { TERM: "dumb" } } },
+  ]) {
+    const result = await run(args, options);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.confirm).not.toHaveBeenCalled();
+    expect(result.settings).toEqual({
+      model: "scan-old",
       reasoningEffort: "high",
     });
-    expect(runtime.confirmations()).toBe(0);
-    expect(stderr.warnings).toHaveLength(1);
-    expect(stderr.text()).not.toContain("\u001B");
-    expect(stderr.text()).not.toContain("\r");
-    expect(runtime.rawModes()).toEqual([]);
-  });
+    expect(result.stderr).toContain("scan-new");
+    expect(result.stdout).not.toContain("upgrade to");
+  }
+});
 
-  test("dry runs do not discover models or prompt", async () => {
-    const runtime = runtimeWithGuidance();
-    expect(
-      await main(
-        ["scan", "--dry-run", "--model", "scan-model-old", "--effort", "high"],
-        capture().stream,
-        capture(true).stream,
-        runtime.deps,
-      ),
-    ).toBe(0);
-    expect(runtime.discoveries()).toBe(0);
-    expect(runtime.confirmations()).toBe(0);
-    expect(runtime.selection()).toBeUndefined();
-  });
+test("dry runs skip catalog access and confirmation", async () => {
+  const result = await run(["--dry-run"]);
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.scanModels).not.toHaveBeenCalled();
+  expect(result.confirm).not.toHaveBeenCalled();
+});
 
-  test.each([
-    { outputArguments: ["--json"] },
-    { outputArguments: ["--format", "jsonl"] },
-  ])(
-    "reruns with %j warn without model prompts",
-    async ({ outputArguments }) => {
-      const runtime = runtimeWithGuidance();
-      const stderr = captureWarnings(true);
-      runtime.deps.runWorkbench = async () => ({
-        recipe: {
-          repository: "/synthetic/repository",
-          target: { kind: "repository", paths: [] },
-          mode: "standard",
-          config: { model: "scan-model-old", model_reasoning_effort: "high" },
-        },
-      });
-      expect(
-        await main(
-          ["scans", "rerun", "scan-original", ...outputArguments],
-          capture().stream,
-          stderr.stream,
-          runtime.deps,
-        ),
-      ).toBe(0);
-      expect(runtime.confirmations()).toBe(0);
-      expect(stderr.warnings).toHaveLength(1);
-      expect(stderr.warnings[0]).toContain("scan-model-new");
-      expect(stderr.warnings[0]).toContain("xhigh");
-      expect(runtime.selection()).toEqual({
-        model: "scan-model-old",
-        reasoningEffort: "high",
-      });
-    },
-  );
-
-  test("canceling a model prompt cancels the scan with exit 130", async () => {
-    const runtime = runtimeWithGuidance();
-    const stderr = capture(true);
-    runtime.deps.scanModelPrompt!.confirm = async () => {
-      throw Object.assign(new Error("Prompt canceled"), {
-        name: "ExitPromptError",
-      });
-    };
-    expect(
-      await main(
-        ["scan", "--model", "scan-model-old", "--effort", "high"],
-        capture().stream,
-        stderr.stream,
-        runtime.deps,
-      ),
-    ).toBe(130);
-    expect(runtime.selection()).toBeUndefined();
-    expect(stderr.text()).not.toContain("\u001B[?1049h");
-    expect(stderr.text()).not.toContain("\u001B[?1049l");
-    expect(runtime.rawModes()).toEqual([]);
-  });
-
-  test.each(["before", "after"] as const)(
-    "a failure %s the scan starts but before activity reports its error without entering the dashboard",
-    async (stage) => {
-      const stderr = capture(true);
-      const stdout = capture();
-      const fail = () => {
-        throw new CodexSecurityError("Synthetic scan preparation failed.");
-      };
-      const runtime = runtimeWithGuidance(
-        {},
-        stage === "before"
-          ? { beforeScanStart: fail }
-          : { afterScanStart: fail },
-      );
-      expect(
-        await main(
-          ["scan", "--model", "scan-model-old", "--effort", "high"],
-          stdout.stream,
-          stderr.stream,
-          runtime.deps,
-        ),
-      ).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain("Synthetic scan preparation failed.");
-      expect(stderr.text()).not.toContain("\u001B[?1049h");
-      expect(stderr.text()).not.toContain("\u001B[?1049l");
-      expect(runtime.confirmations()).toBe(1);
-      expect(runtime.rawModes()).toEqual([]);
-    },
-  );
-
-  test("prints preparation retries, observer warnings, and archived output before a failure", async () => {
-    const stdout = capture();
-    const stderr = capture(true);
-    let preparationOutput = "";
-    const runtime = runtimeWithGuidance(
-      {},
-      {
-        afterScanStart: (options) => {
-          options.onReconnect?.(1, 3, { reason: "network" });
-          options.onObserverError?.(
-            "onWorkerStatus",
-            new Error("Synthetic observer failure."),
-          );
-          options.onOutputArchived?.("/synthetic/previous-scan");
-          preparationOutput = stderr.text();
-          throw new CodexSecurityError("Synthetic scan preparation failed.");
-        },
-      },
-    );
-    expect(
-      await main(
-        ["scan", "--model", "scan-model-old", "--effort", "high"],
-        stdout.stream,
-        stderr.stream,
-        runtime.deps,
-      ),
-    ).toBe(2);
-    expect(preparationOutput).toContain(
-      "Network connection interrupted; retrying (1/3).",
-    );
-    expect(preparationOutput).toContain("Synthetic observer failure.");
-    expect(preparationOutput).toContain(
-      "Moved existing results to: /synthetic/previous-scan",
-    );
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Synthetic scan preparation failed.");
-    expect(stderr.text()).not.toContain("\u001B");
-    expect(runtime.rawModes()).toEqual([]);
-  });
-
-  test("a terminal failure when starting the dashboard does not stop the scan", async () => {
-    const runtime = runtimeWithGuidance();
-    const stderr = capture(true);
-    let starts = 0;
-    const stream = {
-      ...stderr.stream,
-      write(value: string | Uint8Array): boolean {
-        if (value.toString().includes("\u001B[?1049h")) {
-          starts += 1;
-          throw new Error("Terminal is closed");
-        }
-        return stderr.stream.write(value);
-      },
-    };
-    expect(
-      await main(
-        ["scan", "--model", "scan-model-old", "--effort", "high"],
-        capture().stream,
-        stream,
-        runtime.deps,
-      ),
-    ).toBe(0);
-    expect(starts).toBe(1);
-    expect(stderr.text()).toContain("Running scan");
-    expect(runtime.selection()).toEqual({
-      model: "scan-model-new",
-      reasoningEffort: "xhigh",
+test("unavailable catalogs qualify the effort advice", async () => {
+  for (const data of [
+    [null],
+    [{ model: "invalid" }],
+    [{ ...model("scan-old"), supportedReasoningEfforts: [null] }],
+  ]) {
+    const result = await run([], {
+      catalog: () => readScanModels(async () => ({ data })),
+      confirm: async () => false,
     });
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).toContain("if your model supports it");
+    expect(result.stderr).not.toContain("scan-new");
+    expect(result.settings?.reasoningEffort).toBe("high");
+  }
+});
+
+test("a failed sign-in or canceled confirmation cannot start a scan or poison the next attempt", async () => {
+  const failed = await run([], {
+    catalog: async () => {
+      throw new AuthenticationRequiredError("sign-in required");
+    },
   });
+  expect(failed.settings).toBeUndefined();
+  expect(failed.confirm).not.toHaveBeenCalled();
+  expect(failed.stderr).toContain("sign-in required");
+  const canceled = await run([], {
+    confirm: async () => {
+      throw Object.assign(new Error("cancel"), { name: "ExitPromptError" });
+    },
+  });
+  expect(canceled.code).toBe(130);
+  expect(canceled.settings).toBeUndefined();
+  expect((await run()).settings?.model).toBe("scan-new");
+});
+
+test("never switches automatic scans to a Red-only model", async () => {
+  const result = await run([], {
+    catalog: async () => [
+      models[0]!,
+      model("scan-new", {
+        availableAccessPrograms: { cyber: ["daybreakRed"] },
+      }),
+    ],
+  });
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.settings).toEqual({
+    model: "scan-old",
+    reasoningEffort: "xhigh",
+  });
+  expect(result.stderr).not.toContain("scan-new");
+});
+
+test("an explicit access program keeps its model and an unsupported effort is never offered", async () => {
+  const pinned = await run(["--cyber-access-program", "daybreak_blue"]);
+  expect(pinned.scanModels).not.toHaveBeenCalled();
+  expect(pinned.settings?.model).toBe("scan-old");
+  const unsupported = await run([], {
+    catalog: async () => [
+      model("scan-old", {
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      }),
+    ],
+  });
+  expect(unsupported.confirm).not.toHaveBeenCalled();
+  expect(unsupported.settings?.reasoningEffort).toBe("high");
+});
+
+test("a cost limit prevents unpriced upgrades", async () => {
+  const result = await run(["--max-cost", "1"]);
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.settings?.model).toBe("scan-old");
+  expect(result.stderr).toContain("cost limit");
+});
+
+test("only suggest compatible, visible upgrades and keep a selected non-cyber path", async () => {
+  const source = model("example-cyber", {
+    id: "old",
+    hidden: true,
+    upgrade: "specialist",
+  });
+  const other = model("other", { isDefault: true });
+  const current = { model: "old", reasoningEffort: "high" };
+  const catalog = [
+    other,
+    source,
+    model("specialist", { upgradeInfo: { model: "astra-cyber" } }),
+    model("astra-cyber"),
+  ];
+  const combined = scanModelAdvice(current, catalog);
+  expect(combined.warning).toContain("specialist");
+  expect(combined.upgrade).toBe("astra-cyber");
+  expect(combined.xhigh).toBe(true);
+  expect(
+    scanModelAdvice({ ...current, reasoningEffort: "max" }, catalog).upgrade,
+  ).toBeUndefined();
+  expect(
+    scanModelAdvice(current, [source, model("specialist", { upgrade: "old" })])
+      .upgrade,
+  ).toBeUndefined();
+  expect(
+    scanModelAdvice(current, [source, model("specialist", { hidden: true })])
+      .upgrade,
+  ).toBeUndefined();
+  expect(
+    scanModelAdvice({ model: "astra-cyber", reasoningEffort: "unknown" })
+      .warning,
+  ).toBeUndefined();
+  expect(
+    scanModelAdvice({ model: "custom", reasoningEffort: "unknown" }).xhigh,
+  ).toBe(false);
 });
