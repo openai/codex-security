@@ -657,13 +657,6 @@ test("a damaged or duplicate note part leaves other DOCX text intact", async () 
   const path = await document("notes.docx", zipSync(invalid));
   expect(await documents(path)).toEqual(["Body\n\nEnd"]);
   const foot = '<w:footnote w:id="1"><w:p>Foot</w:p></w:footnote>';
-  const duplicateId = noteParts(
-    bodyWithNotes,
-    foot + '<w:footnote w:id="001"><w:p>Stale</w:p></w:footnote>',
-    endnote,
-  );
-  await writeFile(path, zipSync(duplicateId));
-  expect(await documents(path)).toEqual(["Body\n\nEnd"]);
   const parts = noteParts(bodyWithNotes, foot, endnote);
   const archive = Buffer.from(zipSync(parts));
   const name = "word/footnotes.xml";
@@ -684,6 +677,20 @@ test("a damaged or duplicate note part leaves other DOCX text intact", async () 
     duplicate.write(name, offset);
   await writeFile(path, duplicate);
   expect(await documents(path)).toEqual(["Body\n\nEnd"]);
+});
+
+test("duplicate DOCX note IDs exclude both the text and its endnote references", async () => {
+  const body =
+    '<w:p>Body<w:r><w:footnoteReference w:id="0"/><w:footnoteReference w:id="1"/></w:r></w:p>';
+  const text =
+    '<w:footnote w:id="00"><w:p>Stale<w:r><w:endnoteReference w:id="2"/></w:r></w:p></w:footnote>';
+  const separator = '<w:footnote w:id="-0" w:type="continuationSeparator"/>';
+  const sibling = '<w:footnote w:id="1"><w:p>Keep</w:p></w:footnote>';
+  for (const pair of [text + text, separator + text, text + separator]) {
+    const parts = noteParts(body, pair + sibling, endnote);
+    const path = await document("notes.docx", zipSync(parts));
+    expect(await documents(path)).toEqual(["Body\n\nKeep"]);
+  }
 });
 
 test("only a successfully parsed DOCX footnote can reference an endnote", async () => {
