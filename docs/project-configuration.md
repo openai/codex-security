@@ -622,7 +622,7 @@ Neither a CLI dry run nor SDK `preflight()` verifies the Deep Scan worker's
 sandbox. These checks do not start a worker, export its generated policy, or run
 a command under that policy. They cannot establish filesystem, credential-store,
 or network isolation. See the [security policy](../SECURITY.md) for the limits of
-read-only worker execution and inherited tools.
+worker scratch access and inherited tools.
 
 ## Saved reruns
 

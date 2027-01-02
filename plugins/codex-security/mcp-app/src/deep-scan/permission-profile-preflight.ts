@@ -11,7 +11,10 @@ import { asRecord as record, isArray, isStringList } from "../record.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { createReadStream } from "node:fs";
-import { open } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { join, relative } from "node:path";
+import { requireScanParents } from "../scan-read-root.js";
 import { isDeepStrictEqual } from "node:util";
 import { version as MCP_APP_VERSION } from "../../package.json";
 import { DeepScanNonRetryableError, parentPolicyRefusal } from "./errors.js";
@@ -40,7 +43,7 @@ export interface DeepScanPermissionProfilePreflightOptions {
   /** Provider metadata needed for managed selection; credentials stay in private profiles. */
   readonly providerConfigOverrides?: readonly string[];
   /**
-   * Exact environment snapshot shared with the SDK worker. The caller resolves
+   * Shared worker environment before moving temp files to verified scratch. The caller resolves
    * relative CODEX_HOME values before changing the preflight subprocess cwd.
    * Omit it to retain Node's default child-process environment inheritance.
    */
@@ -48,6 +51,7 @@ export interface DeepScanPermissionProfilePreflightOptions {
   /** Check native authentication before using an otherwise ignored OPENAI_API_KEY. */
   readonly allowOpenAiApiKeyFallback?: boolean;
   /** The injected profile before app-server expands omitted options to null. */
+  readonly scratchPath?: string;
   readonly expectedProfile: Readonly<Record<string, unknown>>;
   /** Only the Deep Scan executor can apply managed approval settings to exec. */
   readonly worker?: { model?: string };
@@ -389,6 +393,7 @@ export async function prepareCliDeepScanSession(
 export async function preflightDeepScanWorkerPermissionProfile(
   options: DeepScanPermissionProfilePreflightOptions,
 ): Promise<{
+  scratchWritable?: boolean;
   useOpenAiApiKey: boolean;
   hasDaybreakSetting: boolean;
   mcpServerNames: string[];
@@ -426,6 +431,10 @@ export async function preflightDeepScanWorkerPermissionProfile(
       configResponse,
       model,
     );
+    const scratchWritable =
+      !writerUnavailable && options.scratchPath !== undefined
+        ? await probeScratchDirectory(client, options, options.scratchPath)
+        : undefined;
     // Let Codex check its selected credential store, including the keyring.
     const account =
       !writerUnavailable &&
@@ -434,6 +443,7 @@ export async function preflightDeepScanWorkerPermissionProfile(
         ? await client.request("account/read", { refreshToken: false })
         : undefined;
     return {
+      ...(scratchWritable === undefined ? {} : { scratchWritable }),
       approvals,
       hasDaybreakSetting:
         config.daybreak != null ||
@@ -444,6 +454,78 @@ export async function preflightDeepScanWorkerPermissionProfile(
         account?.requiresOpenaiAuth === true && account.account === null,
     };
   });
+}
+
+// The path is an argv value, never evaluated as source or passed through a shell.
+const scratchProbeScript = `
+const fs = require("node:fs");
+const path = process.argv[1];
+let created = false;
+try {
+  fs.writeFileSync(path, "codex-security-scratch-probe", { flag: "wx" });
+  created = true;
+  if (fs.readFileSync(path, "utf8") !== "codex-security-scratch-probe") {
+    process.exitCode = 1;
+  }
+} finally {
+  if (created) fs.unlinkSync(path);
+}
+`;
+
+async function probeScratchDirectory(
+  client: AppServerPreflightClient,
+  options: DeepScanPermissionProfilePreflightOptions,
+  scratchPath: string,
+): Promise<boolean> {
+  options.signal.throwIfAborted();
+  // Both candidates are single leaves. Never follow a pre-existing link or
+  // adopt a shared directory, including when resuming an earlier worker.
+  try {
+    const uid = process.getuid?.();
+    requireScanParents(scratchPath, uid);
+    await mkdir(scratchPath, { mode: 0o700 }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+      },
+    );
+    const info = await lstat(scratchPath);
+    if (
+      !info.isDirectory() ||
+      (uid !== undefined && (info.uid !== uid || (info.mode & 0o077) !== 0)) ||
+      relative(scratchPath, await realpath(scratchPath)) !== ""
+    )
+      return false;
+  } catch {
+    options.signal.throwIfAborted();
+    return false;
+  }
+  const probePath = join(scratchPath, `.codex-security-probe-${randomUUID()}`);
+  try {
+    // Omit sandboxPolicy and permissionProfile: command/exec uses this
+    // session's exact default profile, already verified above.
+    const result = await client.request("command/exec", {
+      command: [
+        process.execPath,
+        "--input-type=commonjs",
+        "-e",
+        scratchProbeScript,
+        probePath,
+      ],
+      cwd: options.cwd,
+    });
+    if (
+      typeof result.exitCode !== "number" ||
+      !Number.isInteger(result.exitCode) ||
+      typeof result.stdout !== "string" ||
+      typeof result.stderr !== "string"
+    )
+      throw malformedPreflightError(options.context);
+    return result.exitCode === 0;
+  } finally {
+    // Native finally normally removes the file. Cancellation or a read/delete
+    // denial must not leave a probe artifact or mask the original failure.
+    await rm(probePath, { force: true }).catch(() => {});
+  }
 }
 
 type WorkerApprovals =

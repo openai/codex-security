@@ -209,6 +209,159 @@ try {
       await check(t, testArtifactStartupTimeoutRemainsRetryable);
     }
   });
+  await test("fresh and resumed workers get only private scratch, never linked output or a shared leaf", async () => {
+    await withWorkerFixture(async ({ root, markerPath }, prompt, output) => {
+      const repoRoot = path.join(root, "target");
+      const scratch = path.join(root, "scratch");
+      await mkdir(repoRoot);
+      await writeFile(prompt, "Review source.");
+      const scan = { pluginRoot: root, repoRoot, scanId: randomUUID() };
+      const parentSandbox = {
+        filesystemDenies: [],
+        filesystemWriteRules: [{ path: root, access: "write" as const }],
+      };
+      const executor = new CodexSdkWorkerExecutor({
+        parentSandbox,
+        artifactContext: scan,
+      });
+      async function launch(resumeThreadId?: string) {
+        await executor.run(
+          workerRequest(prompt, output, {
+            resumeThreadId,
+            continuationPrompt: "Continue.",
+            artifactContext: { root: output, layout: "worker" },
+          }),
+        );
+        return readJson(markerPath);
+      }
+      for (const id of [undefined, "retry", "resume"]) {
+        const { argv, stdin, temporaryEnvironment, tmpdir } = await launch(id);
+        assertWorkerPermissionProfile(argv, {
+          ...emptyWorkerPermissionProfile,
+          filesystem: { ":root": "read", [scratch]: { ".": "write" } },
+        });
+        assert.equal(tmpdir, scratch);
+        assert.deepEqual(temporaryEnvironment, { TEMP: scratch, TMP: scratch });
+        assert.ok(stdin.includes(JSON.stringify(scratch)));
+        if (id) assert.ok(stdin.includes("Continue."));
+        if (process.platform !== "win32")
+          assert.equal((await fs.stat(scratch)).mode & 0o777, 0o700);
+        assert.deepEqual(await readdir(scratch), id ? ["prior"] : []);
+        await writeFile(path.join(scratch, "prior"), "retained");
+      }
+      if (process.platform !== "win32") {
+        await fs.chmod(scratch, 0o755);
+        assertReadOnlyWorkerPolicy((await launch("shared")).argv);
+      }
+      await fs.rm(scratch, { recursive: true });
+      for (const destination of [output, root, repoRoot]) {
+        await symlink(destination, scratch, "junction");
+        assertReadOnlyWorkerPolicy((await launch("replaced")).argv);
+        await fs.unlink(scratch);
+      }
+      assert.deepEqual(await readdir(output), []);
+    }, null);
+  });
+
+  await test("a worker on the shared Windows executor cannot use a local scratch probe", async () => {
+    await withWorkerFixture(async ({ root, markerPath }, prompt, output) => {
+      const repoRoot = path.join(root, "target");
+      const config = path.join(root, "deep.toml");
+      await mkdir(repoRoot);
+      await writeFile(prompt, "Review.");
+      await writeFile(
+        config,
+        stringifyToml({
+          worker_runtime: { artifact_environment_id: "windows" },
+        }),
+      );
+      const restore = replaceEnvironment({
+        CODEX_SECURITY_CONFIG_PATH: path.join(root, "config.toml"),
+        CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: config,
+      });
+      try {
+        const executor = new CodexSdkWorkerExecutor({
+          parentSandbox: {
+            filesystemDenies: [],
+            filesystemWriteRules: [{ path: root, access: "write" }],
+          },
+          artifactContext: { pluginRoot: root, repoRoot, scanId: randomUUID() },
+        });
+        for (const resumeThreadId of [undefined, "resume"]) {
+          await executor.run(
+            workerRequest(prompt, output, {
+              resumeThreadId,
+              artifactContext: { root: output, layout: "worker" },
+            }),
+          );
+          const { argv, stdin } = await readJson(markerPath);
+          assertReadOnlyWorkerPolicy(argv);
+          assert.match(stdin, /No authorized scratch directory/u);
+          await assert.rejects(fs.stat(path.join(root, "scratch")), {
+            code: "ENOENT",
+          });
+        }
+      } finally {
+        restore();
+      }
+    }, null);
+  });
+
+  await test("a completed probe denial retries private temporary storage before falling back to read-only", async () => {
+    await withWorkerFixture(async ({ root, markerPath }, prompt, workers) => {
+      const output = path.join(workers, "worker-one", "output");
+      const sibling = path.join(workers, "worker-two", "output");
+      await mkdir(output, { recursive: true });
+      await mkdir(sibling, { recursive: true });
+      const repoRoot = path.join(root, "target");
+      const temp = await temporaryDirectories.create("shared-temp-");
+      await mkdir(repoRoot);
+      await writeFile(prompt, "Review.");
+      const restore = replaceEnvironment({
+        TMPDIR: temp,
+        TEMP: temp,
+        TMP: temp,
+        FAKE_CODEX_BLOCKED_SCRATCH: workers,
+      });
+      try {
+        const scanId = randomUUID();
+        const run = async (dir: string, id = scanId) => {
+          const executor = new CodexSdkWorkerExecutor({
+            parentSandbox: {
+              filesystemDenies: [],
+              filesystemWriteRules: [root, temp].map((path) => ({
+                path,
+                access: "write",
+              })),
+            },
+            artifactContext: { pluginRoot: root, repoRoot, scanId: id },
+          });
+          await executor.run(
+            workerRequest(prompt, dir, {
+              artifactContext: { root: dir, layout: "worker" },
+            }),
+          );
+          return readJson(markerPath);
+        };
+        const { tmpdir } = await run(output);
+        assert.equal(path.dirname(tmpdir), temp);
+        if (process.platform !== "win32")
+          assert.equal((await fs.stat(tmpdir)).mode & 0o777, 0o700);
+        assert.equal((await run(output)).tmpdir, tmpdir);
+        const other = await run(sibling);
+        assert.equal(path.dirname(other.tmpdir), temp);
+        assert.notEqual(other.tmpdir, tmpdir);
+        // A new scan can reuse the same output path after --archive-existing.
+        assert.notEqual((await run(output, randomUUID())).tmpdir, tmpdir);
+        await fs.rmdir(tmpdir);
+        await symlink(temp, tmpdir, "junction");
+        assertReadOnlyWorkerPolicy((await run(output)).argv);
+        await fs.unlink(tmpdir);
+      } finally {
+        restore();
+      }
+    }, null);
+  });
 } finally {
   await temporaryDirectories.cleanup();
 }

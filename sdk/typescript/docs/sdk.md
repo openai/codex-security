@@ -1228,7 +1228,15 @@ file profile. If a saved scan contains conflicting policies, start a new scan
 with an explicit `approval_policy`.
 Host and network restrictions still apply.
 
-Deep Scan workers use a separate read-only profile. They prefer `never` and
+Deep Scan discovery workers may use a private scratch directory for local
+validation. The worker checks write access under its parent’s permissions
+before each launch. It reuses scratch beside its output or in temporary
+storage across retries and resumes. Without a usable grant, execution stays
+read-only. Workers using the shared Windows executor stay read-only because
+it cannot run the local scratch probe. Commands cannot write to the target
+or canonical results.
+
+Workers prefer `never` and
 can use `on-request` with the `user` reviewer when required. Non-interactive
 Codex denies user approval requests. If policy blocks both options, Deep Scan
 stops before launching the worker. Try a Standard scan or ask your

@@ -19,6 +19,7 @@ import { importSource } from "./import-module.ts";
 import {
   CODEX_SANDBOX_STATE_META_CAPABILITY,
   resolveDeepWorkerParentSandbox,
+  resolveDeepWorkerScratchAccess,
 } from "./support/parent-sandbox.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
@@ -28,6 +29,7 @@ const {
 const {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID: workerId,
   prepareCliDeepScanSession,
+  preflightDeepScanWorkerPermissionProfile,
   withPreflightClient,
 }: typeof import("../src/deep-scan/permission-profile-preflight.js") = await importSource(
   "src/deep-scan/permission-profile-preflight.ts",
@@ -199,9 +201,10 @@ test(
     async function check(
       phase: string,
       launch: { configOverrides: string[]; env: Record<string, string> },
+      expectedWorker = profile,
     ) {
       const id = phase === "control" ? "control" : workerId;
-      const expected = id === "control" ? control : profile;
+      const expected = id === "control" ? control : expectedWorker;
       await withPreflightClient({ ...runtime, ...launch }, async (client) => {
         const { config } = await client.request("config/read", { cwd });
         assert.partialDeepStrictEqual(config, {
@@ -234,6 +237,33 @@ test(
     await check("control", controlLaunch);
     await check("new", await workerLaunch());
     await check("resumed", await workerLaunch("synthetic-thread"));
+    const scratchPath = join(cwd, "scratch]");
+    const access = await resolveDeepWorkerScratchAccess(
+      sandbox,
+      scratchPath,
+      roots[0],
+    );
+    assert.ok(access);
+    const expectedProfile = executor.workerPermissionProfile(
+      sandbox,
+      usage,
+      access,
+    );
+    const launch = {
+      env,
+      configOverrides: profileConfigOverrides({
+        default_permissions: workerId,
+        [`permissions.${workerId}`]: expectedProfile,
+      }),
+    };
+    const result = await preflightDeepScanWorkerPermissionProfile({
+      ...runtime,
+      ...launch,
+      scratchPath,
+      expectedProfile,
+    });
+    assert.equal(result.scratchWritable, true);
+    await check("scratch", launch, expectedProfile);
     for (const dir of roots) {
       const expected = dir === cwd ? "control" : "synthetic";
       assert.equal(await readFile(canary(dir), "utf8"), expected, dir);

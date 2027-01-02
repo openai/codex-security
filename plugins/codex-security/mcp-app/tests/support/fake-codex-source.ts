@@ -30,6 +30,7 @@ const launch = {
   configPath: env.CODEX_SECURITY_CONFIG_PATH,
   cacheDirectory: env.XDG_CACHE_HOME,
   temporaryEnvironment: pick('TEMP', 'TMP'),
+  tmpdir: env.TMPDIR,
   providerKey: env.SYNTHETIC_GATEWAY_KEY,
   providerHeaders: pick('SYNTHETIC_HEADER_VALUE', 'OPENROUTER_API_KEY', 'FIREWORKS_API_KEY'),
   gitEnvironment: pick('PATH', 'HOME', 'NODE_OPTIONS', 'NODE_DEBUG', 'NODE_EXTRA_CA_CERTS',
@@ -72,6 +73,15 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         writeFileSync(preflightMarkerPath, JSON.stringify(preflight));
         result = { data: env.FAKE_CODEX_WRITER_CATALOG ? JSON.parse(env.FAKE_CODEX_WRITER_CATALOG) :
           [{ name: 'cs_artifacts', tools: { record_codex_security_scan_draft: {} }, toolsError: null }] };
+      } else if (message.method === 'command/exec') {
+        const [command, ...args] = message.params.command;
+        const blocked = env.FAKE_CODEX_BLOCKED_SCRATCH;
+        if (blocked && args.at(-1).startsWith(blocked)) {
+          result = { exitCode: 1, stdout: '', stderr: 'write denied' };
+        } else {
+          const probe = spawnSync(command, args, { encoding: 'utf8' });
+          result = { exitCode: probe.status, stdout: probe.stdout, stderr: probe.stderr };
+        }
       } else if (message.method === 'account/read') {
         result = accountResult;
       } else if (message.method === 'configRequirements/read') {

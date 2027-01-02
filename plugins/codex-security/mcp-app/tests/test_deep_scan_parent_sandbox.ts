@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { resolveDeepWorkerParentSandbox as inherit } from "./support/parent-sandbox.ts";
+import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { testDirectories } from "./support/temporary-directories.ts";
+import { executor } from "./support/deep-scan-executor-module.ts";
+import {
+  resolveDeepWorkerScratchAccess as scratch,
+  resolveDeepWorkerParentSandbox as inherit,
+} from "./support/parent-sandbox.ts";
 
 function extra(permissionProfile: unknown) {
   return { _meta: { "codex/sandbox-state-meta": { permissionProfile } } };
@@ -45,7 +52,14 @@ test("only exact named read grants carry the plugin and source roots into the wo
       literalFilesystemDenies: [denied],
       ...(access === "read"
         ? { pluginReadRoot: plugin, sourceReadRoot: source }
-        : {}),
+        : {
+            filesystemWriteRules: [
+              { path: plugin, access },
+              { path: source, access },
+              { path: dirname(source), access: "read" },
+              { path: resolve("other-plugin"), access: "read" },
+            ],
+          }),
     });
   }
 });
@@ -63,7 +77,10 @@ test("writable parent filesystem grants do not become worker grants", () => {
       special("tmpdir", "write"),
     ]),
   ])
-    assert.deepEqual(inherit(parent), { filesystemDenies: [] });
+    assert.deepEqual(
+      executor.workerPermissionProfile(inherit(parent)).filesystem,
+      { ":root": "read" },
+    );
 });
 
 test("literal and glob denials with identical text survive together", () => {
@@ -151,4 +168,127 @@ test("unsupported parent restrictions fail before a worker can start", () => {
       message: /symbolic project-roots denial metadata/,
     },
   );
+});
+
+test("clips parent grants to a literal directory and retains narrower permissions", async (t) => {
+  const base = await testDirectories(t).create("worker[1]-");
+  const target = join(base, "source");
+  const leaf = join(base, "scratch]");
+  const secret = join(leaf, "secret");
+  const readonly = join(leaf, "cache");
+  const pattern = join(leaf, "**", "*.key");
+  const write = literal(base, "write");
+  const parent = inherit(
+    restricted([
+      root,
+      write,
+      literal(readonly, "read"),
+      literal(secret),
+      glob(pattern),
+    ]),
+  );
+  const grant = await scratch(parent, leaf, target);
+  assert.deepEqual(grant, { writePath: leaf, readOnlyPaths: [readonly] });
+  assert.deepEqual(
+    executor.workerPermissionProfile(parent, undefined, grant).filesystem,
+    {
+      ":root": "read",
+      [leaf]: { ".": "write" },
+      [readonly]: { ".": "read" },
+      [secret]: { ".": "deny" },
+      [pattern]: "deny",
+    },
+  );
+  for (const entries of [
+    [],
+    [write, literal(leaf)],
+    [write, literal(leaf, "read")],
+    [write, special("tmpdir")],
+    [write, special("project_roots")],
+    [special("tmpdir", "write")],
+    [special("root", "write")],
+  ])
+    assert.equal(
+      await scratch(inherit(restricted([root, ...entries])), leaf, target),
+      undefined,
+    );
+  for (const candidate of [target, base, join(target, "nested")])
+    assert.equal(await scratch(parent, candidate, target), undefined);
+  const volume = restricted([special("root", "write")]);
+  const state = volume._meta["codex/sandbox-state-meta"];
+  const fromVolume = (sandboxCwd: string) =>
+    inherit({
+      _meta: { "codex/sandbox-state-meta": { ...state, sandboxCwd } },
+    });
+  assert.equal(
+    (await scratch(fromVolume(pathToFileURL(base).href), leaf, target))
+      ?.writePath,
+    leaf,
+  );
+  if (process.platform === "win32") {
+    assert.equal(
+      await scratch(
+        fromVolume(base.toLowerCase().startsWith("c:") ? "D:\\" : "C:\\"),
+        leaf,
+        target,
+      ),
+      undefined,
+    );
+    assert.equal(
+      await scratch(
+        inherit(
+          restricted([
+            root,
+            literal(base.toUpperCase(), "write"),
+            literal(leaf.toLowerCase(), "read"),
+          ]),
+        ),
+        leaf,
+        target,
+      ),
+      undefined,
+    );
+  } else {
+    const tmp = inherit(restricted([root, special("slash_tmp", "write")]));
+    // The executor resolves the temporary root before choosing a scratch leaf.
+    const candidate = join(await realpath("/tmp"), "worker-scratch");
+    assert.equal((await scratch(tmp, candidate, target))?.writePath, candidate);
+  }
+});
+
+test("worker scratch respects metadata, gitdir pointers and alias carveouts", async (t) => {
+  const base = await testDirectories(t).create("worker-metadata-");
+  const target = join(base, "source");
+  const grant = join(base, "writable");
+  const alias = join(base, "alias");
+  const git = join(grant, "gitdir");
+  const leaf = join(grant, "worker");
+  await mkdir(git, { recursive: true });
+  await mkdir(leaf);
+  await mkdir(target);
+  await symlink(grant, alias, "junction");
+  await writeFile(join(grant, ".git"), "gitdir: ./gitdir\n");
+  const write = literal(alias, "write");
+  const parent = (...rules: unknown[]) =>
+    inherit(restricted([root, write, ...rules]));
+  for (const name of [".git", ".agents", ".codex", "gitdir"])
+    assert.equal(
+      await scratch(parent(), join(grant, name, "scratch"), target),
+      undefined,
+    );
+  assert.ok(
+    await scratch(parent(literal(git, "write")), join(git, "scratch"), target),
+  );
+  const link = join(leaf, "private");
+  await symlink(target, link, "junction");
+  assert.deepEqual(
+    await scratch(
+      parent(literal(join(alias, "worker", "private"), "read")),
+      leaf,
+      target,
+    ),
+    { writePath: leaf, readOnlyPaths: [link] },
+  );
+  await symlink(leaf, join(grant, ".codex"), "junction");
+  assert.equal(await scratch(parent(), leaf, target), undefined);
 });

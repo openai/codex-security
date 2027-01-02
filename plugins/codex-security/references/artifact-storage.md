@@ -1,6 +1,8 @@
 # Artifact Storage
 
-Apply this policy to plugin-managed scans and standalone artifact-producing skills. An explicitly SDK-owned workflow keeps its SDK-provided directories and existing artifact-writing and completion behavior; follow its existing instructions instead of this policy. Bound Deep workers keep their existing narrow artifact tools and read-only execution profile.
+Apply this policy to plugin-managed scans and standalone artifact-producing skills. An explicitly SDK-owned workflow keeps its SDK-provided directories and existing artifact-writing and completion behavior; follow its existing instructions instead of this policy. Bound Deep workers submit results only through their assigned artifact tools. Keep the target and canonical results read-only to commands.
+
+Discovery workers may use their assigned scratch directory for offline validation. The host checks access under the worker profile before every launch. If the parent grants no usable directory, execution stays read-only. Scratch is reused on retries and resumes and follows scan or temporary-directory cleanup. Retain commands, inputs and results in validation evidence so the finding can be verified without scratch.
 
 ## Scan ownership
 

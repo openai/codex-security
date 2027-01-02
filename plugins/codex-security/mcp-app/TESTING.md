@@ -44,6 +44,7 @@ The test captures the configuration and environment of a new worker and a worker
 
 - The control command must write to the workspace and reach all three loopback listeners (TCP, UDP and an HTTP proxy).
 - Both worker commands must read synthetic source, fail to write to the source or workspace, fail to read private state and reach none of the listeners.
+- A separate run must create, read and remove a file in authorized scratch under the verified worker profile. The same profile must still protect the source, workspace canary, private state and loopback listeners.
 
 Both worker launches must inherit `HTTP_PROXY` and `HTTPS_PROXY`. The test passes the captured `HTTPS_PROXY` address to the command explicitly so it can attempt `CONNECT` even if Codex filters the command's environment. The proxy acknowledges only the synthetic target and rejects background requests from the app server. It never resolves or forwards a request. If a worker command connects to the proxy, the test fails even if the HTTP exchange fails.
 

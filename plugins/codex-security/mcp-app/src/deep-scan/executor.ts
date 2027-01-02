@@ -17,7 +17,7 @@ import {
   statSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import {
   delimiter,
   dirname,
@@ -68,7 +68,12 @@ import {
   workerTurnWasRefused,
   type DeepScanParentTurn,
 } from "./permission-profile-preflight.js";
-import type { DeepWorkerParentSandbox } from "./parent-sandbox.js";
+import {
+  resolveDeepWorkerScratchAccess,
+  type DeepWorkerParentSandbox,
+  type DeepWorkerScratchAccess,
+} from "./parent-sandbox.js";
+import { isWithin } from "../windows-path.js";
 import type {
   CodexWorkerDiagnostic,
   CodexWorkerExecutor,
@@ -268,10 +273,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           "Deep Scan cannot start a read-only worker without verified parent sandbox metadata.",
         );
       }
-      const workerProfile = workerPermissionProfile(
-        parentSandbox,
-        request.workerUsageDirectory,
-      );
+      const hostTemporaryDirectory = tmpdir();
       const originalCwd = process.cwd();
       // Bind inputs beside the prompt, outside worker output, before the cwd can change.
       const promptDir = discovery && resolve(dirname(discovery.promptPath));
@@ -434,8 +436,6 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               },
             }),
         default_permissions: DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
-        [`permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}`]:
-          workerProfile,
       });
       // Dotted flags must follow inherited feature tables to take precedence.
       if (runtimeSettings.completeToolCatalog)
@@ -456,10 +456,21 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         request.signal,
       );
       await verifyBoundCodexExecutable(executable, request.signal);
-      const launchOptions = (overrides?: Record<string, unknown>) => ({
+      const profileFor = (access?: DeepWorkerScratchAccess) =>
+        workerPermissionProfile(
+          parentSandbox,
+          request.workerUsageDirectory,
+          access,
+        );
+      const launchOptions = (
+        workerProfile = profileFor(),
+        overrides?: Record<string, unknown>,
+      ) => ({
         configOverrides: [
           ...configOverrides,
           ...profileConfigOverrides({
+            [`permissions.${DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID}`]:
+              workerProfile,
             approval_policy: "never",
             approvals_reviewer,
             ...overrides,
@@ -501,19 +512,71 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           includePaths && includePathsFile,
           deepConfigFile,
         );
-      const preflight = await preflightDeepScanWorkerPermissionProfile({
-        ...launchOptions(),
-        worker: { model: this.modelSettings.model },
-        artifactWriter: artifactServer && {
-          registration: artifactServer.cs_artifacts,
-          profileSettings: runtimeSettings.profileWriterSettings,
-          verifyExecutable,
-        },
-        expectedProfile: workerProfile,
-        allowOpenAiApiKeyFallback: Boolean(
-          openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
-        ),
-      });
+      const check = async (candidate?: DeepWorkerScratchAccess) => {
+        const workerProfile = profileFor(candidate);
+        const result = await preflightDeepScanWorkerPermissionProfile({
+          ...launchOptions(workerProfile),
+          worker: { model: this.modelSettings.model },
+          artifactWriter: artifactServer && {
+            registration: artifactServer.cs_artifacts,
+            profileSettings: runtimeSettings.profileWriterSettings,
+            verifyExecutable,
+          },
+          expectedProfile: workerProfile,
+          scratchPath: candidate?.writePath,
+          allowOpenAiApiKeyFallback: Boolean(
+            openAiApiKey && !codexApiKey && !runtimeSettings.hasProviderEnvKey,
+          ),
+        });
+        return { ...result, workerProfile };
+      };
+      let preflight;
+      let scratch: DeepWorkerScratchAccess | undefined;
+      if (
+        artifactServer &&
+        artifactContext &&
+        // command/exec is local-only. The shared Windows executor disables
+        // local execution, so it cannot verify a scratch grant.
+        !runtimeSettings.artifactEnvironmentId &&
+        discovery?.artifactContext?.layout === "worker" &&
+        (parentSandbox.filesystemRootWritable ||
+          parentSandbox.filesystemWriteRules)
+      ) {
+        const workerRoot = dirname(discovery.artifactContext.root);
+        const temp =
+          (process.platform === "win32"
+            ? ["TEMP", "TMP"]
+            : ["TMPDIR", "TMP", "TEMP"]
+          )
+            .map((name) =>
+              environmentVariable(childEnv, name, process.platform),
+            )
+            .find(Boolean) ?? hostTemporaryDirectory;
+        const { scanId, repoRoot } = artifactContext;
+        for await (const path of scratchPaths(workerRoot, temp, scanId)) {
+          const candidate = await resolveDeepWorkerScratchAccess(
+            parentSandbox,
+            path,
+            repoRoot,
+          );
+          if (!candidate) continue;
+          const checked = await check(candidate);
+          if (checked.scratchWritable || checked.writerUnavailable) {
+            if (checked.scratchWritable) scratch = candidate;
+            preflight = checked;
+            break;
+          }
+        }
+        if (scratch) {
+          for (const name of ["TMPDIR", "TMP", "TEMP"]) {
+            if (process.platform === "win32")
+              for (const key of Object.keys(childEnv))
+                if (key.toUpperCase() === name) delete childEnv[key];
+            childEnv[name] = scratch.writePath;
+          }
+        }
+      }
+      preflight ??= await check();
       if (
         parent?.useServerDefault &&
         runtimeSettings.cyberAccessProgram === undefined &&
@@ -539,7 +602,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         : Object.fromEntries(
             [...inheritedServers].map((name) => [name, { enabled: false }]),
           );
-      const launch = launchOptions({
+      const launch = launchOptions(preflight.workerProfile, {
         ...preflight.approvals,
         mcp_servers: servers,
       });
@@ -604,6 +667,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       let workerPrompt = discovery?.resumeThreadId
         ? (discovery.continuationPrompt ?? prompt)
         : prompt;
+      if (artifactServer && discovery?.artifactContext?.layout === "worker")
+        workerPrompt +=
+          "\n\n" +
+          (scratch
+            ? `Use ${jsonForPrompt(scratch.writePath)} only for offline validation copies, builds and harnesses. Keep source and scan artifacts read-only, and delegated source reviews source-only. Check retained files against current source before reuse. Record commands, inputs and observed results in validation evidence, citing original source locations. Scratch is disposable.`
+            : "No authorized scratch directory is available. Keep validation source-backed and record any runtime proof gap.");
       // Each attempt replaces the previous temporary file. A worker's shell
       // policy may also hide the process environment reference.
       if (discovery && largeExclusions && includePathsFile)
@@ -855,9 +924,27 @@ function workerSubagentConfig(
   };
 }
 
+async function* scratchPaths(workerRoot: string, temp: string, scanId: string) {
+  yield join(workerRoot, "scratch");
+  // Temporary storage outlives the worker directory when a scan is archived.
+  const key = createHash("sha256")
+    .update(JSON.stringify([scanId, workerRoot]))
+    .digest("hex");
+  const seen = new Set<string>();
+  for (const base of process.platform === "win32" ? [temp] : [temp, "/tmp"]) {
+    if (!isAbsolute(base)) continue;
+    const root = await fs.realpath(base).catch(() => undefined);
+    if (!root || seen.has(root) || isWithin(dirname(workerRoot), root))
+      continue;
+    seen.add(root);
+    yield join(root, `codex-security-deep-${key}`);
+  }
+}
+
 export function workerPermissionProfile(
   sandbox: DeepWorkerParentSandbox,
   workerUsageDirectory?: string,
+  scratch?: DeepWorkerScratchAccess,
 ) {
   const literalDenies = sandbox.literalFilesystemDenies ?? [];
   const filesystem = new Map<string, string | Record<string, string>>([
@@ -867,6 +954,11 @@ export function workerPermissionProfile(
     filesystem.set(sandbox.pluginReadRoot, { ".": "read" });
   if (sandbox.sourceReadRoot !== undefined)
     filesystem.set(sandbox.sourceReadRoot, { ".": "read" });
+  if (scratch) {
+    filesystem.set(scratch.writePath, { ".": "write" });
+    for (const path of scratch.readOnlyPaths)
+      filesystem.set(path, { ".": "read" });
+  }
   for (const path of [...sandbox.filesystemDenies, ...literalDenies])
     filesystem.set(path, "deny");
   const pointDenies = literalDenies.filter((path) => /[*?[\]]/u.test(path));
@@ -1369,6 +1461,9 @@ export async function snapshotWorkerEnvironment(): Promise<
       "CODEX_HOME",
       "CODEX_MANAGED_PACKAGE_ROOT",
       "LOCALAPPDATA",
+      "TMPDIR",
+      "TEMP",
+      "TMP",
     ]) {
       const value = process.env[name];
       for (const key of Object.keys(environment)) {

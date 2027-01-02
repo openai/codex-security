@@ -1181,6 +1181,10 @@ function handle(message) {
     send(message.id, scenario.catalogResults?.[catalogIndex++] ?? { data: [], nextCursor: null });
     return;
   }
+  if (message.method === "command/exec") {
+    send(message.id, scenario.probe);
+    return;
+  }
   if (message.method === "account/read") {
     send(message.id, scenario.accountResult);
     return;
@@ -1224,3 +1228,68 @@ async function waitForFile(file: string) {
   }
   throw new Error(`Timed out waiting for fixture file: ${file}`);
 }
+
+test("worker probes follow verification and preserve native failures", async () => {
+  for (const [scenario, expected] of [
+    [{ probe: { exitCode: 0, stdout: "", stderr: "" } }, true],
+    [{ probe: { exitCode: 1, stdout: "", stderr: "" } }, false],
+    [{ probe: { exitCode: "0" } }, /invalid|configuration/],
+    [
+      {
+        methodErrors: {
+          "command/exec": { code: -32603, message: "probe failed" },
+        },
+      },
+      /probe failed/,
+    ],
+    [{ exitOnMethod: "command/exec" }, /exited/],
+    [
+      { catalogResults: [catalogResult(false)] },
+      /organization policy|managed Codex policy/,
+    ],
+  ] as const) {
+    await withFakeCodex(scenario, async ({ codexPath, cwd, callsPath }) => {
+      const scratchPath = path.join(await realpath(cwd), "scratch");
+      const check = preflightDeepScanWorkerPermissionProfile({
+        codexPath,
+        cwd,
+        configOverrides: rawOverrides,
+        expectedProfile,
+        scratchPath,
+        signal: new AbortController().signal,
+      });
+      if (expected instanceof RegExp) await assert.rejects(check, expected);
+      else assert.equal((await check).scratchWritable, expected);
+      const methods = (await readJsonLines(callsPath)).map((x) => x.method);
+      if ("catalogResults" in scenario) {
+        assert.ok(!methods.includes("command/exec"));
+        await assert.rejects(stat(scratchPath), { code: "ENOENT" });
+      } else
+        assert.ok(
+          methods.indexOf("command/exec") >
+            methods.indexOf("permissionProfile/list"),
+        );
+    });
+  }
+});
+
+test("canceling a scratch probe preserves the caller's reason", async () => {
+  await withFakeCodex(
+    { hangAt: "command/exec" },
+    async ({ codexPath, cwd, readyPath }) => {
+      const controller = new AbortController();
+      const reason = new Error("stop probing");
+      const check = preflightDeepScanWorkerPermissionProfile({
+        codexPath,
+        cwd,
+        expectedProfile,
+        configOverrides: rawOverrides,
+        scratchPath: path.join(await realpath(cwd), "scratch"),
+        signal: controller.signal,
+      });
+      await waitForFile(readyPath);
+      controller.abort(reason);
+      await assert.rejects(check, (error) => error === reason);
+    },
+  );
+});
