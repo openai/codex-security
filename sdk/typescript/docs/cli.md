@@ -2105,6 +2105,7 @@ For filesystem and approval behavior, see the
 | `CODEX_SECURITY_NO_UPDATE_NOTICE`, `NO_UPDATE_NOTIFIER`                     | Disable interactive update notices.                                                                                  |
 | `CODEX_SECURITY_NPM_REGISTRY`, `npm_config_registry`, `NPM_CONFIG_REGISTRY` | Update registry, in precedence order.                                                                                |
 | `CI`                                                                        | Disable interactive update notices.                                                                                  |
+| `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`                                      | Proxy for HTTPS requests the CLI makes itself, such as advisory downloads. `update` runs npm without it.             |
 | `NO_COLOR`, `TERM`                                                          | Disable colored history when `NO_COLOR` is defined or `TERM=dumb`.                                                   |
 
 Custom Codex executables need thread source attribution for `exec` and
