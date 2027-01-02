@@ -1,7 +1,9 @@
 import { rejecting } from "./support/errors.js";
 import { resolve } from "node:path";
 import { expect, test, mock } from "bun:test";
-import { dependencies, FakeSignals } from "./cli-fixtures.js";
+import { main } from "../src/cli.js";
+import { capture, dependencies, FakeSignals } from "./cli-fixtures.js";
+import { failingOutput } from "./support/cli-run.js";
 
 import { expectCliExit } from "./support/cli-expect.js";
 
@@ -99,11 +101,11 @@ test("classify-severity rejects missing or conflicting selectors and surfaces SD
 });
 
 test.each([
-  ["SIGINT", 130],
-  ["SIGTERM", 143],
+  ["SIGINT", 130, "sync"],
+  ["SIGTERM", 143, "async"],
 ] as const)(
-  "classification forwards %s and removes listeners",
-  async (signal, expectedCode) => {
+  "classification forwards %s and removes listeners even when stderr fails",
+  async (signal, expectedCode, failure) => {
     const signals = new FakeSignals();
     const deps = dependencies({ signals });
     let historySignal: AbortSignal | undefined;
@@ -113,11 +115,12 @@ test.each([
       receivedSignal?.throwIfAborted();
       throw new Error("History lookup did not observe cancellation");
     };
-    await expectCliExit(
+    const stderr = failingOutput(failure);
+    const args = ["classify-severity", "--scan", "latest"];
+    expect(await main(args, capture().stream, stderr.stream, deps)).toBe(
       expectedCode,
-      ["classify-severity", "--scan", "latest"],
-      deps,
     );
+    await stderr.check();
     expect(historySignal!.reason).toBe(signal);
     expect(signals.listeners.get("SIGINT")?.size).toBe(0);
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
