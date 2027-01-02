@@ -145,12 +145,8 @@ function unrelatedSourceTag(name: string, candidate: Version) {
     .replace(/^(?:py[23]-|@?[a-z][a-z/_-]*[@-])/i, "")
     .replace(/(?:-[a-z]+(?:-\d+)?|\.fix\d+|\.svn\.r\d+)$/i, "");
   const tag = core !== name && parse(core);
-  return (
-    !!tag &&
-    !tag.local &&
-    tag.release.length > 1 &&
-    compareParts(tag.release, candidate.release) !== 0
-  );
+  if (!tag || tag.local || tag.release.length < 2) return false;
+  return compareParts(tag.release, candidate.release) !== 0;
 }
 
 export function pythonListMatches(
@@ -160,19 +156,18 @@ export function pythonListMatches(
 ) {
   const candidate = parse(version);
   if (!candidate) return;
-  let comparable = false;
-  let unknown = false;
+  // Tags alone leave this unset. One unknown version prevents exclusion.
+  let canExclude: boolean | undefined;
   for (const name of listed) {
     const bound = parse(name);
     if (bound) {
       if (matches(candidate, "==", bound)) return true;
-      comparable = true;
+      canExclude ??= true;
     } else if (!publicRange || !unrelatedSourceTag(name, candidate)) {
-      unknown = true;
+      canExclude = false;
     }
   }
-  // Source tags alone can never rule out a match.
-  if (comparable && !unknown) return false;
+  if (canExclude) return false;
 }
 
 export function pythonRangeMatches(

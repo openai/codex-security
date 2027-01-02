@@ -1124,10 +1124,11 @@ test("a frozen PyPI version list only excludes releases it can compare", () => {
     "3.50.2-doduo",
     "v3.50.2-SigLIP-2",
   ]) {
-    expect(ranged("3.50.2", ["1", tag])).toBeUndefined();
-    expect(ranged("3.50.20", ["1", tag])).toBe(false);
-    expect(ranged("0.5", ["1", tag])).toBe(true);
-    expect(affected("3.50.20", ["1", tag])).toBeUndefined();
+    const versions = ["1", tag];
+    expect(ranged("3.50.2", versions)).toBeUndefined();
+    expect(ranged("3.50.20", versions)).toBe(false);
+    expect(ranged("0.5", versions)).toBe(true);
+    expect(affected("3.50.20", versions)).toBeUndefined();
   }
   // Branches, wildcards and tags with two possible releases are ambiguous.
   for (const tag of [
