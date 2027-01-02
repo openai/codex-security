@@ -67,8 +67,10 @@ selected Cloud repository. If the preview matches,
 [save locally or publish to Cloud and verify the result](README.md#save-or-publish-and-verify).
 
 Keep the `github` provider when importing normalized code-scanning evidence.
-A GitHub source finding ID must match the original host, repository, alert and
-ref. Existing opaque SDK IDs remain valid.
+If you include an alert link, it must identify the original host, repository
+and alert. GitHub source finding IDs must also match the selected ref. Existing
+opaque SDK IDs remain valid.
+
 If a Cloud upload is interrupted, a retry can follow a rename of the same
 connected repository on the same GitHub host. A change of host, explicit
 port or protocol stops the retry and leaves the saved request in place.

@@ -51,6 +51,7 @@ function sourceTimestamp(value: unknown): number | null {
 function codeScanningSource(
   record: Record<string, unknown>,
   target: ExternalImportTarget,
+  projectedUrl?: string | null,
 ) {
   const name = repositoryName(record["repository"]);
   const alert = asRecord(record["alert"]);
@@ -74,6 +75,8 @@ function codeScanningSource(
       "GitHub alert is missing the selected host. Collect it again with import github before publishing to Cloud.",
     );
   const link = codeScanningLink(url, host, name, number);
+  if (projectedUrl && projectedUrl !== url)
+    codeScanningLink(projectedUrl, link.host, name, number);
   checkCodeScanningApiUrl(alert["url"], link.host, name, number);
   const repository = { url: `${link.origin}/${name}`, name };
   return { alert, number, prefix: link.prefix, url, repository };
@@ -316,7 +319,7 @@ export function retainedGitHubRepository(
   const data = evidence.source_data;
   let source;
   if (data?.["source"] === "github-code-scanning") {
-    source = codeScanningSource(data, target);
+    source = codeScanningSource(data, target, evidence.url);
     if (structuredGitHubId.test(id) && id !== codeScanningInstance(source).id)
       throw new CodexSecurityError(
         "The normalized source finding ID does not match the original GitHub alert.",
