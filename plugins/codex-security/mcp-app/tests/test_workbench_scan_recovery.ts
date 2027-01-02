@@ -497,10 +497,15 @@ test(
   "stopping after preparation preserves the validated completion checkpoint",
   linux,
   async (t) => {
-    const { manifest, invoke, findings } = await setup(t);
+    const { manifest, invoke, findings, db } = await setup(t);
+    const draft = await readJson(manifest);
+    const leadReview = { status: "completed", dependencies: { matched: 1 } };
+    draft.scan.extensions = { leadReview };
+    await writeJson(manifest, draft);
     invoke("prepare-scan-completion");
     const before = (await readJson(manifest)).scan;
     assert.equal(before.status, "completed");
+    assert.deepEqual(before.extensions.leadReview, leadReview);
     const stopped = invoke("fail-scan", { message: "stopped" });
     assert.ok(
       stopped.scan.sealManifestDigest,
@@ -514,6 +519,7 @@ test(
     );
     const after = (await readJson(manifest)).scan;
     assert.equal(after.status, "failed");
+    assert.deepEqual(after.extensions?.leadReview, leadReview);
     assert.deepEqual(after.preservedSources, before.preservedSources);
     assert.deepEqual(
       after.preservedCheckpointHeads,
@@ -521,6 +527,12 @@ test(
     );
     assert.deepEqual(invoke("recover-scan-results"), stopped);
     assert.deepEqual(invoke("preserve-scan-results"), stopped);
+    db.exec("UPDATE scans SET seal_manifest_digest=NULL");
+    invoke("recover-scan-results");
+    assert.deepEqual(
+      (await readJson(manifest)).scan.extensions?.leadReview,
+      leadReview,
+    );
   },
 );
 

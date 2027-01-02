@@ -11,7 +11,7 @@ import { canPreviewFindings } from "./finding-page";
 import { recordSealedFindingUpdates } from "./finding-updates";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { isRecord } from "../record";
+import { asRecord, isRecord } from "../record";
 import {
   checkpointReviewState,
   prepareScanFinalization,
@@ -503,12 +503,21 @@ export async function prepareRetention(
       },
     };
   }
-  if (parent)
+  if (parent) {
+    // Checkpoints contain the findings, but only the verified manifest
+    // carries the Standard scan's lead review and dependency counts.
+    const leadReview = asRecord(
+      sealedReport?.manifest.scan.extensions,
+    )?.leadReview;
+    const body = parent.documents[0].scan;
+    if (scan.mode === "standard" && isRecord(leadReview) && isRecord(body))
+      body.extensions = { ...asRecord(body.extensions), leadReview };
     addStoppedReview(
       parent.documents[2],
       outcome,
       options.message ?? scan.failure_message,
     );
+  }
   const prepared = await prepareScanFinalization(dir, {
     expectedCoverageMode: binding.coverageMode,
     findingScope: parent || scan.mode === "diff" ? findingScope : undefined,
