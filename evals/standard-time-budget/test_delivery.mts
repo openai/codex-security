@@ -245,7 +245,12 @@ test("frequent cheap, fast repeats hide higher cost and longer waits after a fai
   assert.equal(other.candidate.meanWaitForCompletionMs, 20);
 
   failed.candidate.reviews = [review("a", 0)];
-  const partial = summarizeDelivery(pairs, 14).equalRevisionWait;
+  const { equalRevisionWait: partial, byRepository } = summarizeDelivery(
+    pairs,
+    14,
+  );
+  assert.equal(byRepository.other.candidate.meanWaitForFirstConfirmedMs, 0);
+  assert.equal(byRepository.other.candidate.meanWaitForCompletionMs, 14);
   assert.equal(partial.revisions, 2);
   assert.equal(partial.candidate.meanWaitForFirstConfirmedMs, 4);
   assert.equal(partial.candidate.meanWaitForCompletionMs, 11.5);

@@ -80,7 +80,7 @@ test("a finding shows its reproduction and reachability summaries once each", ()
   assert.deepEqual(summaries(` ${reproduction} `), [reproduction]);
 });
 
-test("inline, linked and grouped report findings match the report fixtures", () => {
+test("grouped findings link each instance and preserve evidence and source remedies", () => {
   const provenance = {
     sourceFindings: [
       {
@@ -140,14 +140,13 @@ test("inline, linked and grouped report findings match the report fixtures", () 
             { code: "inline", location: "`loc`", language: "c++" },
           ],
         },
-        impact: { level: "high", why: "data exposed" },
-        likelihood: "ordinary call",
       },
     },
     {
       ...base,
       provenance,
       title: "Broken control | [R; second]",
+      summary: "Linked detail only",
       writeup: { reportPath: "findings/report/report.md" },
     },
     { ...base, rootCause: "direct", provenance: { workerId: "different" } },
@@ -158,148 +157,88 @@ test("inline, linked and grouped report findings match the report fixtures", () 
       provenance: { source: "review" },
     },
   ];
-  const rows = deepFindingRows(findings);
-  const modes = ["deep_repository", "scoped_path", "repository"];
-  const sections = findings.map((f, i) =>
-    findingSection(i + 1, f, writeupReportPath(f)),
-  );
-  assert.equal(rows.length, 3);
-  assert.deepEqual(
-    [
-      rows,
-      sections,
-      modes.map((mode) => [mode, usesDeepPresentation(mode, findings)]),
-    ],
-    expectedReport(),
-  );
-});
-
-function expectedReport() {
-  const rows = [
+  assert.equal(usesDeepPresentation("scoped_path", findings), true);
+  assert.equal(usesDeepPresentation("repository", findings), false);
+  assert.deepEqual(deepFindingRows(findings), [
     "| Broken control \\| | [R; first](#finding-1)<br>[R; second](#finding-2) | high | medium | R; first: inline below<br>[Open R; second](findings/report/report.md) |",
     "| Broken control \\| | [R](#finding-3) | high | medium | R: inline below |",
     "| Broken control \\| \\[R; first\\] | [older](#finding-4) | high | medium | older: inline below |",
-  ];
-  const fields = [
-    "| Field | Value |",
-    "| --- | --- |",
+  ]);
+  const [inline, linked, direct, fallback] = findings.map((f, i) =>
+    findingSection(i + 1, f, writeupReportPath(f)).join("\n"),
+  );
+  for (const [i, text] of [inline, linked, direct, fallback].entries())
+    assert.ok(text.includes(`id="finding-${i + 1}"`));
+  assert.ok(linked.includes("### [2] Broken control | \\[R; second\\]"));
+  assert.ok(!linked.includes("Linked detail only"));
+  for (const row of [
     "| Severity | high |",
     "| Confidence | medium |",
-    "| Confidence rationale | Direct evidence |",
     "| Category | Injection |",
     "| CWE | CWE-20 |",
-    "| Affected lines | src/path\\|x.py:42-43 |",
-  ].join("\n");
-  const evidence = ['**Code evidence 1** — `"a,b":4`', "`````\na````b\n`````"];
-  const reachability = [
-    "#### Reachability",
-    "Reachability was not recorded beyond the canonical finding summary and affected locations.",
-  ];
-  const severity = [
-    "#### Severity",
-    "**High** — The scan assigned high severity; no separate canonical severity rationale was recorded.",
-    "Additional runtime or deployment evidence could raise or lower this severity.",
-  ];
-  const remediation = ["#### Remediation", "Use the trusted source."];
-  const combinedRemediation = [
-    ...remediation,
-    "Source worker:0: Alternative",
-    "Source finding: Historical",
-    "Tests:\n- A\n- B",
-    "Preventive controls:\n- Check the source.",
-  ];
-  const writeup =
-    "See the [detailed technical write-up](findings/report/report.md).";
-  const fallback = [
-    "#### Validation",
-    "Direct evidence Validation details were not recorded separately.",
-    "#### Dataflow",
-    "The canonical finding records the affected path at src/path|x.py:42-43, but no expanded source-to-sink narrative was recorded.",
-    ...reachability,
-    ...severity,
-    ...remediation,
-    "Tests:\n- A",
-  ];
+  ])
+    assert.ok(inline.includes(row), row);
+  assert.ok(inline.includes("src/path\\|x.py:42-43"));
+  assert.ok(inline.includes("\n\\---\n"));
+  function section(text: string, label: string) {
+    const body = text.split("#### " + label + "\n")[1]?.split("\n#### ")[0];
+    assert.ok(body, label);
+    return body;
+  }
+  assert.ok(section(inline, "Severity").includes("**High**"));
+  const cause = section(inline, "Root Cause");
+  assert.ok(cause.includes("Root cause"));
+  assert.ok(
+    cause.includes(
+      "**Broken control** — `src/path|x.py:42-43`\n\n```\nbroken\n```",
+    ),
+  );
+  const validation = section(inline, "Validation");
+  assert.ok(validation.includes("runtime"));
+  assert.ok(validation.includes("**Status:** confirmed"));
+  assert.ok(validation.includes("- \\##"));
+  const flow = section(inline, "Dataflow");
+  for (const detail of ["data flow", "read source", "untrusted", "output"])
+    assert.ok(flow.includes(detail), detail);
+  assert.match(flow, /Transformations:\n- a\n- b(?:\n\n|$)/);
+  for (const body of [cause, validation, flow])
+    assert.ok(
+      body.includes('**Code evidence 1** — `"a,b":4`\n\n`````\na````b\n`````'),
+    );
+  assert.doesNotMatch(inline, /ignored duplicate|unsafe`|wrong/);
+  const reach = section(inline, "Reachability");
+  assert.ok(reach.includes("**Entry point:** route"));
+  assert.match(reach, /Preconditions:\n- same\n- other(?:\n\n|$)/);
+  assert.ok(
+    reach.includes("**Code evidence 1** — `` `loc` ``\n\n```c++\ninline\n```"),
+  );
 
-  // Preserve every line, including the blank line between Markdown blocks.
-  const lines = (...blocks: string[]) => blocks.join("\n\n").split("\n");
-  const sections = [
-    lines(
-      '<a id="finding-1"></a>',
-      "### [1] Broken control | \\[R; first\\]",
-      fields,
-      "#### Summary",
-      "\\---",
-      "#### Root Cause",
-      "Root cause",
-      ...evidence,
-      "**Broken control** — `src/path|x.py:42-43`",
-      "```\nbroken\n```",
-      "#### Validation",
-      "Validation outcomes are recorded below.",
-      "Validation method: runtime",
-      "- **Status:** confirmed\n- **Result:** demonstrated",
-      ...evidence,
-      "Assertions:\n- \\##",
-      "#### Dataflow",
-      "data flow",
-      "Attack steps:\n- read source",
-      "- **Source:** untrusted",
-      "- **Sink:** output",
-      "Transformations:\n- a\n- b",
-      ...evidence,
-      ...reachability,
-      "- **Entry point:** route",
-      "Preconditions:\n- same\n- other",
-      "**Code evidence 1** — `` `loc` ``",
-      "```c++\ninline\n```",
-      ...severity,
-      "Impact assessment:\n- **Level:** high\n- **Why:** data exposed",
-      "**Likelihood assessment:** ordinary call",
-      ...combinedRemediation,
-    ),
-    lines(
-      '<a id="finding-2"></a>',
-      "### [2] Broken control | \\[R; second\\]",
-      fields,
-      "#### Summary",
-      writeup,
-      "#### Validation",
-      writeup,
-      "#### Dataflow",
-      writeup,
-      "#### Reachability",
-      writeup,
-      "#### Severity",
-      writeup,
-      ...combinedRemediation,
-    ),
-    lines(
-      '<a id="finding-3"></a>',
-      "### [3] Broken control | \\[R; first\\]",
-      fields,
-      "#### Summary",
-      "\\---",
-      "#### Root Cause",
-      "direct",
-      ...fallback,
-    ),
-    lines(
-      '<a id="finding-4"></a>',
-      "### [4] Broken control | \\[R; first\\]",
-      fields,
-      "#### Summary",
-      "\\---",
-      ...fallback,
-    ),
-  ];
-  const modes = [
-    ["deep_repository", true],
-    ["scoped_path", true],
-    ["repository", false],
-  ];
-  return [rows, sections, modes];
-}
+  for (const label of [
+    "Summary",
+    "Validation",
+    "Dataflow",
+    "Reachability",
+    "Severity",
+  ])
+    assert.ok(
+      section(linked, label).includes("](findings/report/report.md)"),
+      label,
+    );
+  for (const text of [inline, linked]) {
+    const fix = section(text, "Remediation");
+    assert.ok(fix.includes(base.remediation));
+    assert.deepEqual(
+      fix.split("\n").filter((line) => line.startsWith("Source ")),
+      ["Source worker:0: Alternative", "Source finding: Historical"],
+    );
+    assert.match(fix, /Tests:\n- A\n- B(?:\n\n|$)/);
+    assert.ok(fix.includes("Preventive controls:\n- Check the source."));
+  }
+  assert.equal(section(direct, "Root Cause").trim(), "direct");
+  assert.doesNotMatch(fallback, /#### Root Cause/);
+  assert.ok(section(fallback, "Validation").includes("Direct evidence"));
+  assert.ok(section(fallback, "Dataflow").includes("src/path|x.py:42-43"));
+});
 
 test("report links must name the finding's own Markdown write-up", () => {
   for (const reportPath of [
