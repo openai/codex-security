@@ -472,7 +472,7 @@ prompt, model and runtime fields. V3 adds:
 
 | Field             | Host behavior                                                                                          |
 | ----------------- | ------------------------------------------------------------------------------------------------------ |
-| `workerId`        | Correlate the logical worker across turns.                                                             |
+| `workerId`        | Use the coordinator’s worker ID across turns.                                                          |
 | `kind`            | Distinguish `discovery` from `comparison`.                                                             |
 | `subagents`       | Apply the requested subagent allowance, including zero.                                                |
 | `resumeSessionId` | Continue the indicated existing session instead of starting a new one.                                 |
@@ -503,6 +503,11 @@ Each continuation returns a separate receipt and its recorded usage.
 `HostedScanExecutor` accepts these session notifications through
 `HostedScanExecutionEvent`. The scan's public `onEvent` callback and the Standard
 `ScanExecutionEvent` type continue to expose only progress and activity.
+
+Use a distinct session for each new worker and comparison. A continuation
+must use the requested session. The terminal receipt must agree with the
+session announced at startup. If its identity is uncertain, the host must
+reconcile that execution before releasing its resources.
 
 Keep a completed session available for continuation until the CLI requests
 release. A release can overlap another worker's execution or cleanup:

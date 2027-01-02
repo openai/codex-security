@@ -228,32 +228,53 @@ test("hosted Deep rejects a diff or missing release support before dispatch", as
   );
 });
 
-test.each([false, true])(
-  "hosted Deep never replaces uncertain execution (mismatched receipt=%p)",
-  async (mismatch) => {
+test.each([
+  "unknown",
+  "foreign request",
+  "changed session",
+  "shared session",
+  "conflicting progress",
+])(
+  "hosted Deep does not replay or publish uncertain work (%s)",
+  async (scenario) => {
     const input = await fixture();
-    input.deepScan.workers = 1;
+    const shared = scenario === "shared session";
+    input.deepScan.workers = shared ? 2 : 1;
+    const released: string[] = [];
+    const ready = Promise.withResolvers<void>();
     let calls = 0;
     const result = await runHostedScan(input, {
       executor: {
-        async run(request) {
-          calls += 1;
-          if (mismatch) {
-            request.requestId = "foreign";
+        async run(value, options) {
+          const request = discovery(value);
+          options.onEvent?.({ type: "session.started", sessionId: "session" });
+          if (++calls === input.deepScan.workers) ready.resolve();
+          await ready.promise;
+          if (scenario === "conflicting progress")
+            options.onEvent?.({ type: "session.started", sessionId: "other" });
+          if (scenario === "unknown")
             return {
               requestId: request.requestId,
-              status: "completed",
-              sessionId: "other",
+              status: "acceptance_unknown",
+              sessionId: undefined,
             };
-          }
-          return { requestId: request.requestId, status: "acceptance_unknown" };
+          await writeDraft(request);
+          if (scenario === "foreign request") request.requestId = "foreign";
+          return {
+            requestId: request.requestId,
+            status: "completed",
+            sessionId: scenario === "changed session" ? "other" : "session",
+          };
         },
-        async release() {},
+        async release(id) {
+          released.push(id);
+        },
       },
     });
-    expect(result).toMatchObject({ status: "acceptance_unknown" });
-    expect(calls).toBe(1);
-    expect(result.executions).toHaveLength(1);
+    expect(result.status).toBe("acceptance_unknown");
+    expect(result.executions).toHaveLength(input.deepScan.workers);
+    expect(result.executions?.[0]?.sessionId).toBe("session");
+    expect(released).toEqual([]);
     expect(result.artifacts).toEqual([]);
   },
 );

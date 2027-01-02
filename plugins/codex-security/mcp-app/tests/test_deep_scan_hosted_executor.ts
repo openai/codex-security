@@ -47,6 +47,7 @@ test("hosted discovery isolates workers and retains a session across continuatio
     const attributed: string[] = [];
     const request: CodexWorkerRequest = {
       kind: "discovery",
+      workerId: "first",
       promptPath,
       workingDirectory: directory,
       subagents: 3,
@@ -59,11 +60,13 @@ test("hosted discovery isolates workers and retains a session across continuatio
     const first = executor.run(request);
     const second = executor.run({
       ...request,
+      workerId: "second",
       artifactContext: { root: join(directory, "second"), layout: "worker" },
     });
     await until(() => channel.messages.length === 2);
-    const [one, two] = channel.messages;
-    assert.notEqual(one.params.workerId, two.params.workerId);
+    const one = channel.messages.find((m) => m.params.workerId === "first");
+    const two = channel.messages.find((m) => m.params.workerId === "second");
+    assert.ok(one && two);
     assert.equal(one.params.subagents, 3);
     assert.equal(one.params.prompt, "prepared discovery prompt");
     channel.started(two.id, "session-two");
@@ -120,11 +123,15 @@ test("unknown acceptance invokes the terminal callback and never retries", async
   const errors: Error[] = [];
   const result = executor.run({
     kind: "discovery",
+    workerId: "first",
     promptPath: "unused",
     continuationPrompt: "continue",
     workingDirectory: "/synthetic/worker",
     subagents: 3,
     signal: new AbortController().signal,
+    onThreadStarted() {
+      throw new Error("session write failed");
+    },
     onNonRetryableError: (error: Error) => errors.push(error),
   });
   const rejected = assert.rejects(result, {
@@ -132,6 +139,7 @@ test("unknown acceptance invokes the terminal callback and never retries", async
   });
   channel.result(channel.messages[0].id, {
     status: "acceptance_unknown",
+    sessionId: "uncertain",
     message: "host acceptance is uncertain",
   });
   await rejected;
@@ -181,6 +189,7 @@ test("a failed receipt retains its session even when start progress was lost", a
   const sessions: string[] = [];
   const result = executor.run({
     kind: "discovery",
+    workerId: "first",
     promptPath: "unused",
     continuationPrompt: "continue",
     workingDirectory: "/synthetic/worker",

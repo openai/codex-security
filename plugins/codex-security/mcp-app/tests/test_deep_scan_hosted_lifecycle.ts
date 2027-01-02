@@ -6,6 +6,7 @@ import type { CodexWorkerRequest } from "../src/deep-scan/types.js";
 import {
   coordinatorFixture,
   FakeExecutor,
+  HostedExecutionError,
   runCoordinator,
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
@@ -72,3 +73,22 @@ for (const [label, options, sessions] of [
     assert.equal(executor.released.length, sessions);
   });
 }
+
+test("discovery expiry cannot publish an unconfirmed hosted turn", async (t) => {
+  const { fixture, store } = await coordinatorFixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const terminal = await runCoordinator(
+    fixture,
+    store,
+    {
+      async run({ signal }) {
+        t.mock.timers.tick(500);
+        assert.ok(signal.aborted);
+        throw new HostedExecutionError("host acceptance unknown");
+      },
+    },
+    { discoveryTimeoutMs: 500 },
+  );
+  assert.equal(terminal?.status, "failed");
+  assert.match(terminal.error ?? "", /host acceptance unknown/);
+});

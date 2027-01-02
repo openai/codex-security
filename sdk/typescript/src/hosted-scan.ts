@@ -276,11 +276,14 @@ export interface HostedScanOptions extends Omit<
 }
 
 /** Run one hosted scan. The host manages retries and reconciles its execution records. */
-export function runHostedScan(
-  value: HostedScanInput,
-  options: HostedScanOptions,
+export function runHostedScan<Input extends HostedScanInput>(
+  value: Input,
+  options: Input["version"] extends 2
+    ? ScanExecutionOptions & Pick<HostedScanOptions, "ownerCodex">
+    : HostedScanOptions,
 ) {
-  return runHostedScanInternal("sdk", value, options);
+  const hosted: HostedScanOptions = options;
+  return runHostedScanInternal("sdk", value, hosted);
 }
 
 /** @internal */
@@ -337,6 +340,7 @@ export async function runHostedScanInternal(
     );
   let execution: ScanExecutionResult | undefined;
   const executions: DeepScanExecutionResult[] = [];
+  const sessions = new Map<string, DeepScanExecutionResult | null>();
   let coordinatorStatus: "succeeded" | "failed" | "canceled" | undefined;
   const executionFields = (): {
     execution?: ScanExecutionResult;
@@ -429,43 +433,79 @@ export async function runHostedScanInternal(
           : {}),
         executor: {
           ...(options.executor.release && {
-            release: (id: string) => options.executor.release!(id),
+            async release(id: string) {
+              // The host must reconcile uncertain work before freeing its session.
+              const owner = sessions.get(id);
+              if (owner && owner.status !== "acceptance_unknown")
+                await options.executor.release!(id);
+            },
           }),
           async run(value, runOptions) {
             pluginVersion = value.runtime.pluginVersion;
-            const { version, requestId } = value;
-            const index = executions.length;
-            if (version === 3)
-              executions.push({
-                requestId,
-                status: "acceptance_unknown",
-              });
-            const schema =
-              version === 3
-                ? HostedScanExecutionEventSchema
-                : ScanExecutionEventSchema;
-            const resultSchema =
-              version === 3
-                ? DeepScanExecutionResultSchema
-                : ScanExecutionResultSchema;
-            const result = resultSchema.parse(
-              await options.executor.run(value, {
+            if (value.version === 2) {
+              execution = ScanExecutionResultSchema.parse(
+                await options.executor.run(value, {
+                  ...runOptions,
+                  onEvent(event) {
+                    const parsed = ScanExecutionEventSchema.safeParse(event);
+                    if (parsed.success) runOptions.onEvent?.(parsed.data);
+                  },
+                }),
+              );
+              return execution;
+            }
+
+            // Reserve the receipt in dispatch order, before handing control to the host.
+            const receipt: DeepScanExecutionResult = {
+              requestId: value.requestId,
+              status: "acceptance_unknown",
+            };
+            executions.push(receipt);
+            if (value.resumeSessionId) {
+              receipt.sessionId = value.resumeSessionId;
+              sessions.set(value.resumeSessionId, receipt);
+            }
+            let conflict = false;
+            const bindSession = (id: string) => {
+              if (id === receipt.sessionId) return;
+              if (receipt.sessionId || sessions.has(id)) {
+                // Neither worker can safely release a disputed session.
+                sessions.set(id, null);
+                conflict = true;
+                return;
+              }
+              receipt.sessionId = id;
+              sessions.set(id, receipt);
+            };
+            let observing = true;
+            try {
+              const raw = await options.executor.run(value, {
                 ...runOptions,
                 onEvent(event) {
-                  const parsed = schema.safeParse(event);
-                  if (parsed.success) runOptions.onEvent?.(parsed.data);
+                  if (!observing) return;
+                  const parsed =
+                    HostedScanExecutionEventSchema.safeParse(event);
+                  if (!parsed.success) return;
+                  if (parsed.data.type === "session.started")
+                    bindSession(parsed.data.sessionId);
+                  if (!conflict) runOptions.onEvent?.(parsed.data);
                 },
-              }),
-            );
-            if (version === 2) execution = result;
-            else {
-              if (result.requestId !== requestId)
+              });
+              const { sessionId, ...result } =
+                DeepScanExecutionResultSchema.parse(raw);
+              if (result.requestId !== receipt.requestId)
                 throw new Error(
                   "Execution response does not match the active request.",
                 );
-              executions[index] = result;
+              if (sessionId) bindSession(sessionId);
+              if (conflict)
+                throw new Error(
+                  "Execution response does not match the active session.",
+                );
+              return Object.assign(receipt, result);
+            } finally {
+              observing = false;
             }
-            return result;
           },
         },
         onEvent,

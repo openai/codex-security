@@ -78,6 +78,7 @@ export function workerRequest(
 ): CodexWorkerRequest {
   return {
     kind: "discovery",
+    workerId: "discovery-test",
     promptPath,
     workingDirectory,
     subagents: 0,

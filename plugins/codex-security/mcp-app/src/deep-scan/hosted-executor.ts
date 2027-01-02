@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { asRecord } from "../record.js";
-import { DeepScanNonRetryableError } from "./errors.js";
+import { errorMessage, HostedExecutionError } from "./errors.js";
 import type {
   CodexWorkerExecutor,
   CodexWorkerRequest,
@@ -30,17 +30,15 @@ interface HostedReceipt {
 
 interface PendingRequest {
   resolve: (receipt: HostedReceipt) => void;
-  reject: (error: Error) => void;
+  reject(message: string, cause?: unknown): void;
   progress: Promise<void>;
   sessionId?: string;
   onThreadStarted?: WorkerTelemetryOptions["onThreadStarted"];
-  onNonRetryableError?: CodexWorkerRequest["onNonRetryableError"];
 }
 
 /** Run the existing coordinator's workers through its host-owned inference bridge. */
 export class HostedDeepScanExecutor implements CodexWorkerExecutor {
   private readonly pending = new Map<string, PendingRequest>();
-  private readonly workers = new Map<string, string>();
   private closed = false;
 
   private observeSession(pending: PendingRequest, sessionId: string): void {
@@ -60,11 +58,9 @@ export class HostedDeepScanExecutor implements CodexWorkerExecutor {
   private readonly disconnect = () => {
     this.closed = true;
     for (const pending of this.pending.values()) {
-      const error = new DeepScanNonRetryableError(
+      pending.reject(
         "Hosted execution disconnected before its outcome was confirmed; do not resubmit.",
       );
-      pending.onNonRetryableError?.(error);
-      pending.reject(error);
     }
     this.pending.clear();
   };
@@ -101,29 +97,22 @@ export class HostedDeepScanExecutor implements CodexWorkerExecutor {
     }
     void pending.progress.then(
       () => {
-        if (failure || !result) {
-          const error = new DeepScanNonRetryableError(
+        if (failure || !result)
+          return pending.reject(
             typeof failure?.message === "string"
               ? failure.message
               : "Hosted execution returned no receipt.",
           );
-          pending.onNonRetryableError?.(error);
-          pending.reject(error);
-          return;
-        }
         const receipt = result as unknown as HostedReceipt;
-        if (receipt.status === "acceptance_unknown") {
-          const error = new DeepScanNonRetryableError(
+        if (receipt.status === "acceptance_unknown")
+          return pending.reject(
             receipt.message ??
               "Hosted execution acceptance is unknown; do not resubmit.",
           );
-          pending.onNonRetryableError?.(error);
-          pending.reject(error);
-        } else {
-          pending.resolve(receipt);
-        }
+        pending.resolve(receipt);
       },
-      (error: Error) => pending.reject(error),
+      // Losing the session binding cannot authorize another remote turn.
+      (error: unknown) => pending.reject(errorMessage(error), error),
     );
   };
 
@@ -136,7 +125,7 @@ export class HostedDeepScanExecutor implements CodexWorkerExecutor {
   ): Promise<HostedReceipt> {
     if (this.closed)
       return Promise.reject(
-        new DeepScanNonRetryableError("Hosted execution channel is closed."),
+        new HostedExecutionError("Hosted execution channel is closed."),
       );
     if (signal?.aborted)
       return Promise.reject(signal.reason ?? new Error("Deep Scan canceled."));
@@ -156,22 +145,20 @@ export class HostedDeepScanExecutor implements CodexWorkerExecutor {
     const response = new Promise<HostedReceipt>((resolve, reject) => {
       this.pending.set(id, {
         resolve,
-        reject,
+        reject(message, cause) {
+          const error = new HostedExecutionError(message, { cause });
+          onNonRetryableError?.(error);
+          reject(error);
+        },
         progress: Promise.resolve(),
         onThreadStarted: telemetry?.onThreadStarted,
-        onNonRetryableError,
       });
       const sent = (error: Error | null) => {
         if (!error) return;
         const pending = this.pending.get(id);
         if (!pending) return;
         this.pending.delete(id);
-        const failure = new DeepScanNonRetryableError(
-          "Hosted execution delivery was not confirmed.",
-          { cause: error },
-        );
-        onNonRetryableError?.(failure);
-        reject(failure);
+        pending.reject("Hosted execution delivery was not confirmed.", error);
       };
       try {
         this.channel.send({ id, method, params }, sent);
@@ -185,16 +172,10 @@ export class HostedDeepScanExecutor implements CodexWorkerExecutor {
   }
 
   async run(request: CodexWorkerRequest): Promise<CodexWorkerResult> {
-    const root = request.artifactContext?.root ?? request.workingDirectory;
-    let workerId = this.workers.get(root);
-    if (!workerId) {
-      workerId = randomUUID();
-      this.workers.set(root, workerId);
-    }
     const receipt = await this.request(
       "execution.run",
       {
-        workerId,
+        workerId: request.workerId,
         kind: "discovery",
         prompt:
           request.continuationPrompt ??
@@ -230,7 +211,7 @@ export class HostedDeepScanExecutor implements CodexWorkerExecutor {
       const receipt = await this.request(
         "execution.run",
         {
-          workerId: randomUUID(),
+          workerId: telemetry?.attemptId ?? randomUUID(),
           kind: "comparison",
           prompt,
           subagents: 0,
@@ -273,7 +254,7 @@ export class HostedDeepScanExecutor implements CodexWorkerExecutor {
       sessionId,
     });
     if (receipt.status !== "completed" || receipt.sessionId !== sessionId) {
-      throw new DeepScanNonRetryableError(
+      throw new HostedExecutionError(
         "Hosted session cleanup was not confirmed.",
       );
     }

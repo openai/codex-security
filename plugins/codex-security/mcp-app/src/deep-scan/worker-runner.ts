@@ -18,6 +18,7 @@ import {
   classifyCodexWorkerError as asError,
   DeepScanNonRetryableError,
   ConfirmedWriterUnavailableError,
+  HostedExecutionError,
   confirmedOwnershipChange,
 } from "./errors.js";
 import { renderDiscoveryPrompt, reviewInstructions } from "./templates.js";
@@ -147,22 +148,16 @@ export class DeepScanWorkerRunner {
       attempt: 1,
     };
     await this.options.store.updateWorker(worker);
-    const retained = new Set<string>();
     let outcome: WorkerAttemptOutcome;
     try {
       outcome = await this.runAttempts(
         worker,
         workerLabel,
         resultPath,
-        retained,
         feedback,
       );
     } finally {
-      await Promise.all(
-        Array.from(retained, (id) =>
-          this.options.executor.releaseSession?.(id),
-        ),
-      );
+      await this.releaseSession(worker);
     }
     if (outcome.status !== "succeeded") {
       // Cancellation can arrive after validation. Preserve that completed artifact.
@@ -197,11 +192,17 @@ export class DeepScanWorkerRunner {
     return outcome;
   }
 
+  private async releaseSession(worker: DeepScanWorkerMutation) {
+    if (!worker.threadId || !this.options.executor.releaseSession) return;
+    const id = worker.threadId;
+    delete worker.threadId;
+    await this.options.executor.releaseSession(id);
+  }
+
   private async runAttempts(
     worker: DeepScanWorkerMutation,
     workerLabel: string,
     resultPath: string,
-    retained: Set<string>,
     feedbackPath?: string,
   ): Promise<WorkerAttemptOutcome> {
     const { artifacts, run, signal } = this.options;
@@ -210,7 +211,6 @@ export class DeepScanWorkerRunner {
     const maximumAttempts = this.options.retryDelaysMs.length + 1;
     let resumableThreadId: string | undefined;
     let continuationPrompt: string | undefined;
-    let lastThreadId: string | undefined;
     let executionPromptPath = promptPath;
     for (let attempt = 1; ; attempt += 1) {
       let outcome: WorkerAttemptOutcome["status"] = "failed";
@@ -220,7 +220,7 @@ export class DeepScanWorkerRunner {
         await this.cancelAttempt(worker, attempt, threadId);
         return { status: "canceled", validated: Boolean(draft) } as const;
       };
-      if (signal.aborted) return await cancel(lastThreadId);
+      if (signal.aborted) return await cancel(worker.threadId);
       let validating: CodexWorkerResult | undefined;
       let terminalFailure: Promise<WorkerAttemptOutcome> | undefined;
       const baseMutation: DeepScanWorkerMutation = {
@@ -241,10 +241,11 @@ export class DeepScanWorkerRunner {
         resumableThreadId,
       );
       const onNonRetryableError = (error: Error) => {
-        // Preflight can finish cleanup after discovery expires. Preserve a
-        // confirmed denial unless the scan itself was stopped.
+        // Discovery can expire while we await diagnostics or a host receipt.
+        // Only a scan-level stop can supersede these terminal failures.
         const stop =
-          error instanceof ConfirmedWriterUnavailableError
+          error instanceof ConfirmedWriterUnavailableError ||
+          error instanceof HostedExecutionError
             ? this.options.scanSignal
             : signal;
         if (stop.aborted || terminalFailure) return;
@@ -319,6 +320,7 @@ export class DeepScanWorkerRunner {
           attemptId,
           workerUsageDirectory: run.workerUsageDirectory,
           kind: "discovery",
+          workerId,
           promptPath: executionPromptPath,
           workingDirectory: artifactDir,
           subagents: run.config.subagents,
@@ -352,9 +354,8 @@ export class DeepScanWorkerRunner {
             await persistUsage();
           },
           onThreadStarted: async (threadId) => {
-            if (this.options.executor.releaseSession) retained.add(threadId);
             logStarted();
-            lastThreadId = threadId;
+            worker.threadId = threadId;
             receipt.threadId = threadId;
             await this.options.store.updateWorker({
               ...baseMutation,
@@ -461,10 +462,7 @@ export class DeepScanWorkerRunner {
           if (failure === "rejected")
             continuationPrompt += "\n" + validationFeedback(normalized);
         } else {
-          for (const id of retained) {
-            retained.delete(id);
-            await this.options.executor.releaseSession?.(id);
-          }
+          await this.releaseSession(worker);
           resumableThreadId = undefined;
           continuationPrompt = undefined;
           if (validationFailure) {

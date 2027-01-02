@@ -126,7 +126,7 @@ async function fixture(
 }
 
 async function writeDraft(
-  request: Pick<ScanExecutionRequest, "runtime" | "scope" | "baseRevision">,
+  request: ScanExecutionRequest,
   receiptRefs: string[] = [],
   disposition = "no_issue_found",
 ) {
@@ -771,7 +771,7 @@ test.each([
 );
 
 async function hostedDraftTool(
-  { scanId, runtime }: Pick<ScanExecutionRequest, "scanId" | "runtime">,
+  { scanId, runtime }: ScanExecutionRequest,
   overrides: Record<string, string> = {},
 ) {
   const client = await startMcpClient(

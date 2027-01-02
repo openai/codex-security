@@ -60,6 +60,7 @@ export interface CodexWorkerArtifactContext {
 /** Transport-neutral contract for one top-level Codex worker. */
 export interface CodexWorkerRequest extends WorkerTelemetryOptions {
   kind: "discovery";
+  workerId: string;
   promptPath: string;
   workingDirectory: string;
   subagents: number;
