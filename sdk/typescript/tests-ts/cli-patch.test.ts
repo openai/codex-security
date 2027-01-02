@@ -2372,6 +2372,41 @@ printf '[GNUPG:] SIG_CREATED D 1 10 00 0 000000000000000000000000000000000000000
     );
   });
 
+  test.each(["fetched", "unfetched"])(
+    "preserves local and %s remote branches when patching the same scan",
+    async (state) => {
+      const f = await publicationFixtures(initialPatchFiles);
+      const remote = repositoryGit(f.remote);
+      const second = `${branch}-2`;
+      f.git("switch", "-c", branch);
+      writeSource(f.currentDirectory, "unrelated.ts", "earlier fix\n");
+      f.git("commit", "-am", "First fix");
+      f.git("switch", "main");
+      f.git("push", "origin", "main");
+      remote("branch", second, "main");
+      f.git("branch", `${branch}-3/save`, "main");
+      if (state === "fetched") f.git("fetch", "origin");
+
+      const outcome = await runWorkflow([...savedPatch, "--create-pr"], {
+        ...f,
+        onRepositoryCommand: localPublication,
+      });
+      expect(remote("rev-parse", second)).toBe(f.git("rev-parse", "main"));
+      if (state === "unfetched") {
+        expect(outcome.exitCode, outcome.stderr).toBe(2);
+        expect(outcome.stderr).toContain(`--resume-pr ${second}`);
+        return;
+      }
+
+      expect(outcome.exitCode, outcome.stderr).toBe(0);
+      const published = JSON.parse(outcome.stdout).pullRequest.branch;
+      expect(published).toBe(`${branch}-4`);
+      expect(remote("diff", "--name-only", "main", published)).toBe(
+        "src/finding-1.ts",
+      );
+    },
+  );
+
   function expectUncommittedPatch(
     git: ReturnType<typeof repositoryGit>,
     parent: string,
