@@ -125,7 +125,7 @@ export function collectPublicationEvents(
             .filter((text) => typeof text === "string")
             .join("\n")
             .match(
-              /\b(?:HTTP 5\d\d|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b/iu,
+              /\b(?:HTTP 5\d\d|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|timed out waiting for (?:a |the )?response)\b/iu,
             )?.[0]
         : undefined;
       evidence.push({

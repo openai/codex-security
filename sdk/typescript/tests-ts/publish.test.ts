@@ -1622,6 +1622,16 @@ describe("connected Linear publication", () => {
     ],
     ["gateway error", [], [appFailure("502 Bad Gateway")], "502 Bad Gateway"],
     [
+      "timeout awaiting a create response",
+      [],
+      [
+        appFailure(
+          "Upstream request timed out waiting for a response after submitting the issue.",
+        ),
+      ],
+      "timed out waiting for a response",
+    ],
+    [
       "service outage",
       [],
       [appFailure("503 Service Unavailable")],
@@ -1654,6 +1664,9 @@ describe("connected Linear publication", () => {
   test.each([
     appFailure("tool call error: Mutation denied"),
     appFailure("500 issues per team limit exceeded"),
+    appFailure("HTTP 403 Forbidden: Mutation denied"),
+    appFailure("Invalid params: request timeout must be a positive integer"),
+    appFailure("Connection timed out before submitting the issue."),
     issueEvent(issue, {
       status: "failed",
       error:
