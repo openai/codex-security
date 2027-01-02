@@ -465,7 +465,12 @@ export function completeCli(
     before.length,
     { schema: z.object({ format: z.enum(formats) }) },
   );
-  if (prefix === undefined && candidates.length === 0) {
+  if (prefix !== undefined) {
+    // Incur includes a description key on fallback subcommands, even when empty.
+    candidates = candidates
+      .filter((candidate) => !("description" in candidate))
+      .map(({ value }) => ({ value: prefix + value }));
+  } else if (candidates.length === 0) {
     const commandIndex = firstNonGlobal(before, 1);
     if (
       before[commandIndex] === "completions" &&
@@ -475,14 +480,7 @@ export function completeCli(
         .filter((value) => value.startsWith(current))
         .map((value) => ({ value }));
   }
-  if (prefix === undefined) return Completions.format(shell, candidates);
-  return Completions.format(
-    shell,
-    candidates
-      // Incur includes a description key on fallback subcommands, even when empty.
-      .filter((candidate) => !("description" in candidate))
-      .map(({ value }) => ({ value: prefix + value })),
-  );
+  return Completions.format(shell, candidates);
 }
 
 /** Incur dispatches its built-in writers before schema and version. Serve
