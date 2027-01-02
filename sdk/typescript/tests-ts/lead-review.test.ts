@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { hash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { prepareScanLeads } from "../src/scan-leads.js";
 import { reviewLeads } from "../src/lead-review.js";
@@ -145,22 +146,16 @@ test("a Flawfinder report that links to the CWE taxonomy supplies its inline res
 test("a report saved by Windows PowerShell reaches the reviewer as UTF-8", async () => {
   await using tmp = await scopedTemporaryDirectory("codex-security-leads-");
   const file = join(tmp.path, "alerts.sarif");
-  await writeJson(file, {
-    version: "2.1.0",
-    runs: [
-      {
-        tool: { driver: { name: "example" } },
-        results: [{ ruleId: "active", message: { text: "café" } }],
-      },
-    ],
-  });
-  const utf8 = await readFile(file);
-  const little = Buffer.from("\uFEFF" + utf8, "utf16le");
+  const tool = { driver: { name: "example" } };
+  const results = [{ ruleId: "active", message: { text: "café" } }];
+  const input = JSON.stringify({ version: "2.1.0", runs: [{ tool, results }] });
+  const little = Buffer.from("\uFEFF" + input, "utf16le");
   for (const bytes of [little, Buffer.from(little).swap16()]) {
     await writeFile(file, bytes);
     const leads = await prepareScanLeads({ leadSources: [file] }, tmp.path);
-    const [report] = leads!.supplied.values();
-    expect(report!.content).toEqual(utf8);
+    const digest = hash("sha256", bytes);
+    expect(leads!.recipe.leadsSha256).toBe(digest);
+    expect(leads!.supplied.get(digest)!.content).toEqual(Buffer.from(input));
   }
   await writeFile(file, little.subarray(0, -1));
   await expect(

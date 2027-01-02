@@ -559,22 +559,35 @@ test("an empty import claims no analyzed surface and requires its unchanged seal
   );
 });
 
-test("preview validates the actual source before any workbench access", async () => {
+test.each(["csv", "json"] as const)(
+  "previews %s saved by Windows PowerShell without persisting it",
+  async (format) => {
+    const { run, source, sourcePath, stateDirectory } = await fixture(format);
+    const little = Buffer.from("\uFEFF" + source, "utf16le");
+    for (const bytes of [little, Buffer.from(little).swap16()]) {
+      await writeFile(sourcePath, bytes);
+      expect(await run({ dryRun: true })).toMatchObject({
+        format,
+        findingCount: 2,
+      });
+    }
+    await missing(stateDirectory);
+  },
+);
+
+test("preview validates the actual UTF-8 source before any workbench access", async () => {
   const { run, source, sourcePath, stateDirectory } = await fixture();
+  const bytes = Buffer.from("\uFEFF" + source);
   const unexpected = rejecting("Unexpected persistence");
   const check = (dryRun = true) =>
     run({ dryRun }, { runWorkbench: unexpected });
-  // Windows PowerShell 5.1 saves redirected output as UTF-16.
-  for (const encoding of ["utf16le", "utf8"] as const) {
-    await writeFile(sourcePath, "\uFEFF" + source, encoding);
-    expect(await check()).toEqual({
-      dryRun: true,
-      inputPath: sourcePath,
-      format: "csv",
-      findingCount: 2,
-    });
-  }
-  const bytes = await readFile(sourcePath);
+  await writeFile(sourcePath, bytes);
+  expect(await check()).toEqual({
+    dryRun: true,
+    inputPath: sourcePath,
+    format: "csv",
+    findingCount: 2,
+  });
   bytes[bytes.indexOf("café")] = 0xff;
   await writeFile(sourcePath, bytes);
   await expect(check(false)).rejects.toThrow(TypeError);
