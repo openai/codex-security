@@ -418,7 +418,7 @@ async function readDocxPart(
   bytes: Buffer,
   name: string,
   signal?: AbortSignal,
-): Promise<Buffer> {
+): Promise<string> {
   const key = (value: string) =>
     value.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
   const requested = key(name);
@@ -439,9 +439,10 @@ async function readDocxPart(
     const document = await buffer(
       signal ? addAbortSignal(signal, stream) : stream,
     );
+    signal?.throwIfAborted();
     if (crc32(document) !== part.crc32)
       throw new Error(`Invalid ${name} checksum.`);
-    return document;
+    return decodeText(name, document, xmlEncoding(document));
   } finally {
     zip.close();
   }
@@ -452,17 +453,11 @@ async function extractDocx(
   bytes: Buffer,
   signal?: AbortSignal,
 ): Promise<string> {
-  async function readXml(part: string) {
-    const bytesForPart = await readDocxPart(bytes, part, signal);
-    signal?.throwIfAborted();
-    return decodeText(path, bytesForPart, xmlEncoding(bytesForPart));
-  }
-
   async function read(
     partName: string,
     notes?: { kind: NoteKind; ids: ReadonlySet<string> },
   ) {
-    const xml = await readXml(partName);
+    const xml = await readDocxPart(bytes, partName, signal);
     const references = {
       footnote: new Set<string>(),
       endnote: new Set<string>(),
@@ -503,7 +498,7 @@ async function extractDocx(
       hidden?: boolean;
       deletedBreak?: boolean;
       ignored?: boolean;
-      layout: boolean;
+      ignoreText?: boolean;
     }[] = [];
     let instructionText = false;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
@@ -602,7 +597,9 @@ async function extractDocx(
         wordName,
         ignored,
         hidden: parent?.hidden,
-        layout: drawingLayout.get(uri)?.has(localName) ?? false,
+        // Skip layout values and text between notes, but visit their children.
+        ignoreText:
+          (!parent && !!notes) || drawingLayout.get(uri)?.has(localName),
       });
       // Hidden wrappers can contain field markers that delimit visible results.
       if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
@@ -622,15 +619,10 @@ async function extractDocx(
       const visible = scope.visible && ("story" in scope || !!scope.result);
       if (localName === "txbxContent" || note)
         scopes.push({ story: [], visible });
-      else if (
-        wordName === "footnoteReference" ||
-        wordName === "endnoteReference"
-      ) {
+      else if (visible && wordName?.endsWith("Reference")) {
+        const kind = NOTE_KINDS.find((note) => wordName === note + "Reference");
         const id = noteId(attributes);
-        if (visible && id)
-          references[
-            wordName === "footnoteReference" ? "footnote" : "endnote"
-          ].add(id);
+        if (kind && id) references[kind].add(id);
       } else if (localName === "instrText") instructionText = true;
       else if (localName === "fldChar") {
         const type = wordAttribute(attributes, "fldCharType");
@@ -662,16 +654,9 @@ async function extractDocx(
       if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
         append("\n");
     });
-    // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
       const element = elements.at(-1);
-      if (
-        !element ||
-        element.layout ||
-        element.ignored ||
-        element.hidden ||
-        (notes && elements.length === 1)
-      )
+      if (!element || element.ignoreText || element.ignored || element.hidden)
         return;
       // Pretty-printing between runs must not split words or add blank lines.
       if (
@@ -701,13 +686,14 @@ async function extractDocx(
     const { dir, base } = posix.parse(document);
     let parts;
     try {
-      const links = await readXml(posix.join(dir, "_rels", base + ".rels"));
+      const rels = posix.join(dir, "_rels", base + ".rels");
+      const links = await readDocxPart(bytes, rels, signal);
       parts = docxNoteParts(links, dir);
     } catch {
       signal?.throwIfAborted();
       return body.text;
     }
-    const extras: string[] = [];
+    let text = body.text;
     for (const kind of NOTE_KINDS) {
       const target = parts.get(kind);
       if (!target || !body[kind].size) continue;
@@ -715,16 +701,14 @@ async function extractDocx(
         const part = await read(target, { kind, ids: body[kind] });
         if (kind === "footnote")
           for (const id of part.endnote) body.endnote.add(id);
-        const text = part.text.trim();
-        if (text) extras.push(text);
+        const extra = part.text.trim();
+        if (extra) text = text.trimEnd() + "\n\n" + extra;
       } catch {
         // A damaged optional part must not discard the body or mask cancellation.
         signal?.throwIfAborted();
       }
     }
-    return extras.length
-      ? [body.text.trimEnd(), ...extras].join("\n\n")
-      : body.text;
+    return text;
   } catch (error) {
     signal?.throwIfAborted();
     throw new Error(`Cannot extract text from knowledge base DOCX: ${path}`, {

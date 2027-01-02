@@ -13,7 +13,7 @@ import * as filesystem from "node:fs/promises";
 import * as os from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { strToU8, unzipSync, zipSync } from "fflate";
+import { strToU8, zipSync } from "fflate";
 import { ConfigurationError } from "../src/errors.js";
 import {
   prepareKnowledgeBase,
@@ -560,8 +560,8 @@ function links(children: string) {
     `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${children}</Relationships>`,
   );
 }
-function withNotes(body: string, footnotes: string, endnotes?: string) {
-  return zipSync({
+function noteParts(body: string, footnotes: string, endnotes?: string) {
+  const parts: Record<string, Uint8Array> = {
     [documentLinks]: links(noteLink + (endnotes === undefined ? "" : endLink)),
     "word/document.xml": strToU8(
       `<w:document ${wordNamespace}><w:body>${body}</w:body></w:document>`,
@@ -569,14 +569,12 @@ function withNotes(body: string, footnotes: string, endnotes?: string) {
     "word/footnotes.xml": strToU8(
       `<w:footnotes ${wordNamespace}>${footnotes}</w:footnotes>`,
     ),
-    ...(endnotes === undefined
-      ? {}
-      : {
-          "word/endnotes.xml": strToU8(
-            `<w:endnotes ${wordNamespace}>${endnotes}</w:endnotes>`,
-          ),
-        }),
-  });
+  };
+  if (endnotes !== undefined)
+    parts["word/endnotes.xml"] = strToU8(
+      `<w:endnotes ${wordNamespace}>${endnotes}</w:endnotes>`,
+    );
+  return parts;
 }
 
 test("extracts visible DOCX notes once, skipping separators and orphan notes", async () => {
@@ -595,63 +593,52 @@ test("extracts visible DOCX notes once, skipping separators and orphan notes", a
   const endnotes =
     '<w:endnote w:id="2"><w:p>Endnote two.</w:p></w:endnote>' +
     '<w:endnote w:id="4"><w:p>Hidden note.</w:p></w:endnote>';
-  const path = await document(
-    "notes.docx",
-    withNotes(body, footnotes, endnotes),
-  );
+  const parts = noteParts(body, footnotes, endnotes);
+  const path = await document("notes.docx", zipSync(parts));
   expect(await documents(path)).toEqual([
     "Body text.\n\nFootnote one.\n\nEndnote two.",
   ]);
 });
 
+const bodyWithNotes =
+  '<w:p><w:r><w:t>Body</w:t><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/></w:r></w:p>';
+const endnote = '<w:endnote w:id="2"><w:p>End</w:p></w:endnote>';
+
 test("follows only the DOCX note parts linked to the document", async () => {
-  const body =
-    '<w:p><w:r><w:t>Body</w:t><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/></w:r></w:p>';
-  const parts = unzipSync(
-    withNotes(
-      body,
-      '<w:footnote w:id="1"><w:p>Stale</w:p></w:footnote>',
-      '<w:endnote w:id="2"><w:p>End</w:p></w:endnote>',
-    ),
-  );
+  const stale = '<w:footnote w:id="1"><w:p>Stale</w:p></w:footnote>';
+  const parts = noteParts(bodyWithNotes, stale, endnote);
   parts["notes/live.xml"] = strToU8(
     `<w:footnotes ${wordNamespace}><w:footnote w:id="1"><w:p>Current</w:p></w:footnote></w:footnotes>`,
   );
   const path = join(await temporaryDirectory(), "linked.docx");
-  for (const target of ["../notes/live.xml", "/NOTES/Live.XML"]) {
-    parts[documentLinks] = links(
-      noteLink.replace("footnotes.xml", target) + endLink,
-    );
-    await writeFile(path, zipSync(parts));
-    expect(await documents(path)).toEqual(["Body\n\nCurrent\n\nEnd"]);
-  }
-  for (const child of [
-    "",
-    noteLink.replace("footnotes.xml", "missing.xml"),
-    noteLink.replace("footnotes.xml", "../../notes/live.xml"),
-    noteLink.replace("/>", ' TargetMode="External"/>'),
-    noteLink + noteLink.replace('Id="foot"', 'Id="other"'),
-  ]) {
+  const live = "Body\n\nCurrent\n\nEnd";
+  const onlyEnd = "Body\n\nEnd";
+  for (const [child, expected] of [
+    [noteLink.replace("footnotes.xml", "../notes/live.xml"), live],
+    [noteLink.replace("footnotes.xml", "/NOTES/Live.XML"), live],
+    ["", onlyEnd],
+    [noteLink.replace("footnotes.xml", "missing.xml"), onlyEnd],
+    [noteLink.replace("footnotes.xml", "../../notes/live.xml"), onlyEnd],
+    [noteLink.replace("/>", ' TargetMode="External"/>'), onlyEnd],
+    [noteLink + noteLink.replace('Id="foot"', 'Id="other"'), onlyEnd],
+    [noteLink + "<broken>", "Body\n"],
+  ] as const) {
     parts[documentLinks] = links(child + endLink);
     await writeFile(path, zipSync(parts));
-    expect(await documents(path)).toEqual(["Body\n\nEnd"]);
+    expect(await documents(path)).toEqual([expected]);
   }
-  parts[documentLinks] = links(noteLink + "<broken>");
-  await writeFile(path, zipSync(parts));
-  expect(await documents(path)).toEqual(["Body\n"]);
   delete parts[documentLinks];
   await writeFile(path, zipSync(parts));
   expect(await documents(path)).toEqual(["Body\n"]);
 });
 
 test("a damaged or duplicate note part leaves other DOCX text intact", async () => {
-  const body =
-    '<w:p><w:r><w:t>Body</w:t><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/></w:r></w:p>';
-  const foot = '<w:footnote w:id="1"><w:p>Foot</w:p></w:footnote>';
-  const end = '<w:endnote w:id="2"><w:p>End</w:p></w:endnote>';
-  const path = await document("notes.docx", withNotes(body, "<broken>", end));
+  const invalid = noteParts(bodyWithNotes, "<broken>", endnote);
+  const path = await document("notes.docx", zipSync(invalid));
   expect(await documents(path)).toEqual(["Body\n\nEnd"]);
-  const archive = Buffer.from(withNotes(body, foot, end));
+  const foot = '<w:footnote w:id="1"><w:p>Foot</w:p></w:footnote>';
+  const parts = noteParts(bodyWithNotes, foot, endnote);
+  const archive = Buffer.from(zipSync(parts));
   const name = "word/footnotes.xml";
   const central = archive.lastIndexOf(name) - 46;
   for (const [offset, value] of [
@@ -664,9 +651,8 @@ test("a damaged or duplicate note part leaves other DOCX text intact", async () 
     expect(await documents(path)).toEqual(["Body\n\nEnd"]);
   }
   const alias = "word/footnote2.xml";
-  const duplicate = Buffer.from(
-    zipSync({ ...unzipSync(archive), [alias]: strToU8("other") }),
-  );
+  parts[alias] = strToU8("other");
+  const duplicate = Buffer.from(zipSync(parts));
   for (const offset of [duplicate.indexOf(alias), duplicate.lastIndexOf(alias)])
     duplicate.write(name, offset);
   await writeFile(path, duplicate);
@@ -687,14 +673,13 @@ test("only a successfully parsed DOCX footnote can reference an endnote", async 
     '<w:footnote w:id="8"><w:p>Deleted row note.</w:p></w:footnote>';
   const endnotes =
     '<w:endnote w:id="2"><w:p>End via footnote.</w:p></w:endnote>';
-  const path = await document(
-    "extra.docx",
-    withNotes(body, footnotes, endnotes),
-  );
+  const parts = noteParts(body, footnotes, endnotes);
+  const path = await document("extra.docx", zipSync(parts));
   expect(await documents(path)).toEqual([
     "Body.\nResult\n\nFoot.\n\nSecond foot.\n\nEnd via footnote.",
   ]);
-  await writeFile(path, withNotes(body, footnotes + "<broken>", endnotes));
+  const broken = noteParts(body, footnotes + "<broken>", endnotes);
+  await writeFile(path, zipSync(broken));
   expect(await documents(path)).toEqual(["Body.\nResult\n"]);
 });
 
@@ -706,7 +691,8 @@ test("discards DOCX note references with an outer field instruction", async () =
   const footnotes =
     '<w:footnote w:id="1"><w:p>Instruction</w:p></w:footnote>' +
     '<w:footnote w:id="2"><w:p>Result</w:p></w:footnote>';
-  const path = await document("fields.docx", withNotes(body, footnotes));
+  const parts = noteParts(body, footnotes);
+  const path = await document("fields.docx", zipSync(parts));
   expect(await documents(path)).toEqual(["Body\n\nResult"]);
 });
 
@@ -719,10 +705,8 @@ test("only matching DOCX notes can contribute text and references", async () => 
   const endnotes =
     '<w:endnote w:id="2"><w:p>End</w:p></w:endnote>' +
     '<w:endnote w:id="3"><w:p>Loose</w:p></w:endnote>';
-  const path = await document(
-    "notes.docx",
-    withNotes(body, footnotes, endnotes),
-  );
+  const parts = noteParts(body, footnotes, endnotes);
+  const path = await document("notes.docx", zipSync(parts));
   expect(await documents(path)).toEqual(["Body\n\nFoot\n\nEnd"]);
 });
 
