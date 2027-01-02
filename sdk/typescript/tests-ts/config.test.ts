@@ -1,8 +1,16 @@
+import { shouldScheduleNativeSandboxTests } from "./support/native-sandbox.js";
 import type { CodexOptions, ThreadOptions } from "@openai/codex-sdk";
 import { preparedRuntime } from "./support/api-events.js";
 import { policyGit, policyPlugin } from "./support/security-policy.js";
 import { nodeCommand } from "./support/shell.js";
-import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rmdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { parse } from "smol-toml";
@@ -61,16 +69,11 @@ test("inline Codex overrides preserve literal keys and string values", () => {
   expect(parse(`responses_api_metadata=${inlineToml(metadata)}`)).toEqual({
     responses_api_metadata: metadata,
   });
-  expect(
-    parse(
-      `permissions=${inlineToml({
-        review: { filesystem: { "path.with.dots/雪\u007f": "deny" } },
-      })}`,
-    ),
-  ).toEqual({
-    permissions: {
-      review: { filesystem: { "path.with.dots/雪\u007f": "deny" } },
-    },
+  const permissions = {
+    review: { filesystem: { "path.with.dots/雪\u007f": "deny" } },
+  };
+  expect(parse(`permissions=${inlineToml(permissions)}`)).toEqual({
+    permissions,
   });
   for (const value of ["\ud800", "\udc00"]) {
     expect(() => parse(`model=${quoteTomlString(value)}`)).toThrow();
@@ -79,25 +82,6 @@ test("inline Codex overrides preserve literal keys and string values", () => {
     ).toThrow();
   }
 });
-
-test.each([
-  ["absent", undefined],
-  ["null", null],
-])(
-  "omits an optional %s profile selector before native configuration",
-  async (_name, profile) => {
-    const config = await mergedCodexConfig({
-      codexOverrides: {
-        ...(profile === undefined ? {} : { profile }),
-        model: "synthetic-selected-model",
-      },
-    });
-    expect(resolveCodexProfile(config)).toMatchObject({
-      model: "synthetic-selected-model",
-    });
-    expect(resolveCodexProfile(config)).not.toHaveProperty("profile");
-  },
-);
 
 test("inline Codex overrides omit optional null fields like the file writer", async () => {
   for (const value of [null, { args: ["fixture", null] }]) {
@@ -111,18 +95,25 @@ test("inline Codex overrides omit optional null fields like the file writer", as
     },
   };
   const root = await temporaryDirectory();
+  const model = "synthetic-selected-model";
+  const codexOverrides = { model, model_providers: provider };
   const config = await mergedCodexConfig({
-    codexOverrides: { model_providers: provider },
+    codexOverrides: { ...codexOverrides, profile: null },
   });
+  const resolved = resolveCodexProfile(config);
+  const absent = await mergedCodexConfig({ codexOverrides });
+  expect(resolveCodexProfile(absent)).toEqual(resolved);
+  expect(resolved["model"]).toBe(model);
+  expect(resolved).not.toHaveProperty("profile");
   const path = join(root, "config.toml");
   await writeCodexConfig(path, config);
   const written = parse(await readFile(path, "utf8"));
-  expect(
-    parse(`model_providers = ${inlineToml(provider)}`)["model_providers"],
-  ).toEqual(written["model_providers"]);
-  expect(written["model_providers"]).toEqual({
+  const flags = modelProviderConfigOverride({ model_providers: provider });
+  const expected = {
     fixture: { auth: { command: "synthetic-helper" }, enabled: true },
-  });
+  };
+  expect(parse(flags.join("\n"))).toEqual({ model_providers: expected });
+  expect(written["model_providers"]).toEqual(expected);
 });
 
 test("reports null array entries when resolving a Codex profile", () => {
@@ -187,21 +178,6 @@ function macOsSandboxUnavailable(): boolean {
     result.exitCode !== 0 &&
     new TextDecoder().decode(result.stderr).trim() ===
       "sandbox-exec: sandbox_apply: Operation not permitted"
-  );
-}
-
-function shouldScheduleNativeSandboxTests(
-  platform: NodeJS.Platform,
-  environment: NodeJS.ProcessEnv,
-): boolean {
-  if (platform !== "win32") return true;
-  const setting =
-    environment["CODEX_SECURITY_TEST_WINDOWS_SANDBOX"]?.toLowerCase();
-  if (setting === "1" || setting === "true") return true;
-  if (setting === "0" || setting === "false") return false;
-  return (
-    environment["GITHUB_ACTIONS"] === "true" &&
-    environment["RUNNER_ENVIRONMENT"] === "github-hosted"
   );
 }
 
@@ -287,7 +263,7 @@ try {
   expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
 }
 
-async function scanSandboxFixture() {
+async function scanSandboxFixture(codexOverrides: JsonObject = {}) {
   await waitForWindowsSandboxSetup();
   sandboxFixtureUsed = true;
   const root = await temporaryDirectory();
@@ -301,9 +277,10 @@ async function scanSandboxFixture() {
     prepareOutputDir(workspace, "sandbox-fixture"),
     mkdir(temporary, { recursive: true }),
   ]);
+  const config = await mergedCodexConfig({ codexOverrides });
   await writeCodexConfig(
     join(codexHome, "config.toml"),
-    scanRuntimeCodexConfig(await mergedCodexConfig({}), codexHome),
+    resolveCodexProfile(scanRuntimeCodexConfig(config, codexHome)),
   );
   return {
     root,
@@ -866,32 +843,38 @@ ca-certificate = "~/certificates/ca.pem"
     },
   );
 
-  test("retains the Windows sandbox in the hardened scan profile", async () => {
-    const merged = await mergedCodexConfig({});
-
-    expect(scanRuntimeCodexConfig(merged)).toMatchObject({
+  test("the pinned Codex CLI reads the hardened scan config with the selected Windows sandbox", async () => {
+    const { codexHome, workspace, environment } = await scanSandboxFixture({
+      ...explicit,
+      profile: "review",
+      profiles: { review: legacy },
+    });
+    const config = parse(
+      await readFile(join(codexHome, "config.toml"), "utf8"),
+    );
+    expect(config).toMatchObject({
       windows: { sandbox: "elevated" },
+      features: { elevated_windows_sandbox: true },
       default_permissions: "codex_security_scan",
       permissions: {
         codex_security_scan: {
           filesystem: {
             ":root": "read",
             ":workspace_roots": "write",
+            [codexHome]: { ".": "deny" },
           },
         },
       },
     });
-  });
-
-  test("writes scan permissions accepted by the pinned Codex CLI", async () => {
-    const { codexHome, workspace, environment } = await scanSandboxFixture();
     const result = runPinnedCodex(
       codexHome,
       ["--cd", workspace, "features", "list"],
       environment,
     );
     expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
-    expect(result.stdout.length).toBeGreaterThan(0);
+    expect(new TextDecoder().decode(result.stdout)).toMatch(
+      /^multi_agent_v2[ \t]+.*\btrue\s*$/mu,
+    );
   });
 
   test.skipIf(skipNativeSandboxTests)(
@@ -952,6 +935,21 @@ ca-certificate = "~/certificates/ca.pem"
           "sandbox",
           "--config",
           "permissions.codex_security_scan.network.enabled=true",
+          // Mirror the SDK launch. Windows needs named read roots for a
+          // private checkout and the plugin containing the helper.
+          ...(process.platform === "win32"
+            ? [
+                "--config",
+                "permissions.codex_security_scan.filesystem=" +
+                  inlineToml({
+                    ":root": "read",
+                    ":workspace_roots": "write",
+                    [codexHome]: { ".": "deny" },
+                    [repository]: { ".": "read" },
+                    [PLUGIN_ROOT]: { ".": "read" },
+                  }),
+              ]
+            : []),
           "--permission-profile",
           "codex_security_scan",
           "--cd",
@@ -1203,36 +1201,6 @@ ca-certificate = "~/certificates/ca.pem"
     },
   );
 
-  test("writes selected profile sandbox settings accepted by the pinned Codex CLI", async () => {
-    const root = await temporaryDirectory();
-    const path = join(root, "config.toml");
-    const config = await mergedCodexConfig({
-      codexOverrides: {
-        profile: "elevated",
-        profiles: {
-          elevated: {
-            features: { elevated_windows_sandbox: true },
-          },
-        },
-      },
-    });
-    await writeCodexConfig(path, resolveCodexProfile(config));
-
-    expect(parse(await readFile(path, "utf8"))).toMatchObject({
-      features: { elevated_windows_sandbox: true },
-      windows: { sandbox: "elevated" },
-    });
-
-    const result = runPinnedCodex(root, ["mcp", "list", "--json"]);
-    if (result.exitCode !== 0) {
-      throw new Error(
-        `The pinned Codex CLI rejected the selected Windows sandbox profile: ${new TextDecoder().decode(result.stderr)}`,
-      );
-    }
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout.length).toBeGreaterThan(0);
-  });
-
   test("rejects prototype-bearing override keys", async () => {
     for (const key of ["__proto__", "constructor", "prototype"]) {
       await expect(
@@ -1314,6 +1282,17 @@ ca-certificate = "~/certificates/ca.pem"
       );
     },
   );
+
+  test("discards private settings after a failed replacement and permits retry", async () => {
+    const home = await temporaryDirectory();
+    const path = join(home, "config.toml");
+    await mkdir(path);
+    await expect(writeCodexConfig(path, { model: "first" })).rejects.toThrow();
+    expect(await readdir(home)).toEqual(["config.toml"]);
+    await rmdir(path);
+    await writeCodexConfig(path, { model: "second" });
+    expect(parse(await readFile(path, "utf8"))).toEqual({ model: "second" });
+  });
 
   test("writes nested hook tables and numeric overrides as private TOML", async () => {
     const path = join(await temporaryDirectory(), "home", "config.toml");

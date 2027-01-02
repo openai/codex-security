@@ -139,7 +139,10 @@ export async function* rolloutLines(path: string, verifyEnd = true) {
     : input;
   const pending: Buffer[] = [];
   try {
-    for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
+    const chunks: AsyncIterable<Buffer> = stream.iterator({
+      destroyOnReturn: false,
+    });
+    for await (const chunk of chunks) {
       let start = 0;
       while (start < chunk.length) {
         const end = chunk.indexOf(10, start);
