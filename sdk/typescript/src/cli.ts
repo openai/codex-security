@@ -273,7 +273,6 @@ import {
   isGitLabRemote,
   publishPatchReview,
   resolvePatchReviewPublisher,
-  type RunPatchReviewCommand,
 } from "./patch-publication.js";
 import { DEFAULT_DEDUPE_CONCURRENCY } from "./deduplication/deduplication.js";
 import {
@@ -9490,11 +9489,9 @@ export async function main(
               ? { patchId: selected.scanId, introduction: PATCH_PR_BODY }
               : directPatchDetails(positionals, imports);
             pullRequest = await createPatchPullRequest(
-              repository,
               patchId,
               publication,
               errorOutput,
-              dependencies,
               patchRisk,
               introduction,
             );
@@ -11699,19 +11696,31 @@ async function capturePatchTarget(
     return { digest, directory, origin, destinations };
   };
   const initial = await read(saved);
-  return {
+  const target = {
     digest: initial.digest,
-    publisher(run: RunPatchReviewCommand) {
+    publisher(signal?: AbortSignal) {
       if (initial.destinations === false)
         throw new CodexSecurityError(
           "Publishing a patch requires an origin remote. Local edits were kept for review.",
         );
-      return resolvePatchReviewPublisher(
+      const run = async (
+        command: "git" | "gh" | "glab",
+        args: readonly string[],
+      ) => {
+        signal?.throwIfAborted();
+        if (command !== "git" || args[0] === "push") {
+          await target.check();
+          signal?.throwIfAborted();
+        }
+        return dependencies.runRepositoryCommand(command, args, repository);
+      };
+      const publisher = resolvePatchReviewPublisher(
         initial.destinations.replace(/\r?\n$/u, ""),
         dependencies.environment,
         run,
         initial.origin ? initial.origin.replace(/\r?\n$/u, "") : undefined,
       );
+      return { publisher, run };
     },
     async check() {
       const { digest, directory } = await read();
@@ -11725,30 +11734,11 @@ async function capturePatchTarget(
         );
     },
   };
-}
-
-function preparePatchPublisher(
-  repository: string,
-  dependencies: CliDependencies,
-  target: Awaited<ReturnType<typeof capturePatchTarget>>,
-  signal?: AbortSignal,
-) {
-  const run = async (
-    command: "git" | "gh" | "glab",
-    args: readonly string[],
-  ) => {
-    signal?.throwIfAborted();
-    if (command !== "git" || args[0] === "push") {
-      await target.check();
-      signal?.throwIfAborted();
-    }
-    return dependencies.runRepositoryCommand(command, args, repository);
-  };
-  return { publisher: target.publisher(run), run };
+  return target;
 }
 
 async function publishPatchBranch(
-  { publisher, run }: ReturnType<typeof preparePatchPublisher>,
+  { publisher, run }: ReturnType<PatchPublication["target"]["publisher"]>,
   branch: string,
   commit: string,
   status: PatchApproval,
@@ -11831,7 +11821,7 @@ async function resumePatchPullRequest(
     await saved(patchTargetKey(branch), ""),
   );
   return publishPatchBranch(
-    preparePatchPublisher(repository, dependencies, target),
+    target.publisher(),
     branch,
     commit,
     status,
@@ -11945,6 +11935,7 @@ async function prepareSavedPatchPublication(
   return {
     status,
     target,
+    git,
     parent,
     worktree,
     isClean: dirty.size === 0,
@@ -12098,36 +12089,27 @@ async function prepareSavedPatchPublication(
 }
 
 async function createPatchPullRequest(
-  repository: string,
   patchId: string,
   selection: PatchPublication,
   stderr: Writable,
-  dependencies: CliDependencies,
   patchRisk?: PatchRiskAssessment,
   introduction = PATCH_PR_BODY,
   signal?: AbortSignal,
 ): Promise<{ branch: string; url: string } | undefined> {
-  const { status } = selection;
+  const { status, git } = selection;
   if (!selection.hasChanges) {
     stderr.write(`No ${status} patch changes to publish.\n`);
     return;
   }
 
   // A saved commit is bound to these settings, so resolve them before committing.
-  const publication = preparePatchPublisher(
-    repository,
-    dependencies,
-    selection.target,
-    signal,
-  );
+  const publication = selection.target.publisher(signal);
   const body =
     patchRisk === undefined
       ? introduction
       : `${introduction}\n\n## Patch risk assessment\n\n${patchRisk.summary}`;
-  const run = (args: string[]) =>
-    dependencies.runRepositoryCommand("git", args, repository);
   const name = `codex-security/patch-${patchId.replaceAll(/[^a-z\d._-]/giu, "-")}`;
-  const refs = await run([
+  const refs = await git([
     "for-each-ref",
     "--format=%(refname:lstrip=-2)",
     `refs/heads/${name}*`,
@@ -12141,14 +12123,11 @@ async function createPatchPullRequest(
   );
   const commit = await selection.commit(branch, stderr, signal);
   try {
-    await run(["config", "--local", patchPullRequestBodyKey(branch), body]);
-    await run([
-      "config",
-      "--local",
-      patchTargetKey(branch),
-      selection.target.digest,
-    ]);
-    await run(["config", "--local", patchCommitKey(branch, status), commit]);
+    const save = (key: string, value: string) =>
+      git(["config", "--local", key, value]);
+    await save(patchPullRequestBodyKey(branch), body);
+    await save(patchTargetKey(branch), selection.target.digest);
+    await save(patchCommitKey(branch, status), commit);
   } catch (error) {
     throw new CodexSecurityError(
       `Could not save publication details for ${commit} on ${branch}: ${diagnosticValue(error)}`,
@@ -14110,11 +14089,9 @@ async function runMultiPassPatches(
   signal.throwIfAborted();
   if (publication) {
     const pullRequest = await createPatchPullRequest(
-      repository,
       options.patchId,
       publication,
       stderr,
-      local,
       patchRisk,
       descriptions
         .map(({ patch: { finalVerification, score, feedback }, body }) => {
@@ -16777,11 +16754,9 @@ async function executeScan(
       }
       if (publication && patchStatus === 0) {
         const pullRequest = await createPatchPullRequest(
-          repository,
           selected.scanId,
           publication,
           errorOutput,
-          dependencies,
         );
         if (pullRequest !== undefined) {
           scanData.pullRequest = pullRequest;

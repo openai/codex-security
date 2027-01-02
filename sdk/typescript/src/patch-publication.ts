@@ -26,7 +26,7 @@ export interface PatchReviewPublisher {
   createDraft(request: PatchReviewRequest): Promise<string>;
 }
 
-export type RunPatchReviewCommand = (
+type RunPatchReviewCommand = (
   command: "gh" | "glab",
   args: readonly string[],
 ) => Promise<string>;
