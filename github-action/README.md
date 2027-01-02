@@ -395,6 +395,10 @@ Keep unrelated credentials and deployment steps in separate jobs.
 - Set `paths` to newline-separated files or folders to scan part of a repository.
   Names such as `src/[slug]/page.tsx` are literal paths; glob characters are not expanded.
   This requires repository scope.
+- PR diff scans use the unique merge base by default. If Git finds multiple
+  merge bases, the Action fails before scanning. Update the PR branch from
+  its target branch or set `diff-base` to the commit you want to compare
+  with the PR head.
 - For diff scans outside PR events, set `diff-base`. Use a full ref such as
   `refs/heads/release` or a commit ID if a branch and tag share a name.
   The Action checks that the scan identifies the requested base and head.
@@ -547,20 +551,16 @@ under `pull_request_target`.
 ## Runtime
 
 The Action installs a pinned CLI release from npm using a committed dependency
-lock. It runs on Linux x64 with the GitHub Actions Node 24 runtime. Codex uses
-the system Bubblewrap from `PATH`. See [Ubuntu sandbox setup](#ubuntu-sandbox-setup)
-for VM setup and requirements for self-hosted runners and job containers.
+lock. The release workflow updates the lock after verifying the published CLI.
+The Action runs on Linux x64 with the runner’s built-in Node 24 runtime.
+The pinned CLI requires Node 24.15.0 or later in the 24.x series. Its
+helpers run without Python. Codex uses the system Bubblewrap from `PATH`.
+See [Ubuntu sandbox setup](#ubuntu-sandbox-setup) for VM setup and requirements
+for self-hosted runners and job containers.
 
 Install npm and Node.js outside the checkout. The Action searches the runner’s
 `PATH` and skips checkout directories and links back into them. Use
 `actions/setup-node` to select an installation.
-
-Releases with the legacy database helper also need Python 3.11 or later
-outside the checkout. GitHub-hosted Ubuntu 24.04 includes Python. Use
-`actions/setup-python` to select another installation.
-Python helpers preserve the selected virtual environment and library settings.
-The release workflow updates the lock after verifying the published CLI.
-Node-only releases skip interpreter discovery.
 
 The scan coordinator and Deep Scan workers retain the runner's process tracking
 marker. Pass the environment variables listed under [Inference providers](#inference-providers)
@@ -632,8 +632,8 @@ containers supply their own sandbox.
 
 ## Development
 
-From the repository root, use Node.js 24 to check the committed files and audit
-both dependency locks.
+From the repository root, use Node.js 24.15.0 or later in the 24.x series to
+check the committed files and audit both dependency locks.
 
 ```bash
 npm --prefix github-action ci --ignore-scripts --no-audit --no-fund
@@ -684,7 +684,7 @@ Inputs are strings. Quote booleans and use newline-separated literal paths for l
 | `repository` | `${{ github.workspace }}` | Checkout root. Use paths to select folders within the checkout. |
 | `scope` | `repository` | repository scans the checkout or selected paths; diff scans changes from a base revision. |
 | `paths` | Unset | Files or folders relative to the checkout, one literal path per line. Requires scope: repository; glob patterns are not expanded. |
-| `diff-base` | Unset | Diff base revision. Defaults to the PR merge base; required outside PRs when scope is diff. |
+| `diff-base` | Unset | Comparison revision for diff scans. Defaults to the PR's unique merge base. Required when there is no PR or no unique merge base. |
 | `mode` | `standard` | standard or deep. Deep supports repository scans, including selected paths; not diff scans. |
 | `provider` | `openai` | Inference provider: openai, openrouter, fireworks, or amazon-bedrock. Pass its credentials to the scan step. |
 | `model` | Unset | Model used for the scan. Defaults to gpt-5.6-sol for OpenAI; other providers require an explicit model ID. Cost limits require CLI pricing support for the model. |

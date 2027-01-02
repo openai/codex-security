@@ -31,12 +31,15 @@ function compare(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-export function stableJson(value: unknown): string {
+export function candidateLine(candidate: z.infer<typeof discoveryCandidate>) {
+  return stableJson(candidate) + "\n";
+}
+
+function stableJson(value: unknown): string {
   return JSON.stringify(value, jsonFields);
 }
 
-export const pathKey = (value: string) =>
-  windows ? value.toLowerCase() : value;
+const pathKey = (value: string) => (windows ? value.toLowerCase() : value);
 
 function inside(path: string, root: string, allowMissing = false): string {
   const result = windows
@@ -74,7 +77,7 @@ export function candidateRelativePath(value: unknown): string {
   return raw;
 }
 
-export function relativeFile(
+function relativeFile(
   value: unknown,
   root: string,
   sources?: ReadonlyMap<string, CandidateSource>,
@@ -373,11 +376,13 @@ export interface CandidateNormalizationInput {
   candidates: unknown[];
 }
 
-export function normalizeCandidateBatch(input: CandidateNormalizationInput) {
-  const normalizer = createCandidateNormalizer(input);
-  for (const [index, candidate] of input.candidates.entries()) {
+export function visitCandidates<T>(
+  candidates: T[],
+  visit: (candidate: T) => void,
+) {
+  for (const [index, candidate] of candidates.entries()) {
     try {
-      normalizer.add(candidate);
+      visit(candidate);
     } catch (error) {
       throw new Error(
         `discovery candidates: candidate input row ${index + 1}: ${(error as Error).message}`,
@@ -385,6 +390,11 @@ export function normalizeCandidateBatch(input: CandidateNormalizationInput) {
       );
     }
   }
+}
+
+export function normalizeCandidateBatch(input: CandidateNormalizationInput) {
+  const normalizer = createCandidateNormalizer(input);
+  visitCandidates(input.candidates, normalizer.add);
   return normalizer.finish();
 }
 
@@ -472,7 +482,7 @@ export function normalizeCandidatesCommand(
     }
     const combined = normalizer.finish();
     function* rows() {
-      for (const row of combined) yield stableJson(row) + "\n";
+      for (const row of combined) yield candidateLine(row);
     }
     replaceFile(output, rows());
     console.log(

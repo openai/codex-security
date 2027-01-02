@@ -1,3 +1,4 @@
+import { storedCompletionWarnings } from "./scan-summary";
 import { hash } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -5,7 +6,7 @@ import * as z from "zod/v4";
 import { recordSealedFindingUpdates } from "./finding-updates";
 import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
-import { isRecord } from "../record";
+import { isArray, isRecord } from "../record";
 import {
   bindFinalizationInputs,
   prepareScanFinalization,
@@ -85,8 +86,11 @@ export function checkFindingScope(
 ) {
   const scan = completionScan(db, resolveScanId(db, request.scanId));
   const findings = request.locations.map((locations) => ({
-    locations: Array.isArray(locations)
-      ? locations.filter((location) => typeof location?.path === "string")
+    locations: isArray(locations)
+      ? locations.filter(
+          (location): location is { path: string } =>
+            isRecord(location) && typeof location.path === "string",
+        )
       : [],
   }));
   const included = new Set(registeredFindings(scan, findings));
@@ -202,7 +206,7 @@ async function measuredCost(
       if (usage.coverage === "complete") usage.coverage = "partial";
       usage.warnings = [
         ...new Set([
-          ...(Array.isArray(usage.warnings) ? usage.warnings : []),
+          ...(isArray(usage.warnings) ? usage.warnings : []),
           "turn_in_progress",
         ]),
       ].sort();
@@ -231,7 +235,7 @@ async function sealScanLocked(
     return completionContext(
       db,
       id,
-      JSON.parse(String(scan.completion_warnings_json)),
+      storedCompletionWarnings(scan.completion_warnings_json),
     );
   }
   authorize(db, req);
@@ -258,9 +262,7 @@ async function sealScanLocked(
         "Expected a sealed manifest for the completed scan.",
       );
   }
-  const warnings = JSON.parse(
-    String(scan.completion_warnings_json),
-  ) as string[];
+  const warnings = storedCompletionWarnings(scan.completion_warnings_json);
   const warn = (message: string | null | undefined) => {
     if (message && !warnings.includes(message)) warnings.push(message);
   };

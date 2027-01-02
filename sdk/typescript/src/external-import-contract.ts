@@ -10,7 +10,10 @@ import type {
   ExternalFindingContracts,
   FindingImportRequest,
 } from "./external-import-models.js";
-import { isRecord, wireJson } from "./record.js";
+import { isGitHubCloudHost } from "./git-remote.js";
+import { stripGitSuffix } from "./repository-origin.js";
+import { checkEmittedJsonNumber, isRecord } from "./record.js";
+export { checkEmittedJsonNumber } from "./record.js";
 
 const SCANNER_IMPORT_MEDIA_TYPE =
   "application/vnd.openai.codex-security.scanner-imports.v1+json";
@@ -69,18 +72,17 @@ function githubCaseKey(value: string): string {
  * GitHub repository paths are case-insensitive; unknown VCS hosts stay strict.
  * Keep protocols and explicit ports distinct, matching the Cloud URL contract. */
 export function repositoryUrlKey(value: string): string {
-  const normalized = value.replace(/\/$/u, "").replace(/\.git$/u, "");
-  const parts = /^(https?):\/\/([^/?#]+)((?:\/[^?#]*)?)((?:[?#].*)?)$/iu.exec(
-    normalized,
-  );
-  if (!parts) return normalized;
-  const authority = parts[2]!.toLowerCase();
-  const hostname = authority.replace(/:\d+$/u, "");
-  const path =
-    hostname === "github.com" || hostname.endsWith(".ghe.com")
-      ? githubCaseKey(parts[3]!)
-      : parts[3]!;
-  return `${parts[1]!.toLowerCase()}://${authority}${path}${parts[4]!}`;
+  return repositoryAddressKey(value, true);
+}
+
+export function repositoryAddressKey(value: string, knownSuffix: boolean) {
+  const parts = /^(https?:\/\/)([^/?#]+)([^?#]*)(.*)$/isu.exec(value);
+  let path = (parts?.[3] ?? value).replace(/\/$/u, "");
+  if (knownSuffix) path = stripGitSuffix(path);
+  if (!parts) return path;
+  const host = parts[2]!.toLowerCase();
+  if (isGitHubCloudHost(host.replace(/:\d+$/u, ""))) path = githubCaseKey(path);
+  return parts[1]!.toLowerCase() + host + path + parts[4]!;
 }
 
 // Cloud's import catalog contains GitHub repositories, including custom Enterprise
@@ -219,7 +221,8 @@ function validator<K extends keyof ImportModels>(
         normalizeEvidenceDetails(input.evidence, target);
       if (model === "request" && "items" in input && Array.isArray(input.items))
         for (const item of input.items)
-          normalizeEvidenceDetails(item?.evidence, target);
+          if (isRecord(item))
+            normalizeEvidenceDetails(item["evidence"], target);
     }
     if (!check(input))
       throw new Error(
@@ -237,35 +240,6 @@ export const validateImportReceipt = validator("receipt");
 export const validateRepositories = validator("repositories");
 export const validateSourceReports = validator("source_reports");
 export const validateSourceReport = validator("source_report");
-
-// Normalize equivalent JSON numbers exactly. Keep very large exponents compact.
-export function canonicalNumber(token: string, fixedDigits = 21): string {
-  const [, sign = "", integer, fraction = "", exponent = "0"] =
-    /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/iu.exec(token)!;
-  const significant = (integer + fraction).replace(/^0+/u, "");
-  if (!significant) return "0";
-  let end = significant.length;
-  while (significant[end - 1] === "0") end--;
-  const digits = significant.slice(0, end);
-  const point = BigInt(exponent) + BigInt(significant.length - fraction.length);
-  // Ordinary evidence follows JSON.stringify’s fixed/scientific notation thresholds.
-  if (point > -6n && point <= BigInt(fixedDigits)) {
-    const split = Number(point);
-    if (split <= 0) return sign + "0." + "0".repeat(-split) + digits;
-    if (split >= digits.length) return sign + digits.padEnd(split, "0");
-    return sign + digits.slice(0, split) + "." + digits.slice(split);
-  }
-  const trailing = digits.slice(1);
-  const scientific = point - 1n;
-  return (
-    sign +
-    digits.charAt(0) +
-    (trailing ? "." + trailing : "") +
-    "e" +
-    (scientific >= 0n ? "+" : "") +
-    scientific
-  );
-}
 
 export function requireSafeJsonInteger(value: number, label: string): void {
   if (Number.isInteger(value) && !Number.isSafeInteger(value))
@@ -292,7 +266,7 @@ export function validateExternalReport(
   serializeImportJson(report, checkReportNumber);
 }
 
-export function validateCodeLineRange(
+function validateCodeLineRange(
   firstLine: number | null | undefined,
   endLine: number | null | undefined,
 ) {
@@ -417,38 +391,16 @@ function cloudNumberByteAdjustment(value: number): number {
   return cloud.length - wire.length;
 }
 
-type ValidateNumber = (value: number) => void;
-const evidenceNumber: ValidateNumber = (value) =>
-  requireJsonNumber(value, "Evidence");
+const evidenceNumber = (value: number) => requireJsonNumber(value, "Evidence");
 
-/** Check the numeric value JSON emits before parsing can round a raw decimal. */
-export function checkEmittedJsonNumber(
-  value: unknown,
-  check: ValidateNumber,
-): number | undefined {
-  if (typeof value === "number") {
-    check(value);
-    return value;
-  }
-  if (!wireJson.isRawJSON?.(value)) return;
-  const token: unknown = JSON.parse(value.rawJSON);
-  if (typeof token !== "number") return;
-  check(token);
-  if (canonicalNumber(value.rawJSON) !== String(token))
-    throw new Error(
-      "Raw JSON number loses precision when converted to a JavaScript number. Export the value as a string to preserve it exactly.",
-    );
-  return token;
-}
-
-const reportNumber: ValidateNumber = (value) =>
+const reportNumber = (value: number) =>
   requireJsonNumber(value, "Scanner report");
 
 export function checkReportNumber(value: unknown): void {
   checkEmittedJsonNumber(value, reportNumber);
 }
 
-export class CloudEvidenceDepthError extends Error {
+class CloudEvidenceDepthError extends Error {
   constructor() {
     super("Evidence exceeds the Cloud JSON depth limit of 20.");
   }
@@ -506,7 +458,7 @@ function validateRawEvidence(
     ancestors.length = depth;
     if (ancestors.includes(value)) continue;
     ancestors[depth] = value;
-    for (const child of Object.values(value)) {
+    for (const child of Object.values(value) as unknown[]) {
       if (target === "cloud" && depth >= 20)
         throw new CloudEvidenceDepthError();
       if (typeof child === "number") evidenceNumber(child);

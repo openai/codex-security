@@ -3,23 +3,20 @@ import { hash } from "node:crypto";
 import { EOL } from "node:os";
 import Papa from "papaparse";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   renderFindingsCsv,
   renderServiceNowAvit,
 } from "../../../plugins/codex-security/mcp-app/src/findings-csv.js";
 import type { Finding, FindingsDocument } from "../src/models.js";
 
-const plugin = fileURLToPath(
-  new URL("../../../plugins/codex-security/", import.meta.url),
+const fixture = readFileSync(
+  new URL(
+    "../../../plugins/codex-security/examples/legacy-completed-scan/findings.json",
+    import.meta.url,
+  ),
+  "utf8",
 );
-
-function finding(): Finding {
-  const path = join(plugin, "examples/legacy-completed-scan/findings.json");
-  return (JSON.parse(readFileSync(path, "utf8")) as FindingsDocument)
-    .findings[0]!;
-}
+const finding = () => (JSON.parse(fixture) as FindingsDocument).findings[0]!;
 
 // Lock the original export bytes, including record endings and spreadsheet escaping.
 test.each(["repository", "deep_repository", "scoped_path"])(
@@ -176,8 +173,10 @@ test("AVIT maps each finding independently while preserving the application row"
   const application = defaults
     .replace("Invoice Desk", "Billing")
     .replace("Requester,,,", "Requester,stale,,");
+  // User-defined columns can exceed the old CSV reader's 128 KiB limit.
+  const release = "v1, beta " + "x".repeat(131_073);
   const template = Buffer.from(
-    "\uFEFF" + columns + "\r\n\r\n" + application + ',"v1, beta"\r\n  \r\n',
+    "\uFEFF" + columns + "\r\n\r\n" + application + `,"${release}"\r\n  \r\n`,
   );
   const first = finding(),
     second = finding();
@@ -188,11 +187,12 @@ test("AVIT maps each finding independently while preserving the application row"
   second.locations = [
     { role: "root_control", path: "src/queue.ts", startLine: 8 },
   ];
-  second.findingId += "-second";
+  second.findingId = "csf_" + "a".repeat(24);
   second.taxonomy.cwe = [];
   second.severity.level = "informational";
   second.summary = "x".repeat(1200);
-  second.attackPath = { steps: ["=Read the cell", "Inspect the result."] };
+  second.title = 'Input",=1+1\r\n=2+2';
+  second.attackPath = { steps: ["  =SUM(1,2)", "Inspect the result."] };
   const result = renderServiceNowAvit([first, second], template, "app.csv");
   const { data, meta, errors } = Papa.parse<Record<string, string>>(
     result.contents.toString(),
@@ -202,7 +202,7 @@ test("AVIT maps each finding independently while preserving the application row"
   expect(meta.fields).toEqual(columns.split(","));
   expect(data).toHaveLength(2);
   for (const row of data)
-    expect(row).toMatchObject({ Application: "Billing", Release: "v1, beta" });
+    expect(row).toMatchObject({ Application: "Billing", Release: release });
   expect(data[0]).toMatchObject({
     "CWE CATEGORY": "CWE-22",
     "VULNERABILITY ID": "",
@@ -212,13 +212,13 @@ test("AVIT maps each finding independently while preserving the application row"
     "CWE CATEGORY": "",
     "VULNERABILITY ID": second.findingId,
     "RISK RATING": "None",
-    "STEPS TO REPRODUCE": "\u0027=Read the cell\nInspect the result.",
+    "STEPS TO REPRODUCE": "'  =SUM(1,2)\nInspect the result.",
   });
   expect(data[0]!["TECHNICAL DETAILS"]!.split("\n")[0]).toBe(
     first.findingId + " | src/report.ts:7-13",
   );
-  expect(data[1]!["TECHNICAL DETAILS"]!.split("\n")[0]).toBe(
-    second.findingId + " | src/queue.ts:8",
+  expect(data[1]!["TECHNICAL DETAILS"]).toStartWith(
+    `${second.findingId} | src/queue.ts:8\n${second.title}\n`,
   );
   expect(data[1]!["TECHNICAL DETAILS"]).toHaveLength(1000);
 });
@@ -242,6 +242,11 @@ test.each([
     "at most 255 characters",
   ],
   [
+    "application value exceeding 128 KiB",
+    example.replace("Invoice Desk", "x".repeat(131_073)),
+    "at most 255 characters",
+  ],
+  [
     "long value",
     example.replace("Invoice Desk", "😀".repeat(256)),
     "at most 255 characters",
@@ -256,21 +261,6 @@ test.each([
   expect(() =>
     renderServiceNowAvit([], Buffer.from(template), "app.csv"),
   ).toThrow(message);
-});
-
-test("AVIT length limits apply to application fields, not extra columns", () => {
-  const extra = "x".repeat(131073);
-  const template = Buffer.from(header + ",Extra\n" + defaults + "," + extra);
-  expect(
-    renderServiceNowAvit([], template, "app.csv").contents.toString(),
-  ).toContain(",Extra");
-  expect(() =>
-    renderServiceNowAvit(
-      [],
-      Buffer.from(example.replace("Invoice Desk", extra)),
-      "app.csv",
-    ),
-  ).toThrow("at most 255 characters");
 });
 
 test("AVIT templates must decode as UTF-8", () => {
