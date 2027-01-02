@@ -317,7 +317,11 @@ function packageKeys(row: NativeRecord, inventory: boolean) {
 
 type PackageIndex = Map<
   string,
-  { pkg: NativeRecord; keys: ReturnType<typeof packageKeys> } | null
+  {
+    pkg: NativeRecord;
+    keys: ReturnType<typeof packageKeys>;
+    projection?: PackageProjection;
+  } | null
 >;
 
 function indexPackages(packages: unknown): PackageIndex {
@@ -349,7 +353,7 @@ function matchingPackage(vulnerability: NativeRecord, index: PackageIndex) {
       ) &&
       supplied.every((id) => !match.keys[id] || keys[id] === match.keys[id])
     )
-      return match.pkg;
+      return match;
   }
   return null;
 }
@@ -358,15 +362,13 @@ function agreesWhenPresent(detected: unknown, inventoried: unknown): boolean {
   return !text(detected) || !text(inventoried) || detected === inventoried;
 }
 
-interface ResultContext {
-  result: { Target?: string; Type: string; Class: string };
-  packages: PackageIndex;
-  inventory: Map<NativeRecord, PackageProjection>;
-}
-
-function occurrence(entry: ResultContext, value: unknown, root: string) {
+function occurrence(
+  result: { Target?: string; Type: string; Class: string },
+  value: unknown,
+  root: string,
+) {
   const vulnerability = record(value, "Trivy vulnerability");
-  const { Target, Type } = entry.result;
+  const { Target, Type } = result;
   const advisory = requiredText(
     vulnerability["VulnerabilityID"],
     "Trivy VulnerabilityID",
@@ -379,7 +381,7 @@ function occurrence(entry: ResultContext, value: unknown, root: string) {
   const manifest = targetPath ?? text(Target);
   const concretePath = packagePath ?? pkgPath;
   return {
-    ...entry,
+    result,
     vulnerability,
     advisory,
     name,
@@ -426,7 +428,7 @@ export function trivySourcePositions(
 interface PackageProjection {
   native: NativeRecord;
   digest?: string;
-  locations: Map<string, Locations>;
+  locations: Map<string | null, Locations>;
 }
 
 interface VersionGroup {
@@ -589,17 +591,13 @@ export function normalizeTrivyFindings(
     };
     // Only occurrences span results. Package lookups and identical rows are
     // shared within one result, whose inventory supplies the declaration lines.
-    const entry: ResultContext = {
-      result: context,
-      packages: indexPackages(result["Packages"]),
-      inventory: new Map(),
-    };
+    const packages = indexPackages(result["Packages"]);
     const projected = new Set<string>();
     for (const value of vulnerabilities) {
       const position = ++output.read;
       let id: string | null = null;
       try {
-        const row = occurrence(entry, value, root);
+        const row = occurrence(context, value, root);
         id = row.id;
         const group: VersionGroup = groups.get(id) ?? {
           rows: new Map(),
@@ -612,7 +610,7 @@ export function normalizeTrivyFindings(
         validateExternalEvidenceJson(row.vulnerability, "local");
         const key = canonicalDigest(row.vulnerability);
         if (!projected.has(key)) {
-          project(row, group);
+          project(row, packages, group);
           projected.add(key);
           groups.set(id, group);
         }
@@ -658,22 +656,18 @@ export function normalizeTrivyFindings(
   }
   return output;
 
-  function project(row: ReturnType<typeof occurrence>, group: VersionGroup) {
-    const {
-      result,
-      packages,
-      inventory,
-      vulnerability,
-      advisory,
-      name,
-      targetPath,
-    } = row;
+  function project(
+    row: ReturnType<typeof occurrence>,
+    packages: PackageIndex,
+    group: VersionGroup,
+  ) {
+    const { result, vulnerability, advisory, name, targetPath } = row;
     const identifier = vulnerability["PkgIdentifier"];
     const purl = isRecord(identifier) ? text(identifier["PURL"]) : null;
     const ecosystem =
       purl?.match(/^pkg:([a-z][a-z\d.+-]*)\//iu)?.[1]?.toLowerCase() ??
       result.Type;
-    const pkg = matchingPackage(vulnerability, packages);
+    const entry = matchingPackage(vulnerability, packages);
     const manifest = nonManifestTypes.has(result.Type) ? null : targetPath;
     // Trivy uses the same spelling for archive members and files in exploded archives.
     let declaration = row.pkgPath ? row.packagePath : manifest;
@@ -684,10 +678,9 @@ export function normalizeTrivyFindings(
       /\.(?:jar|ear|war)$/u.test(row.pkgPath)
     )
       declaration = null;
-    let cached = pkg ? inventory.get(pkg) : undefined;
-    // Archive paths can match the same inventory entry but omit a declaration.
-    const paths = JSON.stringify([targetPath, declaration]);
-    const shared = cached?.locations.get(paths);
+    // The target is fixed for this index. Only the declaration can vary.
+    let cached = entry?.projection;
+    const shared = cached?.locations.get(declaration);
     const locations = shared ?? [];
     if (!shared && targetPath && targetPath !== declaration)
       locations.push({ path: targetPath, line: null });
@@ -696,7 +689,7 @@ export function normalizeTrivyFindings(
       const lineLimit = locationLimit - locations.length;
       const lines = new Set<number>();
       for (const range of array(
-        pkg?.["Locations"] ?? [],
+        entry?.pkg["Locations"] ?? [],
         "Trivy package Locations",
       )) {
         const start = locationLine(isRecord(range) && range["StartLine"]);
@@ -705,9 +698,9 @@ export function normalizeTrivyFindings(
       if (!lines.size) locations.push({ path: declaration, line: null });
       for (const line of lines) locations.push({ path: declaration, line });
     }
-    if (pkg && !cached) {
+    if (entry && !cached) {
       const native = structuredClone(
-        pick(pkg, [
+        pick(entry.pkg, [
           "ID",
           "Name",
           "Version",
@@ -718,9 +711,9 @@ export function normalizeTrivyFindings(
         ]),
       );
       cached = { native, locations: new Map() };
-      inventory.set(pkg, cached);
+      entry.projection = cached;
     }
-    if (!shared) cached?.locations.set(paths, locations);
+    if (!shared) cached?.locations.set(declaration, locations);
     const evidence: ExternalFindingEvidence = {
       title: text(vulnerability["Title"]) ?? `${advisory} in ${name}`,
       severity: reportableScannerSeverity(vulnerability["Severity"]),
