@@ -862,10 +862,17 @@ test("standard corrections without anchors preserve triage through Stop, complet
   }
 });
 
-test("dismissing a finding titled in another script does not hide the next one", async (t) => {
+async function dismissBetweenScans(
+  t: TestContext,
+  dismissed: string,
+  next: string[],
+  nextLine = 1,
+  candidateId?: string,
+) {
   const { repo, connect } = await artifactFixture(t);
+  await writeFile(path.join(repo, fixtureFile), "exportOrders();\nsearch();\n");
   const tools = await connect();
-  async function scan(titles: string[]) {
+  async function scan(titles: string[], startLine = 1) {
     const { scanId, handoffClaimToken } = await tools.call<ScanClaim>(
       "start_codex_security_standard_scan",
       { targetPath: repo },
@@ -879,14 +886,14 @@ test("dismissing a finding titled in another script does not hide the next one",
         ...finding("output", fixtureFile),
         identity: undefined,
         title,
+        locations: [{ path: fixtureFile, startLine }],
+        extensions: { candidateId },
       })),
     });
     await tools.call(complete, claim);
     const result = await tools.call<CompletedResult>(getCompleted, claim);
     return result.findings.findings;
   }
-  const dismissed = "缺少鉴权：/用户/订单";
-  const added = "缺少鉴权：/用户订单";
   const [first] = await scan([dismissed]);
   await tools.call("set_codex_security_finding_triage", {
     occurrenceId: first!.occurrenceId,
@@ -894,16 +901,30 @@ test("dismissing a finding titled in another script does not hide the next one",
     closeReason: "false_positive",
     note: "Only administrators can access this route.",
   });
-  await scan([added, dismissed]);
+  await scan(next, nextLine);
   const page = await tools.call<{ findings: { title: string }[] }>(
     "list_codex_security_global_findings",
     { status: "open" },
   );
-  assert.deepEqual(
-    page.findings.map((row) => row.title),
-    [added],
-  );
+  return page.findings.map((row) => row.title);
+}
+
+test("dismissing a finding titled in another script does not hide the next one", async (t) => {
+  const dismissed = "缺少鉴权：/用户/订单";
+  const added = "缺少鉴权：/用户订单";
+  const open = await dismissBetweenScans(t, dismissed, [added, dismissed]);
+  assert.deepEqual(open, [added]);
 });
+
+for (const [id, title, line] of [
+  ["CAND-001", "Export", 2],
+  ["worker1-candidate-1", "Search", 1],
+  ["CAND-001", "Search", 1],
+] as const)
+  test(`dismissing ${id} does not hide ${title} at line ${line}`, async (t) => {
+    const open = await dismissBetweenScans(t, "Export", [title], line, id);
+    assert.deepEqual(open, [title]);
+  });
 
 test("a final draft can resolve a task from an overlapping progress save", async (t) => {
   const { tools, scanDir, claim } = await standardDraft(t);

@@ -1791,6 +1791,35 @@ test("derived IDs tell titles in every script apart and ignore list order", () =
   assert.equal(original["Kullanıcı girişi"], "kullan-c-girisi");
 });
 
+test("numbered candidates distinguish titles and locations independent of order", () => {
+  const row = (candidateId: string, title = "Export") => ({
+    ruleId: "example",
+    title,
+    provenance: { candidateId },
+  });
+  const anchor = (...rows: object[]) =>
+    draftApi.buildFindings(rows)[0].identity.anchor;
+  const ids = ["7", "#2", " [Finding #3] ", "xss-1", "候选-1", "w1-CAND-1"];
+  for (const id of ids)
+    assert.notEqual(anchor(row(id)), anchor(row(id, "Search")));
+  const hashed = ["candidate-df40069928449289", "candidate-4006992844928912"];
+  for (const id of ["cve-2026-1234", "export-owner", ...hashed])
+    assert.equal(anchor(row(id)), id);
+
+  const first = row("CAND-001");
+  const second = row("CAND-002");
+  assert.notEqual(anchor(first), anchor(second));
+  assert.notEqual(anchor(row("CAND-١")), anchor(row("CAND-٢")));
+  assert.equal(anchor(second), anchor(second, first));
+  const at = (...locations: object[]) => anchor({ ...first, locations });
+  const a = { path: "a.ts", startLine: 1 };
+  const b = { path: "b.ts", startLine: 1 };
+  assert.notEqual(at(a), at(b));
+  assert.notEqual(at(a), at({ ...a, startLine: 2 }));
+  assert.equal(at(a, b), at(b, { ...a, endLine: 1 }));
+  assert.equal(anchor({ ...first, identity: { anchor: "kept" } }), "kept");
+});
+
 test("duplicate instances share suffixes with unnamed findings and skip authored IDs", () => {
   const rows = [
     undefined,

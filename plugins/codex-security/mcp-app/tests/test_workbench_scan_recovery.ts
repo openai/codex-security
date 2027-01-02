@@ -257,9 +257,10 @@ test(
     const [{ scan }, saved, review] = live.documents;
     assert.equal(saved.findings.length, 1);
     assert.match(warnings.join("\n"), /finding 4: duplicate logical finding/);
-    assert.deepEqual(saved.findings[0].taxonomy.cwe, []);
-    assert.equal(saved.findings[0].writeup, undefined);
-    assert.equal(saved.findings[0].identity.anchor, "validated-1");
+    const [kept] = saved.findings;
+    assert.deepEqual(kept.taxonomy.cwe, []);
+    assert.equal(kept.writeup, undefined);
+    assert.match(kept.identity.anchor, /^validated-1-[0-9a-f]{16}$/);
     assert.equal(review.surfaces[0].disposition, "needs_follow_up");
     assert.deepEqual(
       review.deferred.map((row: { id: string }) => row.id),

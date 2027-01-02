@@ -479,6 +479,71 @@ test("a conflicting checkpoint cannot vouch for its own revised evidence", async
   );
 });
 
+const movedDrafts = ["relocated", "hoisted", "unsourced", "unrelated"];
+const retitled = ["retitled", "reportId", "ledgerRowId", "worker"];
+const archived = ["legacy", "unicode"];
+for (const variant of ["current", ...archived, ...retitled, ...movedDrafts])
+  test(`task reassigned to a numbered candidate: ${variant} evidence`, async (t) => {
+    const f = await fixture(t, "standard");
+    const task = (candidateId: string) => ({
+      deferred: [{ id: "review", ...generic, candidate: { candidateId } }],
+    });
+    const next = variant === "unicode" ? "CAND-٣" : "CAND-003";
+    const saves = ["CAND-001", next];
+    const moved = movedDrafts.includes(variant);
+    const source = { id: "source:0", finding: findingFor("source") };
+    const tracking = variant === "reportId" || variant === "ledgerRowId";
+    const revised = retitled.includes(variant) || moved;
+    if (revised) saves.push(next, "CAND-001");
+    const published: FixtureFinding[] = [];
+    for (const [i, id] of saves.entries()) {
+      const title = i < 2 ? "Missing check" : "Missing owner check";
+      const row = { ...findingFor(id), title };
+      if (variant === "hoisted" || (variant === "unsourced" && i < 2))
+        row.provenance.sourceFindings = [source];
+      if (moved && i >= 2) row.locations[0]!.startLine = 2;
+      if (variant === "worker") row.provenance.workerId = { id: "reviewer" };
+      if (tracking && i >= 2) row.extensions = { [variant]: "detail" };
+      const review = i === 0 ? task(id) : {};
+      const draft = { ...f.draft(review), findings: [row] };
+      if (archived.includes(variant)) {
+        // Earlier numbered anchors hashed only the title and source ranges.
+        const anchor =
+          id === "CAND-٣" ? "cand---3c364284cc4b0193" : id.toLowerCase();
+        published.push({ ...row, identity: { anchor } });
+        await f.checkpoint(draft);
+        const projection = f.draft({ ...review, mode: "repository" });
+        await f.checkpoint({ ...projection, findings: published });
+      } else await f.write(draft);
+      await dateDraftFiles(f.root, 100 * (i + 1), true);
+    }
+    if (variant === "unrelated" || variant === "unsourced") {
+      // Reusing a generated anchor without its source history is ambiguous.
+      const rows: FixtureFinding[] = (await readJson(f.findingsPath)).findings;
+      const missing =
+        variant === "unrelated" ? "previousFindings" : "sourceFindings";
+      for (const row of rows) delete row.provenance[missing];
+      await f.checkpoint({
+        ...f.draft({ mode: "repository" }),
+        findings: rows,
+      });
+      await assert.rejects(
+        f.writeReviewState(task(next)),
+        /ambiguous saved candidate identity/,
+      );
+      return;
+    }
+    await f.writeReviewState(task(next));
+    const { findings } = await readJson(f.findingsPath);
+    assert.equal(findings.length, 1);
+    const title = revised ? "Missing owner check" : "Missing check";
+    assert.equal(findings[0].title, title);
+    assert.equal(findings[0].locations[0].startLine, moved ? 2 : 1);
+    if (tracking) assert.equal(findings[0].extensions[variant], "detail");
+    if (variant === "hoisted")
+      assert.deepEqual(findings[0].provenance.sourceFindings, [source]);
+  });
+
 test("an authored task-like anchor is ambiguous, even if it looks generated", async (t) => {
   const f = await fixture(t, "standard");
   const old = await fixture(t, "standard");
