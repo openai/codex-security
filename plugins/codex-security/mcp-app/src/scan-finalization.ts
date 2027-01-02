@@ -747,6 +747,10 @@ export async function writePreparedScanFinalization(
     assertIdentity(reader, prepared.identity);
     await bindFinalizationInputs(prepared, versions);
     reader.verifyOutputs();
+    // Workbench can fold a legacy draft into an inline review. Recovery
+    // still needs the original coverage until the new seal is durable.
+    const retireCoverage =
+      !scan.coverageRef && versions.get(coverageFile)?.isFile();
     if (!prepared.wasSealed) {
       const warnings = [
         ...new Set(
@@ -800,7 +804,8 @@ export async function writePreparedScanFinalization(
         );
       }
       for (const [path, bytes] of authored) reader.publishFile(path, bytes);
-      if (!scan.coverageRef) reader.publishFile(coverageFile, null);
+      if (retireCoverage) reader.verifyOutputs();
+      else if (!scan.coverageRef) reader.publishFile(coverageFile, null);
     }
     if (!sealedOutput(reader, prepared, "report.md"))
       reader.publishFile("report.md", prepared.reportMarkdownBytes);
@@ -816,6 +821,15 @@ export async function writePreparedScanFinalization(
         scan.artifacts.map(({ path, sha256 }) => [path, sha256]),
       );
       await digestSealedScanFiles(scanDir, [...seal.keys()], seal, versions);
+      if (retireCoverage) {
+        try {
+          reader.publishFile(coverageFile, null);
+        } catch (error) {
+          const warning = `Sealed the scan but could not remove obsolete coverage.json: ${error instanceof Error ? error.message : String(error)}`;
+          warn(warning);
+          projectionWarnings?.push(warning);
+        }
+      }
     }
     reader.verifyOutputs();
     await publishProjections(reader, prepared, sourceRoot, projectionWarnings);

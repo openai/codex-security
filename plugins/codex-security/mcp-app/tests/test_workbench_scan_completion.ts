@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { renameSync } from "node:fs";
+import fs, { renameSync } from "node:fs";
 import { hash, randomUUID } from "node:crypto";
 import {
   cp,
@@ -13,7 +13,11 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { importPluginSource, importSource } from "./import-module.ts";
+import {
+  importPluginSource,
+  importSource,
+  syncBuiltinMocks,
+} from "./import-module.ts";
 import { apiSurface, finding } from "./scan-draft-fixture.ts";
 import { readJson, snapshotScanDraft, writeJson } from "./support/json.ts";
 import {
@@ -27,19 +31,28 @@ const { completionCommand } = (await importPluginSource(
 )) as typeof import("../src/workbench/scan-completion");
 const linux = { skip: process.platform !== "linux" };
 
+async function legacyDraft(t: TestContext) {
+  const { registerDraft, openDatabase, state, command } =
+    await createWorkbenchFixture(t);
+  const { manifest, scanDir, scanId } = await registerDraft("legacy");
+  const draft = await readJson(manifest);
+  delete draft.scan.reviewState;
+  draft.scan.coverageRef = "coverage.json";
+  await writeJson(manifest, draft);
+  return {
+    manifest,
+    scanDir,
+    draft,
+    coverage: join(scanDir, "coverage.json"),
+    finish: () =>
+      completionCommand(openDatabase(), state, "complete-scan", { scanId }),
+    recover: () => command("recover-scan-results", { scanId }),
+  };
+}
+
 for (const candidate of [false, true])
   test(`an empty legacy coverage file keeps the registered inventory and ${candidate ? "candidate" : "finding"}`, async (t) => {
-    const { registerDraft, openDatabase, state } =
-      await createWorkbenchFixture(t);
-    const { manifest, scanDir, scanId } = await registerDraft("legacy-empty");
-    const draft = await readJson(manifest);
-    delete draft.scan.reviewState;
-    draft.scan.coverageRef = "coverage.json";
-    await writeJson(manifest, draft);
-    const db = openDatabase();
-    const coverage = join(scanDir, "coverage.json");
-    const finish = () =>
-      completionCommand(db, state, "complete-scan", { scanId });
+    const { manifest, scanDir, draft, coverage, finish } = await legacyDraft(t);
     await writeJson(coverage, { inventoryStrategy: null });
     await assert.rejects(finish(), /inventoryStrategy/);
     if (candidate) {
@@ -72,6 +85,65 @@ for (const candidate of [false, true])
     assert.equal(findings.length, 1);
     if (candidate) assert.equal(findings[0].provenance.candidateId, "route");
   });
+
+test(
+  "a failed inline seal leaves legacy coverage available for recovery",
+  linux,
+  async (t) => {
+    const { manifest, draft, coverage, finish, recover } = await legacyDraft(t);
+    await writeJson(coverage, {
+      inventoryStrategy: "scoped_path",
+      surfaces: [],
+      explicitExclusions: [],
+      deferred: ["first", "second"].map((id) => ({
+        id,
+        reason: "Offline review.",
+      })),
+    });
+    const original = await readFile(coverage);
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: string, to: string) => {
+      if (to.endsWith("/scan-manifest.json"))
+        throw new Error("manifest write failed");
+      rename(from, to);
+    });
+    syncBuiltinMocks(t);
+    await assert.rejects(finish(), /manifest write failed/);
+    assert.deepEqual(await readJson(manifest), draft);
+    assert.deepEqual(await readFile(coverage), original);
+    const { scan } = await recover();
+    assert.equal(scan.findings.length, 1);
+    // Both original tasks plus the stop reason.
+    assert.equal((await readJson(manifest)).scan.review.deferredCount, 3);
+    await assert.rejects(stat(coverage), { code: "ENOENT" });
+  },
+);
+
+test(
+  "failed legacy coverage cleanup warns after the inline review is sealed",
+  linux,
+  async (t) => {
+    const { manifest, coverage, finish } = await legacyDraft(t);
+    await writeJson(coverage, {});
+    const unlink = fs.unlinkSync;
+    t.mock.method(fs, "unlinkSync", (path: string) => {
+      if (path.endsWith("/coverage.json")) throw new Error("cleanup failed");
+      unlink(path);
+    });
+    syncBuiltinMocks(t);
+    const result = await finish();
+    assert.ok("scan" in result);
+    assert.equal(result.scan.progress.status, "complete");
+    assert.match(
+      result.scan.warnings.join("\n"),
+      /coverage.json.*cleanup failed/,
+    );
+    const sealed = await readFile(manifest);
+    assert.equal(JSON.parse(sealed.toString()).scan.review.deferredCount, 0);
+    await finish();
+    assert.deepEqual(await readFile(manifest), sealed);
+  },
+);
 
 test("resuming a dependency scan requires a chain verdict before sealing and preserves it on retry", async (t) => {
   const { registerDraft, openDatabase, state } =
