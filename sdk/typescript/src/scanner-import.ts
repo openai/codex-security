@@ -11,7 +11,11 @@ import {
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
-import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
+import {
+  scannerSourcePositions,
+  type ExternalFinding,
+  type ExternalFindings,
+} from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
 import { abortable } from "./targets.js";
@@ -763,23 +767,25 @@ export function exclusionReason(error: unknown): string {
   return errorMessage(error);
 }
 
-/** Append the evidence or its exclusion at the original input position. */
+/** Append one finding or report its exclusion at every original position. */
 export function appendFinding(
   result: ExternalFindings,
-  position: number,
+  positions: readonly number[],
   id: string,
   project: () => ExternalFinding["evidence"],
 ) {
   try {
     result.findings.push({ source_finding_id: id, evidence: project() });
   } catch (error) {
-    result.excluded.push({
-      position,
-      source_finding_id: id,
-      reason: exclusionReason(error),
-    });
+    const reason = exclusionReason(error);
+    for (const position of positions)
+      result.excluded.push({ position, source_finding_id: id, reason });
   }
 }
+
+type RecordOptions<T> = Pick<ExternalFindings, "report"> & {
+  sameOccurrence?: (first: T, other: T) => boolean;
+};
 
 /** Validate each scanner projection only after resolving ambiguous source identities. */
 export function normalizeScannerFindings<T>(
@@ -787,7 +793,7 @@ export function normalizeScannerFindings<T>(
   project: (record: T, id: string) => ExternalFinding["evidence"],
   identify: (record: T) => string,
   target: ExternalImportTarget,
-  options?: Pick<ExternalFindings, "report">,
+  options?: RecordOptions<T>,
 ): ExternalFindings {
   return normalizeRecords(
     records,
@@ -798,13 +804,13 @@ export function normalizeScannerFindings<T>(
   );
 }
 
-/** Exclude every colliding record: choosing the first could overwrite another occurrence. */
+/** Exclude every collision unless the reader can prove the rows are copies. */
 export function normalizeRecords<T>(
   records: T[],
   projectEvidence: (record: T, id: string) => ExternalFinding["evidence"],
   identify: (record: T) => string,
   target: ExternalImportTarget = "cloud",
-  options: Pick<ExternalFindings, "report"> = {},
+  options: RecordOptions<T> = {},
 ): ExternalFindings {
   const result: ExternalFindings = {
     read: records.length,
@@ -812,8 +818,9 @@ export function normalizeRecords<T>(
     excluded: [],
     ...(options.report === undefined ? {} : { report: options.report }),
   };
-  const counts = new Map<string, number>();
-  const identified = Array.from(records.entries(), ([, value]) => {
+  const positions = new Map<string, number[]>();
+  // Capture each input once so lazy SDK rows cannot change between passes.
+  const values = Array.from(records.entries(), ([index, value]) => {
     try {
       const id = identify(value);
       if (
@@ -826,25 +833,37 @@ export function normalizeRecords<T>(
             ? "Source finding ID must contain 1–512 UTF-8 bytes and no NUL characters."
             : "Source finding ID must be nonempty and contain no NUL characters.",
         );
-      counts.set(id, (counts.get(id) ?? 0) + 1);
-      return { value, id };
+      const rows = positions.get(id);
+      if (rows) rows.push(index + 1);
+      else positions.set(id, [index + 1]);
     } catch (error) {
-      return { id: null, reason: exclusionReason(error) };
-    }
-  });
-  for (const [index, { value, id, reason }] of identified.entries()) {
-    if (id !== null && counts.get(id) === 1) {
-      appendFinding(result, index + 1, id, () => projectEvidence(value, id));
-    } else {
       result.excluded.push({
         position: index + 1,
-        source_finding_id: id,
-        reason:
-          id === null
-            ? reason
-            : "Ambiguous duplicate source identity; select one complete finding or separate source projects.",
+        source_finding_id: null,
+        reason: exclusionReason(error),
       });
     }
+    return value;
+  });
+  for (const [id, rows] of positions) {
+    const first = values[rows[0]! - 1]!;
+    appendFinding(result, rows, id, () => {
+      if (
+        rows.length > 1 &&
+        !rows.every((row) => options.sameOccurrence?.(first, values[row - 1]!))
+      )
+        throw new Error(
+          "Ambiguous duplicate source identity; select one complete finding or separate source projects.",
+        );
+      return projectEvidence(first, id);
+    });
   }
+  result.excluded.sort((a, b) => a.position - b.position);
+  // A grouped report needs the original positions even for its singleton rows.
+  if (
+    options.sameOccurrence &&
+    result.findings.length + result.excluded.length < result.read
+  )
+    scannerSourcePositions.set(result.findings, positions);
   return result;
 }

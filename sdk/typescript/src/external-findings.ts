@@ -58,6 +58,12 @@ export interface ExternalFindings {
   excluded: z.infer<typeof excludedRecord>[];
 }
 
+// A reader can group nonadjacent input rows into one finding.
+export const scannerSourcePositions = new WeakMap<
+  readonly unknown[],
+  ReadonlyMap<string, readonly number[]>
+>();
+
 /** Reader totals retained by both local import and Cloud publication results. */
 export interface ExternalImportSummary extends Pick<
   ExternalFindings,
@@ -79,9 +85,14 @@ export function requireIdentity(
     throw new CodexSecurityError(`${field} must contain valid Unicode.`);
 }
 
-/** Assign one-based source positions while retaining earlier exclusions. */
-export function sourcePositionCounter(excluded: ExternalFindings["excluded"]) {
+/** Assign the remaining positions around exclusions and grouped findings. */
+export function sourcePositionCounter(
+  excluded: ExternalFindings["excluded"],
+  grouped?: ReadonlyMap<string, readonly number[]>,
+) {
   const skipped = new Set(excluded.map(({ position }) => position));
+  for (const rows of grouped?.values() ?? [])
+    for (const row of rows) skipped.add(row);
   let position = 0;
   return () => {
     do {
@@ -280,9 +291,15 @@ export function snapshotNormalizedFindings(
         root = value;
         return value;
       }
+      const positions =
+        field === "findings" && Array.isArray(value)
+          ? scannerSourcePositions.get(value)
+          : undefined;
       const json = captureField(field, value);
       if (json === undefined) return undefined;
-      fields.set(field, JSON.parse(json));
+      const copy = JSON.parse(json);
+      fields.set(field, copy);
+      if (positions) scannerSourcePositions.set(copy, positions);
       return null;
     },
   );

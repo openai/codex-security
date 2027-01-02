@@ -5,7 +5,11 @@ import {
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import { canonicalJson, isRecord } from "./record.js";
-import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
+import {
+  scannerSourcePositions,
+  type ExternalFinding,
+  type ExternalFindings,
+} from "./external-findings.js";
 import {
   messageText,
   parseNativeJsonResult,
@@ -24,16 +28,6 @@ import {
 export interface OpenGrepImportOptions {
   /** Source repository declared by the caller, independent of the destination. */
   sourceRepositoryUrl: string;
-}
-
-// Occurrences are sorted by ID and can retain traces from nonadjacent input rows.
-const sourcePositions = new WeakMap<
-  readonly unknown[],
-  ReadonlyMap<string, readonly number[]>
->();
-
-export function getOpenGrepSourcePositions(findings: unknown) {
-  return Array.isArray(findings) ? sourcePositions.get(findings) : undefined;
 }
 
 /** Import native scanner evidence without assigning a Codex assessment. */
@@ -257,7 +251,7 @@ function projectOpenGrepResults(
     }
   }
   output.excluded.sort((left, right) => left.position - right.position);
-  sourcePositions.set(output.findings, positions);
+  scannerSourcePositions.set(output.findings, positions);
   return output;
 }
 

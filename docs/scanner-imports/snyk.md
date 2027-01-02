@@ -76,8 +76,19 @@ path identify each native occurrence. The reader keeps the vulnerability,
 project context and suggested fixes. Manifest paths are relative to the scan
 target. For native tests of a public GitHub URL, the reader checks the
 repository in the report's `path` against the destination. Any `#ref` stays
-in the original evidence.
+in the original evidence. With the .NET SDK on the `PATH`, Snyk reports
+[each target framework](https://docs.snyk.io/developer-tools/snyk-cli/commands/test#dotnet-runtime-resolution)
+of a project as its own result, so the same occurrence can appear several
+times. For a repeated occurrence, the reader imports one finding with the
+first result’s project context if the project path, name, target file and
+full vulnerability record agree. Otherwise it excludes every copy.
+`Read` counts every copy.
 [Native result fields](https://github.com/snyk/cli/blob/main/src/lib/snyk-test/legacy.ts)
+
+Cloud exclusions list the original rows when you publish from the file
+or by local import ID. With `prepareNormalizedExternalPublication`, pass
+the reader’s original `findings` array. Copying or serializing the array
+loses the positions of grouped records.
 
 ## Snyk plugin export
 

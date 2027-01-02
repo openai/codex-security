@@ -348,7 +348,7 @@ export function normalizeGitHubDependabotAlerts(
       );
     ids.add(sourceId);
     const inputEvidence = evidence(alert, url);
-    appendFinding(result, index + 1, sourceId, () => {
+    appendFinding(result, [index + 1], sourceId, () => {
       if (target === "cloud" && Buffer.byteLength(sourceId) > 512)
         throw new Error(
           "Source finding ID exceeds the Cloud limit of 512 UTF-8 bytes.",

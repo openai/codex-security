@@ -15,7 +15,6 @@ export { writeAtomicJson } from "./publication-state.js";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { nullIfMissingFile } from "./targets.js";
-import { isProxy } from "node:util/types";
 import {
   continuumRowErrors,
   privateImportClient,
@@ -67,7 +66,6 @@ import {
 import { notify } from "./value.js";
 import { isWizPackageFinding } from "./wiz-findings.js";
 import { wizCsvRepositoryUrl, wizFindingRepository } from "./wiz-repository.js";
-import { getOpenGrepSourcePositions } from "./opengrep-findings.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import { retainedGitHubRepository } from "./github-findings.js";
 import {
@@ -121,6 +119,7 @@ import {
 import {
   NoPublishableFindingsError,
   reportForJson,
+  scannerSourcePositions,
   snapshotSourceRepositories,
   type ExternalSourceRepository,
   snapshotImportOptions,
@@ -432,13 +431,13 @@ function repositoryFindings(
 function repositorySelection(
   report: ExternalFindings,
   severities: readonly string[] | undefined,
-  sourcePositions: PublicationSelection["sourcePositions"],
   localSourceIds?: ReadonlyMap<string, string>,
 ): ExternalFindings {
   const findings = repositoryFindings(report, severities);
   if (findings.length === report.findings.length) return report;
   const excluded = [...report.excluded];
-  const nextPosition = sourcePositionCounter(excluded);
+  const sourcePositions = scannerSourcePositions.get(report.findings);
+  const nextPosition = sourcePositionCounter(excluded, sourcePositions);
   function exclude(position: number, id: string | null, severity: string) {
     excluded.push({
       position,
@@ -458,10 +457,10 @@ function repositorySelection(
   } else {
     const retained = new Set(findings);
     for (const finding of report.findings) {
-      const position = nextPosition();
-      if (retained.has(finding)) continue;
       const { source_finding_id, evidence } = finding;
-      for (const row of sourcePositions?.get(source_finding_id) ?? [position])
+      const rows = sourcePositions?.get(source_finding_id) ?? [nextPosition()];
+      if (retained.has(finding)) continue;
+      for (const row of rows)
         exclude(row, source_finding_id, evidence.severity);
     }
   }
@@ -610,7 +609,8 @@ function acknowledgedReceipts(
   );
 }
 
-type ResolvedPublicationInput = PublicationSelection & {
+type ResolvedPublicationInput = {
+  current: ExternalFindings;
   recheckFileRepository?: (
     approvedUrl: string,
     platform?: "other",
@@ -909,17 +909,6 @@ function hostedRepositoryMatcher(
   return { github: platform === "github", matches };
 }
 
-interface PublicationSelection {
-  current: ExternalFindings;
-  sourcePositions?: ReadonlyMap<string, readonly number[]>;
-}
-
-function ownData(value: unknown, key: string): unknown {
-  return isRecord(value) && !isProxy(value)
-    ? Object.getOwnPropertyDescriptor(value, key)?.value
-    : undefined;
-}
-
 function publicationIdentity(
   parsed: ExternalFindings,
   provider?: NormalizedExternalPublicationOptions["provider"],
@@ -955,7 +944,7 @@ function validatePublicationFindings(parsed: ExternalFindings) {
 function normalizedPublicationInput(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
   provider: NormalizedExternalPublicationOptions["provider"],
-): PublicationSelection {
+): ResolvedPublicationInput {
   const current = snapshotNormalizedFindings(
     input,
     undefined,
@@ -984,10 +973,7 @@ function normalizedPublicationInput(
   validatePublicationFindings(current);
   validateSourceRecords(current, "reader");
   checkFindingProvider(current, provider);
-  return {
-    current,
-    sourcePositions: getOpenGrepSourcePositions(ownData(input, "findings")),
-  };
+  return { current };
 }
 
 // A normalized hosted input can omit native fields that the authenticated
@@ -1172,8 +1158,7 @@ async function preparePublicationInput(
     ? (url: string) => cloudSourceKey(url, "github")
     : cloudRepositoryUrlKey;
   const state = externalPublicationStateDirectory(environment);
-  function checkSelection(input: PublicationSelection) {
-    const parsed = input.current;
+  function checkSelection({ current: parsed }: ResolvedPublicationInput) {
     checkTrivyReportProvider(provider, parsed.report);
     for (const finding of parsed.findings)
       checkRetainedTrivyProvider(provider, finding);
@@ -2096,7 +2081,6 @@ async function preparePublicationInput(
     const direct = repositorySelection(
       parsed,
       severities,
-      resolved.sourcePositions,
       crowdstrike?.localSourceIds,
     );
     const ready = direct.findings.length;

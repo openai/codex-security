@@ -14,6 +14,7 @@ import {
   type LocalFindingReceipt,
   type LocalExternalImportDependencies,
   type StoredExternalFinding,
+  type SelectedLocalExternalFindings,
 } from "./external-findings-local.js";
 import {
   cloudReviewDigest,
@@ -27,6 +28,7 @@ import {
 import {
   NoPublishableFindingsError,
   externalImportDisposition,
+  scannerSourcePositions,
   sourcePositionCounter,
   type ExternalFindings,
   type ExternalSourceRepository,
@@ -39,7 +41,6 @@ type Reference = Pick<
   StoredExternalFinding,
   "id" | "version" | "provider" | "sourceKey" | "sourceFindingId"
 >;
-type Metadata = Pick<ExternalFindings, "read" | "excluded" | "report">;
 
 export interface StoredFindingsPublicationGroup {
   /** Prepare this selection again to resume the same reviewed source in another process. */
@@ -68,7 +69,7 @@ function cloudSelection(
   rows: StoredExternalFinding[],
   sourceRepositories: readonly ExternalSourceRepository[],
   inspectorMap: ReadonlyMap<string, string> | undefined,
-  metadata?: Metadata,
+  metadata?: SelectedLocalExternalFindings,
 ): ExternalFindings {
   const selected: ExternalFindings = {
     read: metadata?.excluded.length ?? 0,
@@ -80,7 +81,9 @@ function cloudSelection(
         ? { format: crowdstrikeReportFormat }
         : undefined),
   };
-  const nextPosition = sourcePositionCounter(selected.excluded);
+  const copies = metadata && scannerSourcePositions.get(metadata.findings);
+  if (copies) scannerSourcePositions.set(selected.findings, copies);
+  const nextPosition = sourcePositionCounter(selected.excluded, copies);
   for (const row of rows) {
     const projection = projectStoredFinding(
       row,
@@ -89,16 +92,20 @@ function cloudSelection(
     );
     selected.findings.push(...projection.findings);
     selected.read += projection.read;
-    const positions = Array.from({ length: projection.read }, nextPosition);
+    const group = copies?.get(row.sourceFindingId);
+    const positions = group
+      ? [group]
+      : Array.from({ length: projection.read }, () => [nextPosition()]);
     for (const item of projection.excluded)
-      selected.excluded.push({
-        ...item,
-        position: positions[item.position - 1]!,
-        source_finding_id: row.sourceFindingId,
-        ...(projection.read > 1 && {
-          reason: `Retained trace ${item.position} in ${JSON.stringify(row.sourceFindingId)} (position in stored selection order): ${item.reason}`,
-        }),
-      });
+      for (const position of positions[item.position - 1]!)
+        selected.excluded.push({
+          ...item,
+          position,
+          source_finding_id: row.sourceFindingId,
+          ...(projection.read > 1 && {
+            reason: `Retained trace ${item.position} in ${JSON.stringify(row.sourceFindingId)} (position in stored selection order): ${item.reason}`,
+          }),
+        });
   }
   // A native source may account for additional input observations, and an agent
   // report may count a grouped occurrence once before its traces are expanded.
@@ -172,7 +179,7 @@ function prepareSource(
   options: { repository: string; provider: Provider; sourceKey: string },
   dependencies: Dependencies,
   workbench: WorkbenchPublication,
-  metadata?: Metadata,
+  metadata?: SelectedLocalExternalFindings,
 ) {
   const references = [...(dependencies.sourceRepositories ?? [])];
   let inspectorProjectMap: Map<string, string> | undefined;

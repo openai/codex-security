@@ -374,6 +374,61 @@ test("native identities preserve dependency occurrences and projects across repo
   ]);
 });
 
+test("findings shared by .NET target frameworks are imported once", () => {
+  const project = {
+    ...snykJson(),
+    packageManager: "nuget",
+    displayTargetFile: "obj/project.assets.json",
+  };
+  const shared = project.vulnerabilities[0]!;
+  const specific = { ...shared, id: "SNYK-EXAMPLE-2" };
+  const license = { ...shared, id: "snyk:lic:nuget:example", type: "license" };
+  const other = { ...license, id: "snyk:lic:nuget:other" };
+  const scan = (dependencyCount: number, ...vulnerabilities: object[]) => ({
+    ...project,
+    dependencyCount,
+    vulnerabilities,
+  });
+  const result = normalizeSnykJson([
+    scan(1, shared, license, other),
+    scan(2, license, specific, shared),
+  ]);
+  expect(result.read).toBe(6);
+  const single = normalizeSnykJson(scan(1, shared, specific));
+  expect(ids(result)).toEqual(ids(single));
+  expect(result.findings.map((f) => f.evidence.source_data)).toMatchObject([
+    { project: { dependencyCount: 1 } },
+    { project: { dependencyCount: 2 } },
+  ]);
+  expect(result.excluded).toEqual(
+    [2, 3, 4].map((position) => ({
+      position,
+      source_finding_id: expect.any(String),
+      reason: expect.stringContaining("license findings are unsupported"),
+    })),
+  );
+
+  function expectConflict(input: unknown, positions: number[]) {
+    const { findings, excluded } = normalizeSnykJson(input);
+    expect(findings).toEqual([]);
+    expect(excluded.map((item) => item.position)).toEqual(positions);
+  }
+  const changed = scan(2, { ...shared, fixedIn: ["2.0.0"] });
+  for (const last of [
+    changed,
+    { ...project, path: "/work/another" },
+    { ...project, projectName: "another" },
+    { ...project, targetFile: "another.csproj" },
+  ])
+    expectConflict([project, project, last], [1, 2, 3]);
+
+  // JSON serialization would turn the overflowing number into null.
+  const unscored = { ...shared, score: null };
+  const overflow = { ...shared, score: JSON.parse("1e400") };
+  expectConflict(scan(1, unscored, overflow), [1, 2]);
+  expectConflict(scan(1, overflow, unscored), [1, 2]);
+});
+
 test("native SCA JSON excludes license records and preserves the clean empty-result distinction", () => {
   const license = {
     ...snykJson().vulnerabilities[0]!,

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import type {
   ExternalFindings,
@@ -453,6 +454,15 @@ export function normalizeSnykJson(
       ]);
     },
     target,
+    {
+      // .NET target frameworks can share a dependency path. The source ID
+      // already covers the package manager and manifest.
+      sameOccurrence: (first, other) =>
+        first.context["path"] === other.context["path"] &&
+        first.context["projectName"] === other.context["projectName"] &&
+        first.context["targetFile"] === other.context["targetFile"] &&
+        isDeepStrictEqual(first.value, other.value),
+    },
   );
 }
 
