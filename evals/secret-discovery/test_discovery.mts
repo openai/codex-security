@@ -1,14 +1,7 @@
+import { testDirectories } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { createFixture } from "./fixtures.mts";
@@ -452,8 +445,7 @@ const references = join(
 );
 
 test("stages only source, the nested policy inventory and production instructions without gold labels", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "source-audit-policy-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectories(t, false).create("source-audit-policy-");
   const config = join(root, "repository", "config");
   await mkdir(config, { recursive: true });
   await writeFile(join(config, "SECURITY.md"), "Review local configuration.");
@@ -493,8 +485,9 @@ test("stages only source, the nested policy inventory and production instruction
 });
 
 test("selects and hashes sibling audit briefs while keeping fixed references bundled", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "source-audit-comparison-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectories(t, false).create(
+    "source-audit-comparison-",
+  );
   const corePromptPath = join(root, "core-scan.md");
   const core = "Follow baseline-auditor.md and validate-scan-findings.md.";
   await writeFile(corePromptPath, core);
@@ -581,8 +574,9 @@ test("accepts cryptographic-key categories only for a matching CWE-321 exposure"
 });
 
 test("delegating API token literals preserves the contextual password and independent response leak", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "external-token-scanner-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectories(t, false).create(
+    "external-token-scanner-",
+  );
   const prepared = await prepareEval(root, { externalTokenScanner: true });
   const delegated = prepared.fixture;
   const policy = (

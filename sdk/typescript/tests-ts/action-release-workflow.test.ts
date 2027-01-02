@@ -215,10 +215,19 @@ test("verifies and independently rebuilds read-only, then promotes exact identif
       "Check Action distribution before publication",
     ).run?.trim(),
   ).toBe("npm run check-dist");
-  expect(
-    step("action-rebuild", "Save independently rebuilt Action distribution")
-      .with,
-  ).toMatchObject({ archive: false });
+  const distributions = rebuild.steps!.filter((step) =>
+    step.uses?.startsWith("actions/upload-artifact@"),
+  );
+  expect(distributions).toHaveLength(1);
+  const distribution = step(
+    "action-rebuild",
+    "Save independently rebuilt Action distribution",
+  );
+  expect(distributions[0]).toBe(distribution);
+  expect(distribution.with).toMatchObject({ archive: false });
+  expect(rebuild.outputs?.["distribution-artifact"]).toBe(
+    `\${{ steps.${distribution.id}.outputs.artifact-id }}`,
+  );
   const publicationCommands = publication
     .steps!.map((step) => step.run ?? "")
     .join("\n");

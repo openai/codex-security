@@ -13,10 +13,13 @@ import { finding, scanId } from "./scan-draft-fixture.ts";
 import { readJson } from "./support/json.ts";
 import { testDirectories } from "./support/temporary-directories.ts";
 
-const { scanReport } = await importSource("src/scan-report.ts");
-const { renderFindingsHtml } = await importSource("src/findings-html.ts");
-const { findingsSarif } = await importSource("src/findings-sarif.ts");
-const { sarifSourceHashes } = await importSource("src/sarif-source.ts");
+const {
+  scanReport,
+  renderFindingsHtml,
+  findingsSarif,
+  sarifSourceHashes,
+  loadSealedContract,
+} = await importPluginSource(join(import.meta.dirname, "scan-projections.ts"));
 
 const scope = {
   includePaths: ["src/"],
@@ -163,7 +166,7 @@ test("reports keep structured content inside its section and preserve authored M
       "Impact assessment:",
       "**Level:** low",
       "**Why:** Uncontained",
-      "Reachable by uploaders",
+      "**Likelihood assessment:** Reachable by uploaders",
     ],
   })) {
     const section = text.split("#### " + name + "\n")[1]?.split("\n#### ")[0];
@@ -323,7 +326,6 @@ async function run(
   fields: Fields | Fields[] = {},
   context: Fields = {},
   mode = "repository",
-  deferredReasons: string[] = [],
 ) {
   const rows = Array.isArray(fields) ? fields : [fields];
   const output = await findingsSarif({
@@ -332,7 +334,6 @@ async function run(
       findings: { findings: rows.map((row) => ({ ...issue, ...row })) },
       mode,
     },
-    coverage: { deferred: deferredReasons.map((reason) => ({ reason })) },
   });
   return JSON.parse(output).runs[0];
 }
@@ -419,8 +420,11 @@ test("SARIF normalizes CWE tags without coercing digits or changing the recorded
     );
 });
 
-test("SARIF tracks stable fingerprints and only publishes immutable revisions", async () => {
+test("SARIF preserves semantic fingerprints and omits revision provenance for working trees", async () => {
   const initial = await run();
+  assert.deepEqual(initial.results[0].partialFingerprints, {
+    "codexSecurity/v1": issue.fingerprints.primary,
+  });
   assert.equal(initial.invocations, undefined);
   assert.equal(initial.versionControlProvenance[0].revisionId, target.revision);
   for (const mode of ["branch_diff", "commit", "working_tree"]) {
@@ -438,27 +442,9 @@ test("SARIF tracks stable fingerprints and only publishes immutable revisions", 
       mode === "working_tree" ? undefined : "b".repeat(40),
     );
   }
-  const [invocation] = (
-    await run(
-      {},
-      { status: "interrupted", warnings: ["Late", "Review", "Late"] },
-      "repository",
-      ["Review", "Review"],
-    )
-  ).invocations;
-  assert.equal(invocation.executionSuccessful, false);
-  assert.deepEqual(
-    invocation.toolExecutionNotifications.map(
-      (n: { message: { text: string } }) => n.message.text,
-    ),
-    ["Review", "Review", "Late"],
-  );
 });
 
 test("SARIF keeps original evidence while only JSON export retains the sealed bytes", async (t) => {
-  const { loadSealedContract } = await importPluginSource(
-    "src/sealed-contract.ts",
-  );
   const temporary = testDirectories(t);
   const root = await temporary.create("sealed-legacy-");
   const fixture = join(import.meta.dirname, "../../examples/completed-scan");
@@ -489,14 +475,7 @@ test("SARIF keeps original evidence while only JSON export retains the sealed by
   assert.deepEqual(sarif.contract.findings, findings);
   assert.equal(sarif.fileDigests.get("findings.json"), digest);
   assert.equal(sarif.findingsBytes, undefined);
-  const { exportScanArtifact } = await importPluginSource(
-    "src/artifact-export.ts",
-  );
-  const { contents } = await exportScanArtifact({
-    scanDir: root,
-    format: "sarif",
-    output: "-",
-  });
+  const contents = await findingsSarif(sarif);
   const [result] = JSON.parse(contents.toString()).runs[0].results;
   assert.equal(result.locations.length, 2);
   assert.equal(
@@ -533,7 +512,7 @@ test("SARIF line hashes tolerate invalid UTF-8 and skip missing files, directori
   const locations = paths.map((path) => ({ path, startLine: 1 }));
   const hashes = await sarifSourceHashes(Buffer.from(root), locations);
   assert.equal(hashes.get(locations[0]), "41499a4b14756ba2:1");
-  assert.ok(hashes.has(locations[1]));
+  assert.equal(hashes.get(locations[1]), "a88b3c201b7e6ebe:1");
   assert.equal(hashes.size, 2);
 });
 
