@@ -309,18 +309,22 @@ export async function inspectGitWorktree(
   let canonicalRoot: string;
   try {
     if (strict) {
-      if (
-        (await readGit(
+      const [inside, bare] = (
+        await readGit(
           repository,
-          ["rev-parse", "--is-inside-git-dir"],
+          ["rev-parse", "--is-inside-git-dir", "--is-bare-repository"],
           signal,
-        )) === "true"
-      ) {
+        )
+      ).split(/\r?\n/u);
+      if (inside === "true") {
         throw new InvalidTargetError(
           "The selected path is inside Git metadata. Select a worktree directory instead.",
         );
       }
       if (markerRoot === null) return null;
+      // A bare ancestor has no worktree, but its folder still needs protection.
+      if (options.ancestor && bare === "true")
+        return { root: markerRoot, metadata: null };
     }
     const root = await readGit(
       repository,
