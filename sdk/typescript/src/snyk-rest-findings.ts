@@ -1,5 +1,4 @@
 import {
-  canonicalNumber,
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
@@ -36,12 +35,13 @@ import {
   hostedRepositoryUrl,
   type HostedScannerHttpOptions,
 } from "./hosted-scanner-http.js";
-import { isRecord } from "./record.js";
+import { asRecord, canonicalNumber, isRecord } from "./record.js";
 import { isSafeNonNegativeInteger } from "./value.js";
 import { checkSnykTokenOrigin, snykApiToken } from "./snyk-token-origin.js";
-import { regexes } from "zod/v4/core";
+import { z } from "zod";
 import {
   array,
+  isGuid,
   normalizeRecords,
   hostedRepositoryPath,
   repositoryFilePath,
@@ -59,10 +59,10 @@ export interface SnykIssuesFindings extends ExternalFindings {
 }
 export { isSnykRestFormat, SNYK_REST_ISSUES_FORMAT };
 const issueTimestamp = new RegExp(
-  regexes.datetime({ offset: true }).source,
+  z.regexes.datetime({ offset: true }).source,
   "i",
 );
-export const snykRestApiVersion = "2026-03-25";
+const snykRestApiVersion = "2026-03-25";
 const formatVersion = {
   format: SNYK_REST_ISSUES_FORMAT,
   apiVersion: snykRestApiVersion,
@@ -121,20 +121,25 @@ const openSourceProjects = new Set([
   "yarn",
   "yarn-workspace",
 ]);
+const scopeSchema = z.object({
+  apiOrigin: z.string(),
+  organizationId: z.string(),
+  projectId: z.string(),
+  product: z.enum(["open-source", "code"]),
+  sourceRepositoryUrl: z.string(),
+});
+type Scope = z.infer<typeof scopeSchema>;
+export type SnykIssuesProduct = Scope["product"];
+
 const issueTypes = {
   "open-source": "package_vulnerability",
   code: "code",
-} as const;
-export type SnykIssuesProduct = keyof typeof issueTypes;
+} as const satisfies Record<SnykIssuesProduct, string>;
 
-interface SnykScope {
-  organizationId: string;
-  projectId: string;
-  product: SnykIssuesProduct;
-  sourceRepositoryUrl: string;
-}
-
-export interface CollectSnykIssuesOptions extends Omit<SnykScope, "product"> {
+export interface CollectSnykIssuesOptions extends Omit<
+  Scope,
+  "apiOrigin" | "product"
+> {
   product?: SnykIssuesProduct;
   token?: string;
   apiOrigin?: string;
@@ -143,29 +148,30 @@ export interface CollectSnykIssuesOptions extends Omit<SnykScope, "product"> {
 
 type Resource = Record<string, unknown>;
 
-export interface SnykIssuesExport extends SnykScope {
-  format: typeof SNYK_REST_ISSUES_FORMAT;
-  apiVersion: typeof snykRestApiVersion;
-  apiOrigin: string;
-  complete: true;
-  projectJson: string;
-  targetJson: string;
+export const snykIssuesExportSchema = z.object({
+  format: z.literal(SNYK_REST_ISSUES_FORMAT),
+  apiVersion: z.literal(snykRestApiVersion),
+  ...scopeSchema.shape,
+  complete: z.literal(true),
+  projectJson: z.string(),
+  targetJson: z.string(),
+  pages: z.array(
+    z.object({
+      startingAfter: z.string().nullable(),
+      responseJson: z.string(),
+    }),
+  ),
+});
+type IssuesExport = z.infer<typeof snykIssuesExportSchema>;
+export interface SnykIssuesExport extends IssuesExport {
+  // Keep the cursor required and nullable in declarations emitted without strictNullChecks.
   pages: { startingAfter: string | null; responseJson: string }[];
 }
 
-function isUuid(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(value)
-  );
-}
-
 function uuid(value: unknown, label: string): string {
-  if (!isUuid(value)) throw new Error(`${label} must be a UUID.`);
+  if (!isGuid(value)) throw new Error(`${label} must be a UUID.`);
   return value.toLowerCase();
 }
-
-type Scope = SnykScope & { apiOrigin: string };
 
 function scope(
   input: Resource | CollectSnykIssuesOptions,
@@ -175,7 +181,7 @@ function scope(
   const apiOrigin = requiredText(origin, "Snyk API origin").replace(/\/$/u, "");
   if (!origins.has(apiOrigin))
     throw new Error("Select a documented Snyk regional HTTPS API origin.");
-  if (product !== "open-source" && product !== "code")
+  if (!scopeSchema.shape.product.validate(product))
     throw new Error("Snyk product must be open-source or code.");
   return {
     apiOrigin,
@@ -386,10 +392,22 @@ function checkRemote(
   return { platform, nativeUrl: url };
 }
 
-function projectProduct(manager: unknown): SnykIssuesProduct | undefined {
-  if (manager === "sast") return "code";
-  if (typeof manager === "string" && openSourceProjects.has(manager))
-    return "open-source";
+/** A project can omit its target. An SCM target cannot supply a null integration. */
+function projectLink(
+  resource: Resource,
+  kind: "project" | "target",
+  selected: Scope,
+  origin: string,
+) {
+  if (resource["relationships"] === undefined) return;
+  const links = record(resource["relationships"], `Snyk ${kind} relationships`);
+  if (kind === "project" || links["organization"] !== undefined)
+    checkOrganization(links, selected, true);
+  const name = kind === "project" ? "target" : "integration";
+  if (links[name] === undefined) return;
+  const data = record(links[name], `Snyk ${name} relationship`)["data"];
+  if (data === null && (kind === "project" || !scmOrigins.has(origin))) return;
+  return record(data, `Snyk ${name} linkage`);
 }
 
 function projectContext(project: Resource, selected: Scope) {
@@ -401,25 +419,15 @@ function projectContext(project: Resource, selected: Scope) {
   const manager = requiredText(attributes["type"], "Snyk project type");
   const origin = requiredText(attributes["origin"], "Snyk project origin");
   const scm = scmOrigins.has(origin);
-  if (
-    (!scm && origin !== "cli" && origin !== "api") ||
-    projectProduct(manager) !== selected.product
-  )
+  const supported =
+    selected.product === "code"
+      ? manager === "sast"
+      : openSourceProjects.has(manager);
+  if ((!scm && origin !== "cli" && origin !== "api") || !supported)
     throw new Error(
       `Snyk project type ${manager} from ${origin} is not a supported ${selected.product} project.`,
     );
-  const relationships =
-    project["relationships"] === undefined
-      ? undefined
-      : record(project["relationships"], "Snyk project relationships");
-  if (relationships) checkOrganization(relationships, selected, true);
-  const target = relationships?.["target"];
-  const linkage =
-    target === undefined
-      ? null
-      : record(target, "Snyk target relationship")["data"];
-  const link =
-    linkage === null ? undefined : record(linkage, "Snyk target linkage");
+  const link = projectLink(project, "project", selected, origin);
   const expandedUrl =
     link?.["attributes"] === undefined
       ? undefined
@@ -481,27 +489,14 @@ function checkTargetRelationships(
   origin: string,
   linkedDeployment?: string,
 ) {
-  if (target["relationships"] === undefined) return;
-  const relationships = record(
-    target["relationships"],
-    "Snyk target relationships",
-  );
-  if (relationships["organization"] !== undefined)
-    checkOrganization(relationships, selected, true);
-  if (relationships["integration"] === undefined) return;
-  const linkage = record(
-    relationships["integration"],
-    "Snyk integration relationship",
-  )["data"];
-  if (linkage === null && !scmOrigins.has(origin)) return;
-  const integration = record(linkage, "Snyk integration linkage");
-  if (integration["type"] !== "integration")
-    throw new Error("Expected a Snyk integration resource.");
+  const integration = projectLink(target, "target", selected, origin);
+  if (!integration) return;
+  const identifier = resourceIdentifier(integration, "integration");
   const attributes = integration["attributes"];
   // The Targets API allows a null ID on an expanded integration.
   const id =
-    attributes === undefined || integration["id"] !== null
-      ? uuid(integration["id"], "Snyk integration ID")
+    attributes === undefined || identifier !== null
+      ? uuid(identifier, "Snyk integration ID")
       : undefined;
   if (attributes === undefined) return { id };
   const type = requiredText(
@@ -560,25 +555,18 @@ function pageLinkCursor(
 
 function nextCursor(value: unknown, endpoint: URL, current: string | null) {
   if (value === undefined) return null;
-  const links = record(value, "Snyk issue page links");
-  if (links["prev"] != null) {
-    if (current === null)
-      throw new Error("The first Snyk issue page has a previous page link.");
-    pageLinkCursor(
-      links["prev"],
-      endpoint,
-      "Snyk previous page link",
-      "ending_before",
-    );
-  }
+  const { prev, self, next } = record(value, "Snyk issue page links");
+  // Snyk can include prev on the first page. Check its scope without following it.
+  if (prev != null)
+    pageLinkCursor(prev, endpoint, "Snyk previous page link", "ending_before");
   if (
-    links["self"] != null &&
-    pageLinkCursor(links["self"], endpoint, "Snyk self page link") !== current
+    self != null &&
+    pageLinkCursor(self, endpoint, "Snyk self page link") !== current
   )
     throw new Error("Snyk self page link does not match the requested cursor.");
-  if (links["next"] == null) return null;
+  if (next == null) return null;
   return requiredText(
-    pageLinkCursor(links["next"], endpoint, "Snyk next page link"),
+    pageLinkCursor(next, endpoint, "Snyk next page link"),
     "Snyk next page starting_after cursor",
   );
 }
@@ -631,23 +619,23 @@ function snykIssueId(
   ]);
 }
 
-function issuePage(
-  response: Resource,
-  selected: Scope,
-  url: URL,
-  seen: Set<string>,
-  current: string | null,
-) {
-  const issues = array(response["data"], "Snyk issue page data").map((value) =>
-    scopedIssue(value, selected),
-  );
-  const next = nextCursor(response["links"], url, current);
-  if (next !== null) {
-    if (seen.has(next))
-      throw new Error("Snyk Issues pagination repeated a cursor.");
-    seen.add(next);
+/** Apply the same scope and cursor checks to live responses and saved pages. */
+function issuePages(selected: Scope) {
+  const base = issuesEndpoint(selected);
+  const seen = new Set<string>();
+  function read(response: Resource, current: string | null) {
+    const issues = array(response["data"], "Snyk issue page data").map(
+      (value) => scopedIssue(value, selected),
+    );
+    const next = nextCursor(response["links"], base, current);
+    if (next !== null) {
+      if (seen.has(next))
+        throw new Error("Snyk Issues pagination repeated a cursor.");
+      seen.add(next);
+    }
+    return { issues, next };
   }
-  return { issues, next };
+  return { base, read };
 }
 
 export async function collectSnykIssues(
@@ -688,8 +676,7 @@ export async function collectSnykIssues(
         );
   checkTarget(target, selected, context, references);
   const pages: SnykIssuesExport["pages"] = [];
-  const base = issuesEndpoint(selected);
-  const cursors = new Set<string>();
+  const { base, read } = issuePages(selected);
   const issueIds = new Set<string>();
   let startingAfter: string | null = null;
   do {
@@ -697,7 +684,7 @@ export async function collectSnykIssues(
     if (startingAfter !== null)
       url.searchParams.set("starting_after", startingAfter);
     const response = await get(url, "Snyk issue page");
-    const page = issuePage(response, selected, base, cursors, startingAfter);
+    const page = read(response, startingAfter);
     for (const issue of page.issues) {
       const { id } = selectedIssue(issue, selected);
       if (issueIds.has(id))
@@ -723,6 +710,10 @@ export async function collectSnykIssues(
   };
 }
 
+function originalJson(document: Resource, kind: string) {
+  return requiredText(document[kind + "Json"], `Snyk original ${kind}`);
+}
+
 function savedContext(
   document: Resource,
   references: readonly ExternalSourceRepository[],
@@ -735,19 +726,13 @@ function savedContext(
       `Expected ${SNYK_REST_ISSUES_FORMAT} for API version ${snykRestApiVersion}.`,
     );
   const selected = scope(document, document["apiOrigin"]);
-  const projectJson = requiredText(
-    document["projectJson"],
-    "Snyk original project",
-  );
+  const projectJson = originalJson(document, "project");
   const project = record(
     parseHostedScannerJson(projectJson),
     "Snyk project resource",
   );
   const context = projectContext(project, selected);
-  const targetJson = requiredText(
-    document["targetJson"],
-    "Snyk original target",
-  );
+  const targetJson = originalJson(document, "target");
   const target = parseHostedScannerJson(targetJson);
   const remote = checkTarget(target, selected, context, references);
   return {
@@ -788,11 +773,10 @@ const snykRestId = /^snyk-rest:[0-9a-f]{64}$/u;
 
 function originalSnykResource(data: Resource, field: string, json: boolean) {
   const value = data[field + (json ? "Json" : "")];
-  if (!json) return isRecord(value) ? value : undefined;
+  if (!json) return asRecord(value);
   if (typeof value !== "string") return;
   try {
-    const parsed = parseHostedScannerJson(value);
-    return isRecord(parsed) ? parsed : undefined;
+    return asRecord(parseHostedScannerJson(value));
   } catch {
     return;
   }
@@ -803,7 +787,7 @@ function linkedSnykIssue(issue: unknown, hosted: boolean) {
   if (
     !isRecord(issue) ||
     issue["type"] !== "issue" ||
-    (!hosted && !isUuid(issue["id"]))
+    (!hosted && !isGuid(issue["id"]))
   )
     return false;
   const attributes = issue["attributes"];
@@ -811,7 +795,7 @@ function linkedSnykIssue(issue: unknown, hosted: boolean) {
   const relationType = (name: string) => {
     const link = isRecord(links) ? links[name] : undefined;
     const resource = isRecord(link) ? link["data"] : undefined;
-    return isRecord(resource) && (hosted || isUuid(resource["id"]))
+    return isRecord(resource) && (hosted || isGuid(resource["id"]))
       ? resource["type"]
       : undefined;
   };
@@ -834,13 +818,13 @@ function linkedSnykResources(data: Resource, json: boolean, hosted = false) {
   const attributes = project?.["attributes"];
   const nativeProject =
     project?.["type"] === "project" &&
-    isUuid(project["id"]) &&
+    isGuid(project["id"]) &&
     isRecord(attributes) &&
     "origin" in attributes &&
     "type" in attributes;
   if (!nativeProject) {
     const target = originalSnykResource(data, "target", json);
-    if (target?.["type"] !== "target" || !isUuid(target["id"])) return false;
+    if (target?.["type"] !== "target" || !isGuid(target["id"])) return false;
   }
   if (!hosted) {
     // A project or target alone only identifies an unmarked row with the complete monitor scope.
@@ -887,9 +871,7 @@ function bindSnykFinding(
     );
   const format = retained["format"] ?? SNYK_REST_ISSUES_FORMAT;
   const document: Resource = { ...retained, format };
-  const issue = parseHostedScannerJson(
-    requiredText(document["issueJson"], "Snyk original issue"),
-  );
+  const issue = parseHostedScannerJson(originalJson(document, "issue"));
   // A selected issue can retain any of its original monitor fields. Fill only those it omitted.
   const inherit = report && linkedSnykIssue(issue, true);
   let projected = false;
@@ -931,26 +913,18 @@ function bindSnykFinding(
 function readIssues(document: Resource, selected: Scope) {
   if (document["complete"] !== true)
     throw new Error("Expected a complete Snyk REST Issues export.");
-  const url = issuesEndpoint(selected);
+  const { read } = issuePages(selected);
   const pages = array(document["pages"], "Snyk issue pages");
   if (!pages.length)
     throw new Error("Incomplete Snyk collection: no issue page.");
-  const seen = new Set<string>();
   let cursor: string | null = null;
   const issues = pages.flatMap((value, index) => {
     const page = record(value, "Snyk saved page");
     if ((index !== 0 && cursor === null) || page["startingAfter"] !== cursor)
       throw new Error("Incomplete or inconsistent Snyk issue page sequence.");
-    const parsed = issuePage(
-      jsonApi(
-        parseHostedScannerJson(
-          requiredText(page["responseJson"], "Snyk original issue page"),
-        ),
-        "Snyk issue page",
-      ),
-      selected,
-      url,
-      seen,
+    const json = requiredText(page["responseJson"], "Snyk original issue page");
+    const parsed = read(
+      jsonApi(parseHostedScannerJson(json), "Snyk issue page"),
       cursor,
     );
     cursor = parsed.next;
@@ -1142,11 +1116,10 @@ export function normalizeSnykIssues(
     },
     (issue) => {
       const identifier = resourceIdentifier(issue, "issue");
-      const raw = issue["attributes"];
-      const product = isRecord(raw) ? raw["type"] : undefined;
+      const product = asRecord(issue["attributes"])?.["type"];
       // A missing product cannot establish that this resource belongs to another selection.
       if (
-        isUuid(identifier) &&
+        isGuid(identifier) &&
         (!text(product) || product === issueTypes[source.product])
       ) {
         const id = identifier.toLowerCase();

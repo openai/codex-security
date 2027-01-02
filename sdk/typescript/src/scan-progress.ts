@@ -24,6 +24,15 @@ export function formatItemCount(count: number, singular: string): string {
   return count === 1 ? `1 ${singular}` : `${count} ${singular}s`;
 }
 
+export function formatComponentFailures(
+  failed: number,
+  notStarted = 0,
+): string {
+  return notStarted
+    ? `${failed - notStarted} failed, ${notStarted} not started`
+    : `${failed} failed`;
+}
+
 export function formatComponentSummary({
   sourceFindingCount = 0,
   findingCount = 0,
@@ -63,6 +72,7 @@ export class ScanProgressTracker {
   public start(): void {
     if (this.#timer !== null || this.#abortController.signal.aborted) return;
     const poll = () => {
+      if (this.#pending) return;
       void this.refresh().catch((error: unknown) => {
         this.#options.onError?.(error);
       });

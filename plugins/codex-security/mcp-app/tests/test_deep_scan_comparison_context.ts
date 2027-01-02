@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ScanUnion } from "../src/deep-scan/artifact-validation.js";
-import { standardScanDraft } from "./deep_scan_coordinator_fixture.ts";
+import {
+  fakeComparison,
+  standardScanDraft,
+} from "./deep_scan_coordinator_fixture.ts";
 import { importSource } from "./import-module.ts";
 
 const { mergeBatch } = await importSource("src/deep-scan/iteration.ts");
@@ -12,6 +15,7 @@ function worker(id: string, titles: string[]) {
   const source = draft.findings[0]!;
   return {
     id,
+    attempt: 1,
     resultPath: join("/tmp", id, "result.json"),
     result: {
       ...draft,
@@ -37,31 +41,38 @@ function grade(rows: Row[], defect: (row: Row) => string) {
   };
 }
 
-test("pairwise grades must agree on every member before forming a repair group", async () => {
-  const result: ScanUnion = { scanId: "fixture", findings: [] };
-  await mergeBatch(
-    result,
-    [worker("first", ["A", "B", "C"])],
-    "/tmp",
-    async (prompt: string) => {
-      const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
-      if (rows.length > 2)
-        throw Object.assign(new Error("Input too large"), {
-          code: "context_length_exceeded",
-        });
-      return JSON.stringify(
-        grade(rows, (row) =>
-          rows.some(({ title }) => title === "A") ? "common" : row.title,
-        ),
-      );
-    },
-    () => {},
-  );
-  assert.deepEqual(
-    result.findings.map(({ title }) => title),
-    ["A", "C"],
-  );
-});
+for (const verdict of ["conflicting", "missing"]) {
+  test(`a ${verdict} comparison cannot bridge two confirmed pairs after splitting`, async () => {
+    const result: ScanUnion = { scanId: "fixture", findings: [] };
+    const compared: string[] = [];
+    await mergeBatch(
+      result,
+      [worker("first", ["A", "B", "C"])],
+      "/tmp",
+      fakeComparison(async (prompt) => {
+        const rows: Row[] = JSON.parse(prompt.split("\n").at(-1)!);
+        const pair = rows
+          .map(({ title }) => title)
+          .sort()
+          .join("");
+        if (rows.length === 2) compared.push(pair);
+        if (rows.length > 2 || (pair === "BC" && verdict === "missing"))
+          throw Object.assign(new Error("Input too large"), {
+            code: "context_length_exceeded",
+          });
+        return JSON.stringify(
+          grade(rows, (row) => (pair === "BC" ? row.title : "common")),
+        );
+      }),
+      () => {},
+    );
+    assert.deepEqual(compared.sort(), ["AB", "AC", "BC"]);
+    assert.deepEqual(
+      result.findings.map(({ title }) => title),
+      ["A", "C"],
+    );
+  });
+}
 
 for (const assignment of [
   "overlapping",
@@ -93,7 +104,7 @@ for (const assignment of [
       result,
       [{ ...observation, result: { ...observation.result, findings } }],
       "/tmp",
-      async (prompt: string, schema: { properties: object }) => {
+      fakeComparison(async (prompt, schema) => {
         const input = JSON.parse(prompt.split("\n").at(-1)!);
         if ("reviews" in schema.properties) {
           assert.deepEqual(input.pairs, [{ id: 0, left: 0, right: 1 }]);
@@ -126,7 +137,7 @@ for (const assignment of [
             reports: [{ id: 0, evidence: 0 }],
           });
         return JSON.stringify(answer);
-      },
+      }),
       () => {},
     );
     assert.equal(reviewed, 1);
@@ -162,7 +173,7 @@ for (const failingPass of ["reviews", "sources"]) {
         [2, [1]],
       ]),
       new Map(titles.map((title, id) => [id, [{ title }]])),
-      async (prompt: string, schema: { properties: object }) => {
+      fakeComparison(async (prompt, schema) => {
         const rows = JSON.parse(prompt.split("\n").at(-1)!);
         if ("reviews" in schema.properties) {
           const pairs = rows.pairs as { id: number; left: number }[];
@@ -190,7 +201,7 @@ for (const failingPass of ["reviews", "sources"]) {
             survivingPaths: [],
           })),
         });
-      },
+      }),
       (error: Error) => errors.push(error),
     );
     assert.deepEqual(matches.get(2), new Set([1]));

@@ -6,13 +6,15 @@ import { main } from "../src/cli.js";
 import { dependencies } from "./cli-fixtures.js";
 import { git } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("codex-security-cli-output-");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(
+  afterEach,
+  "codex-security-cli-output-",
+);
 
 async function scanFixture() {
-  const root = await fixtures.temporaryDirectory();
+  const root = await temporaryDirectory();
   const repository = join(root, "repository");
   const output = join(root, "results");
   await mkdir(repository);

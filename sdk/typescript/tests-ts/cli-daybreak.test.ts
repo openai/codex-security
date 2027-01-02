@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { appServerCyberAccessProgram } from "../src/cli-daybreak.js";
+import {
+  appServerCyberAccessProgram,
+  daybreakFeatures,
+  preferredPatchModel,
+} from "../src/cli-daybreak.js";
 import type { JsonObject } from "../src/config.js";
 
 type Request = Parameters<typeof appServerCyberAccessProgram>[4];
@@ -17,6 +21,17 @@ function select(
     request,
   );
 }
+
+test("stops a feature catalog cursor cycle without a page limit", async () => {
+  const cursors = ["first", "second", "first"];
+  const request: Request = async () => ({
+    data: [],
+    nextCursor: cursors.shift() ?? null,
+  });
+  await expect(daybreakFeatures(request)).rejects.toThrow(
+    "Codex repeated a pagination cursor for experimentalFeature/list.",
+  );
+});
 
 const cliFlag = { name: "cli_daybreak", enabled: true };
 const keyFlag = { name: "api_key_cyber_access_programs", enabled: true };
@@ -44,15 +59,20 @@ function catalog(
   };
 }
 
-test("prefers Blue for the selected hidden model on a later catalog page", async () => {
+test("stops at the selected hidden model and prefers Blue on a later page", async () => {
+  const requests: JsonObject[] = [];
   const program = await select(
     withFeatures(async (method, params): Promise<JsonObject> => {
       if (method === "account/read" && params["refreshToken"] === false)
         return { account: { type: "apiKey" } };
       if (method !== "model/list" || !params["includeHidden"])
         return { data: [] };
+      requests.push(params);
       if (params["cursor"] === "next-page")
-        return catalog(["standard", "daybreakRed", "daybreakBlue"]);
+        return {
+          ...catalog(["standard", "daybreakRed", "daybreakBlue"]),
+          nextCursor: "unused",
+        };
       return {
         ...catalog(["daybreakRed"], "other-model"),
         nextCursor: "next-page",
@@ -60,6 +80,10 @@ test("prefers Blue for the selected hidden model on a later catalog page", async
     }),
     { daybreak: true, features: { cli_daybreak: false } },
   );
+  expect(requests).toEqual([
+    { includeHidden: true },
+    { includeHidden: true, cursor: "next-page" },
+  ]);
   expect(program).toBe("daybreakBlue");
 });
 
@@ -114,20 +138,18 @@ test("uses the thread's effective API-key gate from the second feature page", as
   expect(program).toBe("standard");
 });
 
-test("managed feature disable supersedes a custom provider's raw Daybreak setting", async () => {
+test("managed feature disable supersedes raw Daybreak settings for programs and patch models", async () => {
   const request: Request = async (method, params): Promise<JsonObject> => {
     if (method !== "experimentalFeature/list") throw Error(method);
     if (params["cursor"] === "second")
       return { data: [{ ...cliFlag, enabled: false }] };
     return { data: [keyFlag], nextCursor: "second" };
   };
-  expect(
-    await select(
-      request,
-      { daybreak: true, features: { cli_daybreak: true } },
-      "custom",
-    ),
-  ).toBeUndefined();
+  const config = { daybreak: true, features: { cli_daybreak: true } };
+  expect(await select(request, config, "custom")).toBeUndefined();
+  expect(await preferredPatchModel(config, undefined, request)).toEqual({
+    reason: "Codex did not confirm Daybreak is enabled",
+  });
 });
 
 test("rejects Daybreak with a custom provider only when enabled", async () => {

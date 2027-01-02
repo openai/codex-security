@@ -19,6 +19,43 @@ test.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1, true, "3", null])(
 );
 
 describe("ScanResult", () => {
+  test("resolves explicit and manifest metadata independently before legacy coverage", () => {
+    const inline = {
+      ...manifest,
+      scan: {
+        ...manifest.scan,
+        mode: "diff" as const,
+        review: { excludedPaths: ["vendor"] },
+      },
+    };
+    const input = {
+      manifest: inline,
+      findings,
+      threadId,
+      turnResult,
+      scanDir: "/tmp/scan",
+    };
+    expect(new ScanResult(input).mode).toBe("diff");
+    const overridden = new ScanResult({ ...input, mode });
+    expect(overridden.mode).toBe(mode);
+    expect(overridden.toJSON().review).toEqual(inline.scan.review);
+    expect(new ScanResult({ ...input, review }).review).toEqual(review);
+  });
+
+  test("identifies missing result metadata without dereferencing absent coverage", () => {
+    const legacy = {
+      manifest,
+      findings,
+      threadId,
+      turnResult,
+      scanDir: "/tmp/scan",
+    };
+    expect(() => new ScanResult({ ...legacy, review })).toThrow("scan mode");
+    expect(() => new ScanResult({ ...legacy, mode })).toThrow(
+      "review metadata",
+    );
+  });
+
   test("distinguishes an empty legacy deferred list from an unreported count", () => {
     expect(fakeResult().toJSON()["review"]).toEqual({
       excludedPaths: [],

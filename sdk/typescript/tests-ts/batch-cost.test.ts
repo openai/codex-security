@@ -12,6 +12,24 @@ function cost(estimatedUsd: number) {
   };
 }
 
+test("each share fits through the last attempt without funding an extra one", () => {
+  for (const [total, slots, share] of [
+    [1, 5, 0.2],
+    [0.21, 3, 0.07],
+    [1, 3, 1 / 3],
+    // 1 / 11 rounds up, so eleven copies exceed the decimal budget.
+    [1, 11, 0.0909090909090909],
+  ] as const) {
+    const pool = new BatchCostPool(total, slots);
+    for (let index = 0; index < slots; index++) {
+      const attempt = pool.tryReserve()!;
+      expect(attempt.maxCostUsd).toBe(share);
+      attempt.record(cost(share));
+    }
+    expect(pool.tryReserve()).toBeUndefined();
+  }
+});
+
 test("a rounding remainder after an overrun cannot fund another attempt", () => {
   const pool = new BatchCostPool(1, 100);
   const first = pool.tryReserve()!;
@@ -37,8 +55,16 @@ test("a real partial share survives repeated measurements and small budgets", ()
 });
 
 test("two measured overruns can exhaust a fractional budget", () => {
-  const pool = new BatchCostPool(0.4, 43);
-  pool.tryReserve()!.record(cost(0.29));
-  pool.tryReserve()!.record(cost(0.11));
-  expect(pool.tryReserve()).toBeUndefined();
+  for (const [total, slots, firstCost, secondCost] of [
+    [0.05, 3, 0.02, 0.03],
+    [0.4, 43, 0.29, 0.11],
+  ] as const) {
+    const pool = new BatchCostPool(total, slots);
+    const first = pool.tryReserve()!;
+    first.record(cost(firstCost));
+    const second = pool.tryReserve()!;
+    expect(second.maxCostUsd).toBe(first.maxCostUsd);
+    second.record(cost(secondCost));
+    expect(pool.tryReserve()).toBeUndefined();
+  }
 });

@@ -330,7 +330,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
-          skopeo inspect --raw "oci:$RUNNER_TEMP/debian:scanner" | sha256sum | cut -d' ' -f1 | grep -Fxq "${DIGEST#sha256:}"
+          skopeo inspect --raw "oci:$RUNNER_TEMP/debian:scanner" | sha256sum | cut -d' ' -f1 | grep -Fx "${DIGEST#sha256:}" > /dev/null
           skopeo copy --all --preserve-digests --digestfile "$RUNNER_TEMP/registry-digest" \
             "oci:$RUNNER_TEMP/debian:scanner" "docker://$IMAGE:release-candidate-$RELEASE_SHA"
           [[ $(cat "$RUNNER_TEMP/registry-digest") == "$DIGEST" ]]
@@ -467,7 +467,7 @@ jobs:
           set -euo pipefail
           [[ $SOURCE_OK == success && $DEBIAN_OK == true && $DEBIAN =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
           verify_tag() {
-            skopeo inspect --no-creds --raw "docker://$IMAGE:$1" | sha256sum | cut -d' ' -f1 | grep -Fxq "${2#sha256:}"
+            skopeo inspect --no-creds --raw "docker://$IMAGE:$1" | sha256sum | cut -d' ' -f1 | grep -Fx "${2#sha256:}" > /dev/null
           }
           verify_tag "$VERSION" "$DEBIAN"
           if [[ $WOLFI_REQUIRED == true ]]; then

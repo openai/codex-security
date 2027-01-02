@@ -2,18 +2,55 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { expect, test } from "bun:test";
+import tenzai from "../../../examples/tenzai/findings.json";
+import { normalizeEndorSarif } from "../src/endor-findings.js";
 import { prepareLocalExternalImport } from "../src/external-findings-import.js";
 import { listLocalExternalFindings } from "../src/external-findings-local.js";
 import { readExternalFindings } from "../src/external-findings-read.js";
 import type { Provider } from "../src/external-import-models.js";
+import { normalizeInspectorFindings } from "../src/inspector-findings.js";
+import { readTenzaiFindings } from "../src/tenzai-findings.js";
+import { normalizeTrivyFindings } from "../src/trivy-findings.js";
+import { readWizSelection } from "../src/wiz-findings.js";
 import { localFindingsFixture } from "./external-findings-local-helpers.js";
 import { endorFinding, endorSarif } from "./support/endor-import-fixtures.js";
+import { inspectorReport } from "./support/inspector-import-fixtures.js";
 import { semgrepSarif } from "./support/semgrep-import-fixtures.js";
 import { snykSarif, snykJson } from "./support/snyk-import-fixtures.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { trivyReport } from "./support/trivy-import-fixtures.js";
+import { csvReport, csvRow } from "./support/wiz-csv-fixture.js";
 
 const repositoryUrl = "https://github.com/example/project";
 const emptySelection = { read: 0, findings: [], excluded: [] };
+
+test.each([
+  ["", true],
+  ["https://host:bad/1", false],
+  ["https://[fe80::1%25eth0]:8443/1", true],
+] as const)("scanner imports agree on primary URL %s", async (url, keep) => {
+  const sarif = endorSarif();
+  sarif.runs[0]!.results[0]!.properties["finding-url"] = url;
+  const report = trivyReport();
+  report.Results[0]!.Vulnerabilities[0]!.PrimaryURL = url;
+  const inspector = inspectorReport();
+  inspector.findings[0]!.packageVulnerabilityDetails.sourceUrl = url;
+  const expected = keep
+    ? { findings: [{ evidence: { url: url || null } }], excluded: [] }
+    : { findings: [], excluded: [{ position: 1 }] };
+  await using root = await scopedTemporaryDirectory("scanner-urls-");
+  const path = join(root.path, "report");
+  await writeFile(path, JSON.stringify([{ ...tenzai[0], ui_link: url }]));
+  expect(await readTenzaiFindings(path, repositoryUrl)).toMatchObject(expected);
+  await writeFile(path, csvReport([{ ...csvRow, WizURL: url }]));
+  expect(
+    normalizeInspectorFindings(inspector, repositoryUrl, "local"),
+  ).toMatchObject(expected);
+  const { findings: wiz } = await readWizSelection(path, "local");
+  expect(wiz).toMatchObject(expected);
+  expect(normalizeEndorSarif(sarif, "local")).toMatchObject(expected);
+  expect(normalizeTrivyFindings(report, "local", ".")).toMatchObject(expected);
+});
 
 test("GitHub and Wiz accept empty record streams and reject blank documents", async () => {
   await using root = await scopedTemporaryDirectory("scanner-import-contract-");
@@ -151,7 +188,8 @@ test.each(sarifCases)(
   async (provider, fixture) => {
     const report = fixture();
     const first = report.runs[0]!;
-    const { results: _results, ...empty } = first;
+    const { results: _results, ...missing } = first;
+    const empty = { ...missing, results: [] };
     await using root = await scopedTemporaryDirectory(
       "scanner-import-contract-",
     );
@@ -166,15 +204,26 @@ test.each(sarifCases)(
     };
     expect((await read([])).findings).toMatchObject(emptySelection);
     expect((await read([empty])).findings).toMatchObject(emptySelection);
+    expect((await read([first, empty])).findings.findings).toHaveLength(1);
+    for (const invalid of [missing, { ...missing, results: null }]) {
+      await expect(read([invalid])).rejects.toThrow("runs[0].results");
+      await expect(read([first, invalid])).rejects.toThrow("runs[1].results");
+    }
+    if (provider === "endor") {
+      const driver = { name: "endorctl", semanticVersion: "v1.2.3" };
+      const run = { tool: { driver } };
+      expect((await read([run])).findings).toMatchObject(emptySelection);
+      await expect(read([first, run])).rejects.toThrow("runs[1].results");
+      await expect(read([{ ...run, properties: {} }])).rejects.toThrow(
+        "runs[0].results",
+      );
+    }
     await expect(read(null)).rejects.toThrow("must be an array");
-    await expect(read([{ ...empty, results: null }])).rejects.toThrow(
-      "must be an array",
-    );
     await expect(
       read([
         first,
         {
-          ...empty,
+          ...missing,
           invocations: [
             {
               executionSuccessful: false,
@@ -191,7 +240,6 @@ test.each(sarifCases)(
     const url = "https://github.com/example/other";
     const foreign = {
       ...empty,
-      results: [],
       versionControlProvenance: [{ repositoryUri: url }],
     };
     for (const runs of [

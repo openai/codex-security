@@ -1,4 +1,3 @@
-import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   digestScanFiles,
@@ -7,38 +6,43 @@ import {
 } from "./contract.js";
 import { isRecord } from "./record.js";
 import { VERSION } from "./version.js";
+import { notify } from "./value.js";
 import {
+  hostedExecutionSchema,
+  type HostedExecutionOptions,
   hostedScanFailureStatus,
   ScanExecutionError,
   type ScanExecutor,
+  type ScanExecutionOptions,
+  ScanExecutionResultSchema,
+  type ScanExecutionRequest,
   type ScanExecutionResult,
   type ScanExecutionEvent,
-  type ScanExecutionRequest,
+  ScanExecutionEventSchema,
 } from "./scan-executor.js";
 export type { ScanExecutor, ScanExecutionRequest } from "./scan-executor.js";
-import { realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { isAbsolute, join, posix, resolve } from "node:path";
 import { z } from "zod";
 import { CodexSecurity, type CodexSecuritySurface } from "./api.js";
-import { severityRubricSnapshotSchema } from "./classify-severity-records.js";
-import { errorMessage } from "./errors.js";
+import { severityRubricSchema } from "./severity-rubric.js";
+import { errorMessage, ScanInterruptedError } from "./errors.js";
 import {
   abortable,
   DiffTarget,
+  gitOutput,
+  validateCommittedDiffCheckout,
   normalizeExcludedPaths,
   normalizeRepository,
+  nullIfMissingPath,
   repositoryRevision,
   resolveGitRef,
 } from "./targets.js";
-import { isWithin } from "./trusted-executable.js";
+import { relativeWithin } from "./trusted-executable.js";
 
-const commitId = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
-
-export const HostedScanInputSchema = z.strictObject({
+export const HostedScanInputSchema = hostedExecutionSchema.extend({
   version: z.literal(2),
-  repository: z.string().min(1),
-  revision: commitId,
-  baseRevision: commitId.optional(),
+  baseRevision: hostedExecutionSchema.shape.revision.optional(),
   scope: z
     .strictObject({
       paths: z.array(z.string().min(1)).min(1),
@@ -47,20 +51,8 @@ export const HostedScanInputSchema = z.strictObject({
     .optional(),
   outputDirectory: z.string().min(1),
   stateDirectory: z.string().min(1),
-  model: z.string().min(1),
-  reasoningEffort: z.string(),
-  severityRubric: severityRubricSnapshotSchema
-    .refine(
-      ({ markdown, sha256 }) => hash("sha256", markdown) === sha256,
-      "Rubric SHA-256 does not match its exact UTF-8 Markdown.",
-    )
-    .optional(),
+  severityRubric: severityRubricSchema.optional(),
   ownerSuggestions: z.boolean().optional(),
-  identity: z.strictObject({
-    runId: z.string().min(1),
-    attemptId: z.string().min(1),
-    buildId: z.string().min(1),
-  }),
 });
 
 export type HostedScanInput = z.infer<typeof HostedScanInputSchema>;
@@ -141,6 +133,44 @@ function normalizeHostedExclusions(
   }
 }
 
+function missingScope(path: string) {
+  return new HostedScanPreparationError(
+    "scope_missing",
+    `${path} does not exist at the selected revision. Update the paths and start a new scan.`,
+  );
+}
+
+function scopeAlias(path: string) {
+  return new HostedScanPreparationError(
+    "scope_alias",
+    `${path} contains a symbolic link or another alias. Use the canonical repository path and start a new scan.`,
+  );
+}
+
+// Leave room for Git, the checkout and quoting within Windows' 32K command line.
+function* scopeBatches(paths: readonly string[]) {
+  // A tracked child proves its parents exist. Asking ls-tree for both
+  // would also return unrelated siblings.
+  const leaves = new Set(paths);
+  for (const path of paths) {
+    for (let dir = posix.dirname(path); dir !== "."; dir = posix.dirname(dir))
+      leaves.delete(dir);
+  }
+  let batch: string[] = [];
+  let size = 0;
+  for (const path of leaves) {
+    const cost = path.length + 3;
+    if (batch.length && size + cost > 16_000) {
+      yield batch;
+      batch = [];
+      size = 0;
+    }
+    batch.push(path);
+    size += cost;
+  }
+  if (batch.length) yield batch;
+}
+
 /** Validate every path at the frozen commit before registering a scan/executing. */
 async function prepareHostedRepository(
   input: Pick<ScanExecutionRequest, "repository" | "revision" | "scope">,
@@ -153,36 +183,46 @@ async function prepareHostedRepository(
       "Checkout does not match the frozen revision.",
     );
   for (const path of input.scope.paths) {
-    const selected = resolve(repository, path);
-    let target: string;
-    try {
-      target = await abortable(() => realpath(selected), signal);
-    } catch (error) {
-      if (
-        (signal?.aborted && error === signal.reason) ||
-        !(error instanceof Error) ||
-        !("code" in error) ||
-        error.code !== "ENOENT"
-      )
-        throw error;
-      throw new HostedScanPreparationError(
-        "scope_missing",
-        `${path} does not exist at the selected revision. Update the paths and start a new scan.`,
+    const lookup = async <T>(read: () => Promise<T>) => {
+      const value = await abortable(
+        () => read().catch(nullIfMissingPath),
+        signal,
       );
+      if (value === null) throw missingScope(path);
+      return value;
+    };
+    // Reject links before resolving them so the error is independent of the target.
+    let selected = repository;
+    for (const part of path.split("/")) {
+      selected = join(selected, part);
+      if ((await lookup(() => lstat(selected))).isSymbolicLink())
+        throw scopeAlias(path);
     }
-    if (!isWithin(repository, target))
+    const target = await lookup(() => realpath(selected));
+    if (relativeWithin(repository, target) === undefined)
       throw new HostedScanPreparationError(
         "scope_outside_repository",
         `${path} resolves outside the repository.`,
       );
-    if (target !== selected) {
-      const canonical =
-        relative(repository, target).split(sep).join("/") || ".";
-      throw new HostedScanPreparationError(
-        "scope_alias",
-        `${path} resolves to ${canonical}. Use the canonical repository path and start a new scan.`,
-      );
-    }
+    if (target !== selected) throw scopeAlias(path);
+  }
+  if (input.scope.paths[0] === ".") return repository;
+  for (const paths of scopeBatches(input.scope.paths)) {
+    const listing = await gitOutput(
+      repository,
+      [
+        "--literal-pathspecs",
+        "ls-tree",
+        "--name-only",
+        "-z",
+        input.revision,
+        "--",
+        ...paths,
+      ],
+      signal,
+    );
+    const tracked = new Set(listing.split("\0"));
+    for (const path of paths) if (!tracked.has(path)) throw missingScope(path);
   }
   return repository;
 }
@@ -200,11 +240,11 @@ function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
     "TEMP",
     "TMP",
   ])
-    if (process.env[key] !== undefined) environment[key] = process.env[key]!;
+    if (process.env[key] !== undefined) environment[key] = process.env[key];
   return environment;
 }
 
-export interface HostedScanOptions {
+export interface HostedScanOptions extends ScanExecutionOptions {
   executor: ScanExecutor;
   /** @deprecated Automatic owner reports validate scan hints without additional inference. */
   ownerCodex?: {
@@ -215,11 +255,9 @@ export interface HostedScanOptions {
       ): Promise<{ finalResponse: string }>;
     };
   };
-  signal?: AbortSignal;
-  onEvent?: (event: ScanExecutionEvent) => void;
 }
 
-/** One invocation, with only scan-domain state. The host decides retry/reconciliation. */
+/** Run one hosted Standard scan. The host manages retries and reconciles its execution records. */
 export function runHostedScan(
   value: HostedScanInput,
   options: HostedScanOptions,
@@ -230,8 +268,15 @@ export function runHostedScan(
 /** @internal */
 export async function runHostedScanInternal(
   surface: CodexSecuritySurface,
-  value: HostedScanInput,
-  options: HostedScanOptions & { diff?: string },
+  value: unknown,
+  options: Pick<HostedScanOptions, "signal" | "onEvent"> & {
+    executor: HostedExecutionOptions<
+      ScanExecutionRequest,
+      unknown,
+      unknown
+    >["executor"];
+    diff?: string;
+  },
 ) {
   const input = HostedScanInputSchema.parse(value);
   const baseRef = options.diff ?? input.baseRevision;
@@ -258,7 +303,7 @@ export async function runHostedScanInternal(
       "Hosted diff scans cannot be combined with a path scope.",
     );
   let execution: ScanExecutionResult | undefined;
-  let request: ScanExecutionRequest | undefined;
+  let pluginVersion: string | undefined;
   let scanId: string | undefined;
   let stoppedStatus: "canceled" | "failed" | undefined;
   let outputDirectory = resolve(input.outputDirectory);
@@ -267,17 +312,11 @@ export async function runHostedScanInternal(
     ...context,
     outputDirectory,
     ...(scanId === undefined ? {} : { scanId }),
-    ...(request === undefined
-      ? {}
-      : {
-          pluginVersion: request.runtime.pluginVersion,
-        }),
+    ...(pluginVersion === undefined ? {} : { pluginVersion }),
     provenance: {
       cliVersion: VERSION,
       buildId: input.identity.buildId,
-      ...(request === undefined
-        ? {}
-        : { pluginVersion: request.runtime.pluginVersion }),
+      ...(pluginVersion === undefined ? {} : { pluginVersion }),
     },
     ...(execution === undefined ? {} : { execution }),
   });
@@ -301,20 +340,19 @@ export async function runHostedScanInternal(
       options.signal?.aborted &&
       (Object.is(error, options.signal.reason) ||
         (error instanceof DOMException && error.name === "AbortError"))
-    )
+    ) {
+      const status = hostedScanFailureStatus(undefined, options.signal);
       return {
         ...base(),
-        status: "canceled" as const,
-        error: `Canceled before checkout verification finished: ${errorMessage(error)}`,
+        status,
+        error: `${status === "canceled" ? "Canceled" : "Failed"} before checkout verification finished: ${errorMessage(error)}`,
         artifacts: [],
       };
+    }
     throw error;
   }
-  const onEvent = (event: ScanExecutionEvent): void => {
-    void Promise.resolve()
-      .then(() => options.onEvent?.(event))
-      .catch(() => {});
-  };
+  const onEvent = (event: ScanExecutionEvent) =>
+    queueMicrotask(() => notify(() => options.onEvent?.(event)));
   const client = new CodexSecurity(
     {
       codexOverrides: {
@@ -328,8 +366,16 @@ export async function runHostedScanInternal(
         context,
         executor: {
           async run(value, runOptions) {
-            request = value;
-            execution = await options.executor.run(value, runOptions);
+            pluginVersion = value.runtime.pluginVersion;
+            execution = ScanExecutionResultSchema.parse(
+              await options.executor.run(value, {
+                ...runOptions,
+                onEvent(event) {
+                  const parsed = ScanExecutionEventSchema.safeParse(event);
+                  if (parsed.success) runOptions.onEvent?.(parsed.data);
+                },
+              }),
+            );
             return execution;
           },
         },
@@ -365,6 +411,10 @@ export async function runHostedScanInternal(
         if (scan.status === "canceled" || scan.status === "failed")
           stoppedStatus = scan.status;
       },
+      onTelemetry({ outcome }) {
+        if (outcome === "canceled" || outcome === "failed")
+          stoppedStatus ??= outcome;
+      },
       onProgress(progress) {
         onEvent({ type: "progress", progress });
       },
@@ -373,6 +423,11 @@ export async function runHostedScanInternal(
       },
     });
     const { target } = result.manifest.scan;
+    if (baseRevision)
+      await validateCommittedDiffCheckout(context.repository, {
+        kind: "refs",
+        head: revision,
+      });
     if (
       (baseRevision ? target.headRevision : target.revision) !== revision ||
       // Owner cancellation cannot invalidate an already sealed base scan.
@@ -421,8 +476,11 @@ export async function runHostedScanInternal(
       artifacts,
     };
   } catch (error) {
+    // A late abort cannot turn a preparation or integrity error into cancellation.
+    let signal = options.signal;
     if (error instanceof ScanExecutionError) execution = error.result;
-    const status = hostedScanFailureStatus(error, options.signal, execution);
+    else if (!(error instanceof ScanInterruptedError)) signal = undefined;
+    const status = hostedScanFailureStatus(error, signal, execution);
     return {
       ...base(),
       // A late abort during cleanup cannot change an already committed failure.

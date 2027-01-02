@@ -1,44 +1,44 @@
+import { workbenchJsonInProcess } from "./support/workbench-fixtures.js";
 import * as fs from "node:fs/promises";
-import { expectLookupCancellation } from "./external-findings-local-helpers.js";
 import {
   buildNodeModule,
   runTestInSubprocess,
 } from "./support/test-subprocess.js";
 import { existsSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
-import {
-  appendFile,
-  mkdir,
-  mkdtemp,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { appendFile, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join, sep } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { describe, expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import type {
   ExternalFindings,
   ExternalSourceRepository,
 } from "../src/external-findings.js";
+import type { JsonObject } from "../src/config.js";
 import { resolveTrustedExecutable } from "../src/trusted-executable.js";
 import { normalizeSnykIssues } from "../src/snyk-rest-findings.js";
 import { snykRestFixture } from "./support/snyk-rest-fixtures.js";
 import {
   listLocalExternalFindings,
+  listLocalExternalImports,
+  listLocalFindingPublications,
+  selectLocalExternalFindings,
   prepareNormalizedLocalImport,
   requireMatchingRepository,
   type LocalExternalImportDependencies,
+  type StoredExternalFinding,
   type NormalizedLocalImportOptions,
 } from "../src/external-findings-local.js";
-import { localFindingsFixture } from "./external-findings-local-helpers.js";
+import {
+  expectLookupCancellation,
+  localFindingsFixture,
+} from "./external-findings-local-helpers.js";
 
-const fixtures: Awaited<ReturnType<typeof localFindingsFixture>>[] = [];
 async function fixture(
   options: Parameters<typeof localFindingsFixture>[0] = {},
 ) {
   const result = await localFindingsFixture(options);
-  fixtures.push(result);
+  onTestFinished(result.dispose);
   const { repository, environment } = result;
   return {
     ...result,
@@ -58,22 +58,8 @@ async function fixture(
     read: (id?: string) =>
       listLocalExternalFindings({ repository, id }, { environment }),
     match: (...urls: string[]) => prepareAt(repository, environment, urls),
-    save: async (
-      data: ExternalFindings,
-      options: Partial<NormalizedLocalImportOptions> = {},
-    ) =>
-      (
-        await prepareNormalizedLocalImport(
-          data,
-          { repository, ...source, ...options },
-          { environment },
-        )
-      ).import(),
   };
 }
-afterEach(async () => {
-  await Promise.all(fixtures.splice(0).map((item) => item.dispose()));
-});
 
 function input(): ExternalFindings {
   return {
@@ -128,6 +114,28 @@ const prepareAt = (
     { repository, ...source },
     { environment, sourceRepositories: urls.map((url) => ({ url })) },
   );
+
+const unrelatedRemote = "https://github.com/example/other";
+
+async function expectGitDiagnostic(
+  repository: string,
+  environment: NodeJS.ProcessEnv,
+  message?: string,
+) {
+  const git = spawnSync(
+    "git",
+    ["-c", "core.fsmonitor=false", "-C", repository, "remote"],
+    {
+      encoding: "utf8",
+      env: { ...environment, LC_ALL: "C" },
+    },
+  );
+  expect(git.status).toBe(128);
+  if (message) expect(git.stderr).toContain(message);
+  await expect(
+    prepareAt(repository, environment, [unrelatedRemote]),
+  ).rejects.toMatchObject({ code: git.status, stderr: git.stderr });
+}
 
 function withPath(
   env: NodeJS.ProcessEnv,
@@ -291,8 +299,10 @@ describe("local normalized scanner findings", () => {
       if (shouldFail)
         await expect(prepared.import()).rejects.toMatchObject({ selection });
       else
-        expect(await prepared.import()).toMatchObject({
+        expect(await prepared.import()).toStrictEqual({
+          repository: prepared.preview.repository,
           ...selection,
+          ready: 0,
           counts: { created: 0, updated: 0, unchanged: 0 },
         });
       expect(existsSync(stateDirectory)).toBe(false);
@@ -352,7 +362,25 @@ describe("local normalized scanner findings", () => {
   });
 
   test("upserts reordered and changed exports without deleting omitted records or mixing namespaces", async () => {
-    const { root, save, read, environment } = await fixture();
+    const { repository, root, environment } = await fixture();
+    // The preceding test covers the packaged helper. Use its SQLite dispatcher for the upsert matrix.
+    const dependencies: LocalExternalImportDependencies = {
+      environment,
+      runWorkbench: workbenchJsonInProcess,
+    };
+    const read = (path = repository, id?: string) =>
+      listLocalExternalFindings({ repository: path, id }, dependencies);
+    async function save(
+      data: ExternalFindings,
+      options: Partial<NormalizedLocalImportOptions> = {},
+    ) {
+      const prepared = await prepareNormalizedLocalImport(
+        data,
+        { repository, ...source, ...options },
+        dependencies,
+      );
+      return prepared.import();
+    }
     const initial = await save(input());
     const reordered = input();
     reordered.findings.reverse();
@@ -368,35 +396,30 @@ describe("local normalized scanner findings", () => {
     changed.findings[0]!.evidence.severity = "critical";
     const updated = await save(changed);
     expect(updated.counts).toEqual({ created: 0, updated: 1, unchanged: 0 });
-    expect(updated.findings[0]).toMatchObject({
-      id: initial.findings[0]!.id,
+    expect(updated.findings[0]).toEqual({
+      ...initial.findings[0]!,
+      evidence: changed.findings[0]!.evidence,
       version: 2,
-      createdAt: initial.findings[0]!.createdAt,
+      updatedAt: expect.any(String),
     });
-    expect(await read(initial.findings[1]!.id)).toEqual([initial.findings[1]!]);
-    const otherSource = await save(changed, {
-      sourceKey: "other-project/main",
-    });
-    const otherProvider = await save(changed, { provider: "endor" });
-    const otherRepository = join(root, "other-repository");
-    await mkdir(otherRepository);
-    const otherCheckout = await save(changed, {
-      repository: otherRepository,
-    });
-    expect(
-      new Set(
-        [updated, otherSource, otherProvider, otherCheckout].map(
-          (result) => result.findings[0]!.id,
-        ),
-      ).size,
-    ).toBe(4);
-    expect(
-      await listLocalExternalFindings(
-        { repository: otherRepository },
-        { environment },
-      ),
-    ).toEqual(otherCheckout.findings);
-    expect(await read()).toHaveLength(4);
+    const omitted = initial.findings[1]!;
+    expect(await read(repository, omitted.id)).toEqual([omitted]);
+    const other = join(root, "other-repository");
+    await mkdir(other);
+    const primary = [
+      omitted,
+      ...updated.findings,
+      ...(await save(changed, { sourceKey: "other-project/main" })).findings,
+      ...(await save(changed, { provider: "endor" })).findings,
+    ];
+    const secondary = (await save(changed, { repository: other })).findings;
+    expect(new Set([...primary, ...secondary].map(({ id }) => id)).size).toBe(
+      5,
+    );
+    expect(await read(other)).toEqual(secondary);
+    const rows = await read();
+    expect(rows).toHaveLength(4);
+    expect(new Set(rows)).toEqual(new Set(primary));
   });
 
   test("preparation and cancellation leave the database untouched", async () => {
@@ -568,7 +591,7 @@ describe("local normalized scanner findings", () => {
                 }),
               )
             : input(),
-          { repository, ...source, provider: snyk ? "snyk" : source.provider },
+          { repository, ...source },
           dependencies,
         );
       const prepared = operation === "import" ? await prepare() : undefined;
@@ -870,15 +893,8 @@ describe("local normalized scanner findings", () => {
     setup: string,
     count: number,
   ) {
-    const bundle = await mkdtemp(
-      join(import.meta.dir, "..", ".import-metadata-"),
-    );
-    try {
-      const file = await buildNodeModule(
-        join(import.meta.dir, "..", "src", "external-findings-local.ts"),
-        bundle,
-      );
-      const script = `
+    const file = await buildNodeModule("src/external-findings-local.ts");
+    const script = `
      import assert from "node:assert/strict";
      import { existsSync } from "node:fs";
      import { listLocalExternalFindings,prepareNormalizedLocalImport } from ${JSON.stringify(pathToFileURL(file).href)};
@@ -891,17 +907,14 @@ describe("local normalized scanner findings", () => {
      }
      console.log(targets.length);
    `;
-      expect(
-        execFileSync("node", ["--input-type=module"], {
-          input: script,
-          cwd: root,
-          env: environment,
-          encoding: "utf8",
-        }).trim(),
-      ).toBe(String(count));
-    } finally {
-      await rm(bundle, { recursive: true, force: true });
-    }
+    expect(
+      execFileSync("node", ["--input-type=module"], {
+        input: script,
+        cwd: root,
+        env: environment,
+        encoding: "utf8",
+      }).trim(),
+    ).toBe(String(count));
   }
   test.skipIf(process.platform === "win32")(
     "Node protects associated metadata through POSIX path syntax",
@@ -1011,30 +1024,8 @@ describe("local normalized scanner findings", () => {
     const repository = join(root, "linked");
     await mkdir(repository);
     const marker = join(repository, ".git");
-    const dependencies = {
-      environment,
-      sourceRepositories: [{ url: "https://github.com/example/project" }],
-    };
     await writeFile(marker, "gitdir: \0invalid\n");
-    const diagnostic = spawnSync(
-      "git",
-      ["-c", "core.fsmonitor=false", "-C", repository, "remote"],
-      {
-        encoding: "utf8",
-        env: environment,
-      },
-    );
-    expect(diagnostic.status).toBe(128);
-    await expect(
-      prepareNormalizedLocalImport(
-        input(),
-        { repository, ...source },
-        dependencies,
-      ),
-    ).rejects.toMatchObject({
-      code: diagnostic.status,
-      stderr: diagnostic.stderr,
-    });
+    await expectGitDiagnostic(repository, environment);
     const unrelated = join(root, "unrelated");
     for (const name of ["HEAD", "objects", "refs"])
       await mkdir(join(unrelated, name), { recursive: true });
@@ -1437,22 +1428,15 @@ describe("local normalized scanner findings", () => {
     await expect(match(githubUrl + "-other")).rejects.toThrow(mismatch);
   });
   test("preserves Git configuration errors during repository matching", async () => {
-    const { repository, stateDirectory, environment, prepare } = await fixture({
-      remote: "https://github.com/example/project",
+    const { repository, stateDirectory, environment } = await fixture({
+      remote: githubUrl,
     });
     await appendFile(join(repository, ".git", "config"), "[invalid\n");
-    const git = spawnSync("git", ["-C", repository, "remote"], {
-      encoding: "utf8",
-      env: { ...environment, LC_ALL: "C" },
-    });
-    expect(git.status).toBe(128);
-    expect(git.stderr).toContain("fatal: bad config line");
-    await expect(
-      prepare(input(), {
-        environment,
-        sourceRepositories: [{ url: "https://github.com/example/other" }],
-      }),
-    ).rejects.toMatchObject({ code: git.status, stderr: git.stderr });
+    await expectGitDiagnostic(
+      repository,
+      environment,
+      "fatal: bad config line",
+    );
     expect(existsSync(stateDirectory)).toBe(false);
   });
 
@@ -1464,7 +1448,7 @@ describe("local normalized scanner findings", () => {
       environment,
       git: runGit,
     } = await fixture({
-      remote: "https://github.com/example/project",
+      remote: githubUrl,
     });
     const plain = join(root, "plain");
     const bare = join(root, "bare");
@@ -1473,57 +1457,29 @@ describe("local normalized scanner findings", () => {
     const invalid = join(root, "invalid");
     await Promise.all([mkdir(plain), mkdir(linked), mkdir(invalid)]);
     runGit("init", "--bare", "--quiet", bare);
-    runGit(
-      "-C",
-      bare,
-      "remote",
-      "add",
-      "origin",
-      "https://github.com/example/project",
-    );
+    runGit("-C", bare, "remote", "add", "origin", githubUrl);
     await mkdir(nested);
     await Promise.all([
       writeFile(join(linked, "HEAD"), "ref: refs/heads/main\n"),
       writeFile(join(linked, "commondir"), `${bare}\n`),
       writeFile(join(invalid, ".git"), "not a Git file\n"),
     ]);
-    const sourceRepositories = [{ url: "https://github.com/example/other" }];
     const withoutGit = withPath(environment, [], false);
-    const prepared = await prepareNormalizedLocalImport(
-      input(),
-      { repository: plain, ...source },
-      { environment: withoutGit, sourceRepositories },
-    );
+    const prepared = await prepareAt(plain, withoutGit, [unrelatedRemote]);
     expect(prepared.preview.repository).toBe(plain);
     for (const selected of [repository, bare, nested, linked]) {
       await expect(
-        prepareNormalizedLocalImport(
-          input(),
-          { repository: selected, ...source },
-          { environment, sourceRepositories },
-        ),
-      ).rejects.toThrow("does not match a configured remote");
+        prepareAt(selected, environment, [unrelatedRemote]),
+      ).rejects.toThrow(mismatch);
       await expect(
-        prepareNormalizedLocalImport(
-          input(),
-          { repository: selected, ...source },
-          { environment: withoutGit, sourceRepositories },
-        ),
+        prepareAt(selected, withoutGit, [unrelatedRemote]),
       ).rejects.toThrow("Git is not available on a trusted PATH");
     }
-    const git = spawnSync("git", ["-C", invalid, "remote"], {
-      encoding: "utf8",
-      env: { ...environment, LC_ALL: "C" },
-    });
-    expect(git.status).toBe(128);
-    expect(git.stderr).toContain("fatal: invalid gitfile format");
-    await expect(
-      prepareNormalizedLocalImport(
-        input(),
-        { repository: invalid, ...source },
-        { environment, sourceRepositories },
-      ),
-    ).rejects.toMatchObject({ code: git.status, stderr: git.stderr });
+    await expectGitDiagnostic(
+      invalid,
+      environment,
+      "fatal: invalid gitfile format",
+    );
     expect(existsSync(stateDirectory)).toBe(false);
   });
 
@@ -1567,6 +1523,13 @@ describe("local normalized scanner findings", () => {
         expect(existsSync(join(cwd, ".codex", "state"))).toBe(false);
       },
     );
+  const differentRepositories = [
+    "https://git.example.test/example/other",
+    "https://other.example.test/example/project",
+    "http://git.example.test/example/project",
+    "https://git.example.test:8443/example/project",
+  ];
+
   test("matches custom GitHub Enterprise names without changing other VCS identities", async () => {
     const { repository, stateDirectory, environment } = await fixture({
       remote: "git@git.example.test:example/project.git",
@@ -1586,6 +1549,7 @@ describe("local normalized scanner findings", () => {
       options,
       dependencies,
     );
+    expect(prepared.matchesRepositoryRemote).toBe(true);
     expect(prepared.preview.findings).toEqual(data.findings);
     await expect(
       prepareNormalizedLocalImport(
@@ -1593,17 +1557,12 @@ describe("local normalized scanner findings", () => {
         { ...options, provider: "semgrep" },
         dependencies,
       ),
-    ).rejects.toThrow("does not match a configured remote");
-    for (const url of [
-      "https://git.example.test/example/other",
-      "https://other.example.test/example/project",
-      "http://git.example.test/example/project",
-      "https://git.example.test:8443/example/project",
-    ]) {
+    ).rejects.toThrow(mismatch);
+    for (const url of differentRepositories) {
       data.findings[0]!.evidence.details.repository!.url = url;
       await expect(
         prepareNormalizedLocalImport(data, options, dependencies),
-      ).rejects.toThrow("does not match a configured remote");
+      ).rejects.toThrow(mismatch);
     }
     expect(existsSync(stateDirectory)).toBe(false);
   });
@@ -1630,7 +1589,7 @@ describe("local normalized scanner findings", () => {
     const options = { repository, ...source, provider: "wiz" as const };
     await expect(
       prepareNormalizedLocalImport(data, options, { environment }),
-    ).rejects.toThrow("does not match a configured remote");
+    ).rejects.toThrow(mismatch);
     for (const metadataUrl of equivalent) {
       const dependencies = {
         environment,
@@ -1649,15 +1608,11 @@ describe("local normalized scanner findings", () => {
         options,
         dependencies,
       );
+      expect(prepared.matchesRepositoryRemote).toBe(true);
       expect(prepared.preview.findings).toEqual(data.findings);
       expect(dependencies.sourceRepositories).toEqual(originalSources);
     }
-    for (const different of [
-      "https://git.example.test/example/other",
-      "https://other.example.test/example/project",
-      "http://git.example.test/example/project",
-      "https://git.example.test:8443/example/project",
-    ]) {
+    for (const different of differentRepositories) {
       await expect(
         prepareNormalizedLocalImport(data, options, {
           environment,
@@ -1666,8 +1621,102 @@ describe("local normalized scanner findings", () => {
             { url: different, platform: "github" },
           ],
         }),
-      ).rejects.toThrow("does not match a configured remote");
+      ).rejects.toThrow(mismatch);
     }
     expect(existsSync(stateDirectory)).toBe(false);
   });
+});
+
+test("decodes local finding replies and binds the requested repository and versions", async () => {
+  const { repository, environment } = await fixture();
+  const pin = { id: "one", version: 1 };
+  const row = {
+    ...pin,
+    repository,
+    ...source,
+    sourceFindingId: "native",
+    createdAt: "2026-01-01",
+    updatedAt: "2026-01-01",
+    assessment: { state: "not_assessed" },
+    evidence: { title: "Issue", severity: "high" },
+  } satisfies StoredExternalFinding;
+  const valid = { read: 1, excluded: [], findings: [row] };
+  function reply(value: JsonObject) {
+    return { environment, runWorkbench: async () => value };
+  }
+  const selection = { repository, findings: [pin] };
+  expect(await selectLocalExternalFindings(selection, reply(valid))).toEqual(
+    valid,
+  );
+  expect(Object.keys(row.evidence)).toEqual(["title", "severity"]);
+  const invalidReplies: JsonObject[] = [
+    { ...valid, read: "bad" },
+    { ...valid, report: "bad" },
+    {
+      ...valid,
+      read: 2,
+      excluded: [
+        { position: 3, source_finding_id: null, reason: "unsupported" },
+      ],
+    },
+    { ...valid, findings: [{ ...row, version: 2 }] },
+    { ...valid, findings: [{ ...row, id: "other" }] },
+    { ...valid, findings: [{ ...row, repository: "other" }] },
+    {
+      ...valid,
+      findings: [{ ...row, evidence: { title: 42, severity: "high" } }],
+    },
+    {
+      ...valid,
+      findings: [{ ...row, provenance: { inspectorProjectMap: [["key"]] } }],
+    },
+  ];
+  for (const invalid of invalidReplies)
+    await expect(
+      selectLocalExternalFindings(selection, reply(invalid)),
+    ).rejects.toThrow();
+
+  const empty = { read: 0, excluded: [], findings: [] };
+  expect(
+    await selectLocalExternalFindings(
+      { repository, importId: "stale", ifCurrent: true },
+      reply(empty),
+    ),
+  ).toEqual(empty);
+  await expect(
+    listLocalExternalFindings({ repository, id: "other" }, reply(valid)),
+  ).rejects.toThrow(/selection/);
+  const imports = [
+    { ...source, createdAt: row.createdAt, importId: "batch", count: "many" },
+  ];
+  await expect(
+    listLocalExternalImports({ repository }, reply({ imports })),
+  ).rejects.toThrow(/count/);
+  const publications = [
+    {
+      ...pin,
+      receiptId: "receipt",
+      outcome: "invalid",
+      accountId: "account",
+      destinationId: "destination",
+      cloudApiUrl: "https://example.org",
+      createdAt: row.createdAt,
+    },
+  ];
+  await expect(
+    listLocalFindingPublications({ repository }, reply({ publications })),
+  ).rejects.toThrow(/outcome/);
+});
+
+test("rejects an inconsistent local import acknowledgment", async () => {
+  const { environment, prepare } = await fixture();
+  const prepared = await prepare(input(), {
+    environment,
+    runWorkbench: async () => ({
+      importId: "batch",
+      findings: [],
+      counts: { created: 2, updated: 0, unchanged: 0 },
+    }),
+  });
+  await expect(prepared.import()).rejects.toThrow(/acknowledge/);
 });

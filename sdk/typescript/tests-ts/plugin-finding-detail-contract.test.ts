@@ -77,6 +77,27 @@ function checkDetails(
     });
   expect(validate(document), JSON.stringify(validate.errors)).toBe(true);
   expect(accepts({ attackPath }), JSON.stringify(validate.errors)).toBe(true);
+  const evidence: JsonObject = {
+    id: "request-input",
+    label: "Request input",
+    path: "src/handler.ts",
+    startLine: 12,
+    role: "user_input",
+    code: "request.value",
+    explanation: "An untrusted field enters the handler.",
+  };
+  expect(
+    accepts({ codeEvidence: [evidence] }),
+    JSON.stringify(validate.errors),
+  ).toBe(true);
+  for (const field of ["code", "explanation"]) {
+    const invalid = { ...evidence };
+    delete invalid[field];
+    if (field === "code") invalid["snippet"] = evidence["code"];
+    expect(accepts({ codeEvidence: [invalid] }), field).toBe(false);
+  }
+  expect(accepts({ codeEvidence: [{ ...evidence, role: "" }] })).toBe(false);
+  expect(accepts({ writeup: { reportPath: "../outside.md" } })).toBe(false);
   expect(accepts({ code_evidence: null })).toBe(persisted);
   for (const patch of invalidFindingDetails) {
     expect(accepts(patch), JSON.stringify(patch)).toBe(false);
@@ -123,6 +144,34 @@ describe("bundled plugin finding detail contracts", () => {
       await readJson(join(root, "tools", "scan-draft.schema.json")),
     );
     checkDetails(validate, scanDraftInput, false);
+    const draft = structuredClone(scanDraftInput);
+    expect(validate({ ...draft, reviewState: undefined })).toBe(false);
+    for (const key of ["surfaces", "explicitExclusions", "deferred"])
+      expect(
+        validate({
+          ...draft,
+          reviewState: { ...draft.reviewState, [key]: undefined },
+        }),
+        key,
+      ).toBe(false);
+    for (const key of [
+      "ruleId",
+      "title",
+      "summary",
+      "severity",
+      "confidence",
+      "taxonomy",
+      "locations",
+      "remediation",
+      "provenance",
+    ])
+      expect(
+        validate({
+          ...draft,
+          findings: [{ ...scanDraftFinding, [key]: undefined }],
+        }),
+        key,
+      ).toBe(false);
   });
 
   test("rejects malformed known fields in canonical findings", async () => {
@@ -135,4 +184,68 @@ describe("bundled plugin finding detail contracts", () => {
     const validate = new Ajv2020({ strict: false }).compile(schema);
     checkDetails(validate, example as { findings: JsonObject[] }, true);
   });
+});
+
+test("the shipped manifest and coverage schemas constrain artifact and receipt references", async () => {
+  const ajv = new Ajv2020({ strict: false, validateFormats: false });
+  async function fixture(name: string) {
+    const validate = ajv.compile(
+      await readJson(join(PLUGIN_ROOT, "schemas", name + ".schema.json")),
+    );
+    const example = await readJson(
+      join(PLUGIN_ROOT, "examples", "legacy-completed-scan", name + ".json"),
+    );
+    expect(validate(example), JSON.stringify(validate.errors)).toBe(true);
+    return { validate, example };
+  }
+  const manifest = await fixture("scan-manifest");
+  const scan = manifest.example["scan"] as {
+    target: JsonObject;
+    artifacts: JsonObject[];
+  };
+  const accepts = (fields: JsonObject) =>
+    manifest.validate({ ...manifest.example, scan: { ...scan, ...fields } });
+  expect(
+    accepts({ hardening: { portfolioPath: "hardening/hardening.md" } }),
+  ).toBe(true);
+  expect(accepts({ hardening: { portfolioPath: "../hardening.md" } })).toBe(
+    false,
+  );
+  expect(
+    accepts({ target: { ...scan.target, snapshotDigest: "sha256:example" } }),
+  ).toBe(false);
+  for (const remote of [
+    "https://token@example.com/repo",
+    "https://example.com/repo?token=secret",
+    "https://example.com/repo#token",
+  ])
+    expect(accepts({ target: { ...scan.target, remote } }), remote).toBe(false);
+  for (const path of [
+    "../../secret.json",
+    "/tmp/secret.json",
+    "exports\\results.sarif",
+  ]) {
+    const artifact = {
+      path,
+      sha256: "0".repeat(64),
+      mediaType: "application/json",
+    };
+    expect(accepts({ artifacts: [...scan.artifacts, artifact] }), path).toBe(
+      false,
+    );
+  }
+  const coverage = await fixture("coverage");
+  const surfaces = coverage.example["surfaces"] as JsonObject[];
+  for (const receipt of [
+    "report.md",
+    "artifacts/../report.md",
+    "artifacts\\receipt.jsonl",
+  ])
+    expect(
+      coverage.validate({
+        ...coverage.example,
+        surfaces: [{ ...surfaces[0], receiptRefs: [receipt] }],
+      }),
+      receipt,
+    ).toBe(false);
 });

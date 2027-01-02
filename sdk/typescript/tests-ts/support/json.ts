@@ -1,5 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 
+export { writeJson as writeCompactJson } from "../../../../plugins/codex-security/mcp-app/tests/support/json.ts";
+
 export async function readJson<T>(path: string): Promise<T> {
   return JSON.parse(await readFile(path, "utf8")) as T;
 }

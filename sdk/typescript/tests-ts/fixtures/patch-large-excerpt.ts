@@ -3,11 +3,13 @@ import { stripVTControlCharacters } from "node:util";
 import { render } from "ink-testing-library";
 import { act, createElement } from "react";
 import { PatchTui } from "../../src/patch-tui.js";
+import { isReportableFinding } from "../../src/scan-settings.js";
 import type { Finding } from "../../src/models.js";
 
 const repository = process.argv[2];
 assert.ok(repository, "Expected a temporary repository");
 const finding: Finding = JSON.parse(process.argv[3]!);
+assert.ok(isReportableFinding(finding));
 const app = render(
   createElement(PatchTui, {
     repository,

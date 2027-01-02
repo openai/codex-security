@@ -99,20 +99,27 @@ for await (const raw of createInterface({ input: process.stdin })) {
   }
   if (method === "turn/start") {
     const prompt = params.input[0].text;
-    log({ method, prompt });
+    log({ method, prompt, program: params.cyberAccessProgram });
     turnCount++;
     if (scenario === "feedback") {
       activeTurn = "turn-" + turnCount;
       result(id, { turn: { id: activeTurn } });
-      send({
-        method: "thread/tokenUsage/updated",
-        params: {
-          threadId: "original-thread",
-          tokenUsage: {
-            total: { inputTokens: turnCount * 4, outputTokens: turnCount },
+      // Replay the first snapshot after the second turn has been counted.
+      for (const turn of turnCount === 3 ? [1, 3] : [turnCount]) {
+        send({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "original-thread",
+            tokenUsage: {
+              total: {
+                inputTokens: turn * 4,
+                outputTokens: turn,
+                ...(turn === 2 ? { cacheWriteInputTokens: 1 } : {}),
+              },
+            },
           },
-        },
-      });
+        });
+      }
       reply({ ...answer, text: "Submission " + turnCount });
       endTurn("completed");
       continue;

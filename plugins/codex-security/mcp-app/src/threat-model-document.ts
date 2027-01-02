@@ -1,3 +1,4 @@
+import { AsyncLock } from "./async-lock.js";
 import type { ArtifactContext } from "./artifact-context.js";
 import {
   artifactDestination,
@@ -7,7 +8,7 @@ import {
 import { asRecord } from "./record.js";
 import { renderThreatModel } from "./threat-model-render.js";
 
-const pendingDocuments = new Map<string, Promise<void>>();
+const pendingDocuments = new AsyncLock<string>();
 
 /** Materialize a saved model without making its convenience file a checkpoint gate. */
 export async function saveThreatModelDocument(
@@ -15,19 +16,10 @@ export async function saveThreatModelDocument(
   threatModel: Record<string, unknown> | undefined,
 ): Promise<string | undefined> {
   if (threatModel === undefined || context.pluginRoot === undefined) return;
-  const previous = pendingDocuments.get(context.root) ?? Promise.resolve();
-  const operation = previous.then(() =>
-    writeCurrentThreatModelDocument(context),
+  return pendingDocuments.run(
+    () => writeCurrentThreatModelDocument(context),
+    context.root,
   );
-  const pending = operation.then(() => undefined);
-  pendingDocuments.set(context.root, pending);
-  try {
-    return await operation;
-  } finally {
-    if (pendingDocuments.get(context.root) === pending) {
-      pendingDocuments.delete(context.root);
-    }
-  }
 }
 
 async function writeCurrentThreatModelDocument(

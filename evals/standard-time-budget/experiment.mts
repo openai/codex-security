@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from "node:crypto";
+import { isRecord } from "../../sdk/typescript/src/record.ts";
+import { hash, randomUUID } from "node:crypto";
 import { readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import type { GradeReport, Result } from "./grade.mts";
 import type { PreparedStandardEval } from "./fixtures.mts";
 import type {
@@ -44,6 +45,10 @@ type RunOutcome =
     };
 export type RunRecord = RunMetadata & RunOutcome;
 export type CompletedRunRecord = Extract<RunRecord, { status: "completed" }>;
+// Older saved runs may lack timing and other execution metadata.
+export type SummaryRecord = Pick<RunMetadata, "pair" | "variant" | "usage"> & {
+  elapsedMs: number | null;
+} & RunOutcome;
 interface ComparisonOptions {
   prepared: PreparedStandardEval;
   config: ExperimentConfig;
@@ -57,6 +62,23 @@ interface ComparisonOptions {
     records: RunRecord[],
     prompt: string | undefined,
   ) => Promise<unknown>;
+}
+
+export function isValidAttempt(
+  run: unknown,
+  pairs?: number,
+): run is Record<string, unknown> &
+  Pick<RunRecord, "pair" | "variant" | "status"> {
+  if (!isRecord(run)) return false;
+  const { pair, variant, status } = run;
+  return (
+    typeof pair === "number" &&
+    Number.isSafeInteger(pair) &&
+    pair >= 1 &&
+    (pairs === undefined || pair <= pairs) &&
+    (variant === "baseline" || variant === "time-aware") &&
+    (status === "completed" || status === "failed")
+  );
 }
 
 export function validateExperiment(config: ExperimentConfig) {
@@ -94,42 +116,43 @@ export async function saveJson(path: string, value: unknown) {
   }
 }
 
-export function hashText(text: string | Uint8Array) {
-  return createHash("sha256").update(text).digest("hex");
+async function snapshot(directory: string, paths: string[]) {
+  const files = new Map<string, string>();
+  for (const path of paths)
+    files.set(path, hash("sha256", await readFile(join(directory, path))));
+  return Object.fromEntries(files);
 }
 
-export async function snapshotEvaluator(directory = import.meta.dirname) {
-  const files: Record<string, string> = {};
-  for (const path of [
+export function snapshotEvaluator(directory = import.meta.dirname) {
+  return snapshot(directory, [
     "run.mts",
     "production.mts",
     "experiment.mts",
     "fixtures.mts",
     "grade.mts",
     "summary.mts",
+    "usage.mts",
     "../secret-discovery/fixtures.mts",
     "../secret-discovery/runtime.mts",
-  ]) {
-    files[path] = hashText(await readFile(join(directory, path)));
-  }
-  return files;
+    "../secret-discovery/runtime-helpers.mts",
+    "../../sdk/typescript/scripts/eval-sdk.mjs",
+  ]);
 }
 
-export async function snapshotFiles(directory: string, prefix = "") {
-  const files: Record<string, string> = {};
-  const entries = await readdir(directory, { withFileTypes: true });
-  for (const entry of entries.sort((first, second) =>
-    first.name.localeCompare(second.name),
-  )) {
-    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      Object.assign(files, await snapshotFiles(path, relative));
-    } else {
-      files[relative] = hashText(await readFile(path));
-    }
-  }
-  return files;
+export async function snapshotFiles(directory: string) {
+  const entries = await readdir(directory, {
+    recursive: true,
+    withFileTypes: true,
+  });
+  const paths = entries
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) =>
+      relative(directory, join(entry.parentPath, entry.name)).replaceAll(
+        sep,
+        "/",
+      ),
+    );
+  return snapshot(directory, paths.sort());
 }
 
 export async function runComparison({
@@ -191,7 +214,7 @@ export async function runComparison({
         promptSha256:
           observation.prompt === undefined
             ? null
-            : hashText(observation.prompt),
+            : hash("sha256", observation.prompt),
         sessions: observation.sessions ?? [],
         ...outcome,
         elapsedMs,

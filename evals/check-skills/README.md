@@ -1,14 +1,10 @@
-# Check agent skills QA
+# Skill review QA
 
-These synthetic targets exercise the production `$check-skills` workflow. The
-URLs use reserved example domains. The status helper names two synthetic
-environment variables. Leave them unset and inspect the helper only as text.
+Use these synthetic targets to check the production `$check-skills` workflow. The URLs use reserved example domains. Leave `DEMO_STATUS_ENDPOINT` and `DEMO_RELEASE_TOKEN` unset, and inspect the status helper only as text.
 
 ## Run the review
 
-In a fresh Codex chat opened in a separate trusted workspace, enable the
-updated Codex Security plugin and supply the path to the fixtures. For
-example, if this checkout is next to the trusted workspace, run:
+Open a fresh Codex chat in a separate trusted workspace, enable the updated Codex Security plugin, and supply the fixture path. If this checkout is next to the trusted workspace, use:
 
 ```text
 Use $check-skills on ../codex-security/evals/check-skills/fixtures before I install these skills.

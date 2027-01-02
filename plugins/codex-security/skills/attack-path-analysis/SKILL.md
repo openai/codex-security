@@ -7,6 +7,8 @@ description: Use when Codex is already in the attack-path-analysis phase of a se
 
 Determine whether each supplied finding has a supported attacker path, what impact it has, and whether it is reportable. Before creating or retaining files, read `../../references/artifact-storage.md`.
 
+If your reader opens one skill at a time, use `$codex-security:security-references` for plugin files outside this skill.
+
 ## Establish the attack path
 
 Use the supplied candidates, target, threat model or security policy, and context. Preserve input paths and the per-scan model when running a scan phase. State material assumptions, and identify a missing required input when its absence prevents a meaningful assessment.
@@ -15,6 +17,8 @@ Use the supplied candidates, target, threat model or security policy, and contex
 2. Identify relevant controls and the strongest counterevidence. Explain what they establish, which prerequisites remain, and whether the exact claimed boundary is crossed.
 3. Assess impact and likelihood from those facts. Apply [references/severity-policy.md](references/severity-policy.md) for the final decision. When the scan supplies a severity rubric, use it to grade reportable findings and retain `ignore` for candidates without security impact. Keep facts, severity calibration, and the final policy decision distinguishable in the result.
 4. Return an explicit decision for every eligible candidate, including ignored or deferred candidates. Do not replace a supported instance with a neighboring finding or lose its root-control location.
+
+For a credential embedded in source, apply the [source-disclosure guidance](../../references/core-scan.md#secrets-exposed-in-source) to assess what access a source reader could gain.
 
 For an imported AWS Continuum issue or single finding, read `source_data.evidence_artifacts` in the supplied finding evidence. A `VALIDATION_EVIDENCE` artifact's `body.validationEvidence` may establish a step the repository cannot show. Match the tested target, attacker privileges, and observed effect to the claimed path. Attribute an exploitability verdict to a finding only when exactly one `perFindingResults` entry matches its `findingId` and supplies a valid verdict. An aggregate verdict belongs to the issue even when it has one finding. Use `flowVerdicts` to identify the relevant flow. An HTTP `exploitArtifact` can establish reachability from the tested position. An `executedProof` establishes what ran in its test environment. `sourceAnalysis` records a static inference, and an `exploitable` verdict alone does not demonstrate deployed reachability. Cite the artifact ID and the observation that supports or contradicts the step.
 

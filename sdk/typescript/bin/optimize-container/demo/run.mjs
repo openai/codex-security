@@ -1,52 +1,60 @@
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { compare, docker, remove, withCleanup } from "../scripts/compare.mjs";
 
-export function demo() {
+export async function buildImage(
+  tags,
+  target,
+  context,
+  { dockerfile, args = {} } = {},
+) {
+  const tag = "codex-security-optimizer:" + randomUUID();
+  await docker(
+    "build",
+    "--network=none",
+    "-q",
+    "-t",
+    tag,
+    "--target",
+    target,
+    ...(dockerfile ? ["-f", dockerfile] : []),
+    ...Object.entries(args).flatMap(([key, value]) => [
+      "--build-arg",
+      key + "=" + value,
+    ]),
+    context,
+  );
+  tags.push(tag);
+  return docker("image", "inspect", "-f", "{{.Id}}", tag);
+}
+
+export async function demo() {
   const tags = [];
-  function build(target) {
-    const tag = `codex-security-demo:${randomUUID()}`;
-    docker(
-      "build",
-      "--network=none",
-      "-q",
-      "--target",
-      target,
-      "-t",
-      tag,
-      fileURLToPath(new URL(".", import.meta.url)),
-    );
-    tags.push(tag);
-    return docker("image", "inspect", "-f", "{{.Id}}", tag);
-  }
+  const build = (target) => buildImage(tags, target, import.meta.dirname);
   let report;
   return withCleanup(
-    () => {
-      const source = build("original");
-      const probe = build("probe");
-      const dev = build("dev");
-      report = compare({
+    async () => {
+      const source = await build("original");
+      const probe = await build("probe");
+      const dev = await build("dev");
+      const rewrite = await build("rewrite");
+      report = await compare({
         source,
         probe,
         state: ["/data"],
-        checks: ["order", "phase"],
+        checks: ["order", "phase", "stateRead", "stateWrite"],
         candidates: [
-          source,
-          build("broken"),
-          build("rewrite"),
-          build("larger"),
-          build("app"),
-        ].map((app) => ({
-          app,
-          dev,
-        })),
+          { app: source, dev },
+          { app: await build("broken"), dev },
+          { app: rewrite, dev: rewrite },
+          { app: await build("larger"), dev },
+          { app: await build("app"), dev },
+        ],
       });
       return report;
     },
-    () => {
-      if (!tags.length) return;
+    async () => {
       try {
-        remove("image", tags);
+        await remove("image", tags);
       } catch (error) {
         if (!report) throw error;
         report.error = error.message;
@@ -56,8 +64,8 @@ export function demo() {
   );
 }
 
-export function runDemo() {
-  const result = demo();
+export async function runDemo() {
+  const result = await demo();
   console.log(JSON.stringify(result, null, 2));
   const { source, selected, candidates } = result;
   if (!selected || selected !== candidates.at(-1) || selected.savedBytes <= 0) {
@@ -69,11 +77,15 @@ export function runDemo() {
     console.error(
       `Image size: ${source.bytes} → ${selected.bytes} bytes (${((100 * selected.savedBytes) / source.bytes).toFixed(1)}% smaller)`,
     );
-    for (const [label, image] of Object.entries({
-      Original: source,
-      Selected: selected,
+    console.error(
+      `Saved ${selected.savings.pairSavedBytes} bytes with app and dev installed together and ${selected.savings.afterOneUpdateSavedBytes} bytes for production including one estimated update.`,
+    );
+    for (const [label, deployments] of Object.entries({
+      Original: source.deployments,
+      Selected: selected.deployments,
+      Dev: selected.devDeployments,
     })) {
-      for (const run of image.deployments) {
+      for (const run of deployments) {
         const { uids, capEff, capBnd, noNewPrivs, seccomp } = run.after;
         console.error(
           `${label} ${run.upgrade ? "upgrade " : ""}${run.phase}: ${result.checks.length} checks passed; UID=${uids[1]} CapEff=${capEff} CapBnd=${capBnd} NoNewPrivs=${noNewPrivs} Seccomp=${seccomp} ReadonlyRootfs=${run.runtime.ReadonlyRootfs} Privileged=${run.runtime.Privileged}`,

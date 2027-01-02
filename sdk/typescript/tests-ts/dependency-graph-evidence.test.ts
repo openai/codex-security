@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import {
   createDependencyGraphEvidenceTools,
+  graphChangeSchema,
   type DependencyEvidenceGraph,
-} from "../src/exploitability/graph-evidence.js";
-import type { DependencyEvidenceRecord } from "../src/exploitability/evidence-sources.js";
+} from "../src/validation/graph-evidence.js";
+import type { DependencyEvidenceRecord } from "../src/validation/evidence-sources.js";
 
 function tools(entries?: DependencyEvidenceRecord[]) {
   const graph: DependencyEvidenceGraph = {
@@ -24,6 +25,22 @@ function tools(entries?: DependencyEvidenceRecord[]) {
     ).map((tool) => [tool.name, tool.run]),
   );
 }
+
+test("saved rule executions must include replayable configuration", () => {
+  const saved = (config?: unknown) => ({
+    trace: [
+      { scopes: [{ evidence: [], ruleExecution: { id: "run", config } }] },
+      false,
+    ],
+  });
+  expect(graphChangeSchema.validate(saved())).toBe(false);
+  expect(graphChangeSchema.validate(saved({ rules: [null] }))).toBe(false);
+  const change = saved({
+    rules: [{ id: "rule", engine: "custom" }],
+    extra: true,
+  });
+  expect(graphChangeSchema.parse(change)).toMatchObject(change);
+});
 
 const resolve = "resolve-services";
 

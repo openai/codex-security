@@ -45,7 +45,7 @@ process.env.OPENAI_BASE_URL = `${server.url}v1`;
 if (process.argv[4] === "--local-provider") {
   await writeFile(
     join(process.env.CODEX_HOME, "config.toml"),
-    `openai_base_url = "${server.url}v1"\nchatgpt_base_url = "${server.url}"\n`,
+    `analytics.enabled = false\nopenai_base_url = "${server.url}v1"\nchatgpt_base_url = "${server.url}"\n`,
   );
 }
 const executor = new CodexSdkWorkerExecutor({
@@ -110,10 +110,11 @@ try {
         threadId,
         requestPath: requests.at(-1).path,
         resumed: workerArgs.includes("resume"),
-        ...(request.kind === "compare" && {
-          tools: requests.at(-1).body.tools ?? [],
-        }),
+        writableRoots: config.sandbox_workspace_write?.writable_roots ?? [],
+        permissions: config.permissions?.[config.default_permissions],
+        tools: (requests.at(-1).body.tools ?? []).map((tool) => tool.name),
         program: requests.at(-1).body.access_programs?.cyber,
+        workspaceUrl: config.chatgpt_base_url,
         daybreak: config.daybreak ?? null,
         telemetry: {
           analyticsEnabled: config.analytics?.enabled ?? null,

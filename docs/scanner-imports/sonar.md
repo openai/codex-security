@@ -1,9 +1,10 @@
 # Import SonarQube Cloud findings
 
-Use `import sonar` to collect security issues for one project and branch or
-pull request. A `--dry-run` with either live issues or a saved capture writes a private evidence copy and returns its path. Pass that path to confirm the reviewed selection.
-Replay it without signing in to Sonar. If you already have issue-search JSON,
-[preview the native export](#use-a-native-json-export).
+Use `import sonar` to collect security issues for one project and branch or pull
+request. With `--dry-run`, the command writes a new private evidence capture from
+live issues or a saved capture and returns its path. Pass that path to confirm
+the reviewed selection or replay it later without signing in to Sonar. If you
+already have issue-search JSON, [preview the native export](#use-a-native-json-export).
 
 ## Quick start
 
@@ -85,6 +86,11 @@ or the native severity for a legacy vulnerability. The capture supplies a
 link to that issue on the selected branch or pull request. The primary file
 range requires a verified project base directory. Other flow locations and
 their messages remain in the original issue under `evidence.source_data.issue.flows`.
+
+Sonar's `updateDate` must start with a valid `YYYY-MM-DD` date. The importer
+checks that date before applying the time zone offset. An impossible date
+such as `2026-02-30` puts the issue in the exclusion list. If `updateDate`
+is missing, the update time stays empty even when the issue has a `creationDate`.
 
 ## Use a native JSON export
 

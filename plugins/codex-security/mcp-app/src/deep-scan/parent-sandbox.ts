@@ -30,31 +30,22 @@ export function resolveDeepWorkerParentSandbox(
     ? process.env.CODEX_SECURITY_REPOSITORY
     : undefined,
 ): DeepWorkerParentSandbox {
-  const state = trustedSandboxState(extra);
-
-  const profile = record(state.permissionProfile);
-  if (!profile || profile.type !== "managed") {
-    throw unsupportedParentSandbox(
+  const profile = record(trustedSandboxState(extra).permissionProfile);
+  if (!profile || profile.type !== "managed")
+    rejectSandbox(
       "the parent must provide a managed filesystem permission profile",
     );
-  }
 
   const filesystem = record(profile.file_system);
-  if (!filesystem) {
-    throw unsupportedParentSandbox(
-      "the parent filesystem permission is missing or invalid",
-    );
-  }
+  if (!filesystem)
+    rejectSandbox("the parent filesystem permission is missing or invalid");
 
   if (filesystem.type === "unrestricted") {
     return { filesystemDenies: [] };
   }
 
-  if (filesystem.type !== "restricted" || !Array.isArray(filesystem.entries)) {
-    throw unsupportedParentSandbox(
-      "the parent filesystem permission cannot be verified",
-    );
-  }
+  if (filesystem.type !== "restricted" || !Array.isArray(filesystem.entries))
+    rejectSandbox("the parent filesystem permission cannot be verified");
 
   const globScanMaxDepth = resolveGlobScanMaxDepth(filesystem);
 
@@ -65,102 +56,66 @@ export function resolveDeepWorkerParentSandbox(
   let sourceReadRoot: string | undefined;
   for (const value of filesystem.entries) {
     const entry = record(value);
-    if (!entry || !isKnownFilesystemAccess(entry.access)) {
-      throw unsupportedParentSandbox(
+    if (!entry || !filesystemAccess.has(entry.access))
+      rejectSandbox(
         "a parent filesystem permission has an invalid access mode",
       );
-    }
 
     const path = record(entry.path);
-    if (!path) {
-      throw unsupportedParentSandbox(
-        "a parent filesystem permission has an invalid path",
-      );
-    }
+    if (!path)
+      rejectSandbox("a parent filesystem permission has an invalid path");
 
     const isDeny = entry.access === "deny" || entry.access === "none";
-    if (isDeny) {
-      validateDenyMissingPathBehavior(entry);
-    }
+    if (isDeny) validateDenyMissingPathBehavior(entry);
 
     if (path.type === "special" || path.type === "generated_default_special") {
       const special = record(path.value);
-      if (!special || !isValidSpecialPath(special)) {
-        throw unsupportedParentSandbox(
+      if (!special || !isValidSpecialPath(special))
+        rejectSandbox(
           "an unknown parent filesystem permission cannot be preserved",
         );
-      }
-      if (isDeny) {
-        throw unsupportedParentSandbox(
+      if (isDeny)
+        rejectSandbox(
           "parent filesystem denials on special paths cannot be preserved",
         );
-      }
       if (special.kind === "root") hasRootRead = true;
     } else if (path.type === "path" || path.type === "generated_default_path") {
-      if (!isNonEmptyString(path.path)) {
-        throw unsupportedParentSandbox(
-          "a parent filesystem permission has an invalid path",
-        );
-      }
+      if (!isNonEmptyString(path.path))
+        rejectSandbox("a parent filesystem permission has an invalid path");
       if (isDeny) {
-        if (!isAbsolute(path.path)) {
-          throw unsupportedParentSandbox(
-            "a parent filesystem denial path cannot be preserved",
-          );
-        }
+        if (!isAbsolute(path.path))
+          rejectSandbox("a parent filesystem denial path cannot be preserved");
         literalFilesystemDenies.push(path.path);
       } else if (entry.access === "read" && isAbsolute(path.path)) {
-        if (
-          pluginRoot !== undefined &&
-          relative(
-            toNamespacedPath(path.path),
-            toNamespacedPath(pluginRoot),
-          ) === ""
-        )
+        if (pluginRoot !== undefined && sameRoot(path.path, pluginRoot))
           pluginReadRoot = path.path;
-        if (
-          sourceRoot !== undefined &&
-          relative(
-            toNamespacedPath(path.path),
-            toNamespacedPath(sourceRoot),
-          ) === ""
-        )
+        if (sourceRoot !== undefined && sameRoot(path.path, sourceRoot))
           sourceReadRoot = path.path;
       }
     } else if (path.type === "glob_pattern") {
-      if (!isNonEmptyString(path.pattern)) {
-        throw unsupportedParentSandbox(
-          "a parent filesystem permission has an invalid glob",
-        );
-      }
-      if (!isDeny) {
-        throw unsupportedParentSandbox(
-          "parent filesystem glob grants cannot be preserved",
-        );
-      }
+      if (!isNonEmptyString(path.pattern))
+        rejectSandbox("a parent filesystem permission has an invalid glob");
+      if (!isDeny)
+        rejectSandbox("parent filesystem glob grants cannot be preserved");
       if (!isAbsolute(path.pattern)) {
-        if (path.pattern.startsWith("codex-project-roots://")) {
-          throw unsupportedParentSandbox(
+        if (path.pattern.startsWith("codex-project-roots://"))
+          rejectSandbox(
             "the host supplied symbolic project-roots denial metadata that cannot be preserved",
           );
-        }
-        throw unsupportedParentSandbox(
-          "a parent filesystem denial glob cannot be preserved",
-        );
+        rejectSandbox("a parent filesystem denial glob cannot be preserved");
       }
       filesystemDenies.push(path.pattern);
     } else {
-      throw unsupportedParentSandbox(
+      rejectSandbox(
         "an unknown parent filesystem permission cannot be preserved",
       );
     }
   }
 
-  if (!hasRootRead) {
-    throw unsupportedParentSandbox(
+  if (!hasRootRead)
+    rejectSandbox(
       "the parent restricts readable paths beyond the supported read-only worker sandbox",
     );
-  }
 
   return {
     filesystemDenies,
@@ -183,75 +138,61 @@ function trustedSandboxState(extra: unknown): Record<string, unknown> {
     direct !== undefined &&
     forwarded !== undefined &&
     !isDeepStrictEqual(direct, forwarded)
-  ) {
-    throw unsupportedParentSandbox(
-      "the parent supplied conflicting sandbox metadata",
-    );
-  }
+  )
+    rejectSandbox("the parent supplied conflicting sandbox metadata");
 
   const state = record(direct ?? forwarded);
-  if (!state) {
-    throw unsupportedParentSandbox(
-      "the host did not provide trusted parent sandbox metadata",
-    );
-  }
+  if (!state)
+    rejectSandbox("the host did not provide trusted parent sandbox metadata");
   return state;
+}
+
+function sameRoot(grant: string, root: string): boolean {
+  return relative(toNamespacedPath(grant), toNamespacedPath(root)) === "";
+}
+
+// Filesystem aliases treat null as absent. Direct and forwarded metadata above do not.
+function filesystemOption(
+  snakeCase: unknown,
+  camelCase: unknown,
+  conflict: string,
+) {
+  if (
+    snakeCase != null &&
+    camelCase != null &&
+    !isDeepStrictEqual(snakeCase, camelCase)
+  )
+    rejectSandbox(conflict);
+  return snakeCase ?? camelCase;
 }
 
 function resolveGlobScanMaxDepth(
   filesystem: Record<string, unknown>,
 ): number | undefined {
-  const snakeCase = filesystem.glob_scan_max_depth;
-  const camelCase = filesystem.globScanMaxDepth;
-  if (
-    snakeCase != null &&
-    camelCase != null &&
-    !isDeepStrictEqual(snakeCase, camelCase)
-  ) {
-    throw unsupportedParentSandbox(
-      "the parent filesystem glob depth is conflicting",
-    );
-  }
-
-  const value = snakeCase ?? camelCase;
+  const value = filesystemOption(
+    filesystem.glob_scan_max_depth,
+    filesystem.globScanMaxDepth,
+    "the parent filesystem glob depth is conflicting",
+  );
   if (value == null) return undefined;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
-    throw unsupportedParentSandbox(
-      "the parent filesystem glob depth is invalid",
-    );
-  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)
+    rejectSandbox("the parent filesystem glob depth is invalid");
   return value;
 }
 
 function validateDenyMissingPathBehavior(entry: Record<string, unknown>): void {
-  const snakeCase = entry.missing_path_behavior;
-  const camelCase = entry.missingPathBehavior;
-  if (
-    snakeCase != null &&
-    camelCase != null &&
-    !isDeepStrictEqual(snakeCase, camelCase)
-  ) {
-    throw unsupportedParentSandbox(
-      "a parent filesystem denial has conflicting missing_path_behavior",
-    );
-  }
-  if (snakeCase != null || camelCase != null) {
-    throw unsupportedParentSandbox(
+  const behavior = filesystemOption(
+    entry.missing_path_behavior,
+    entry.missingPathBehavior,
+    "a parent filesystem denial has conflicting missing_path_behavior",
+  );
+  if (behavior != null)
+    rejectSandbox(
       "a parent filesystem denial with missing_path_behavior cannot be preserved",
     );
-  }
 }
 
-function isKnownFilesystemAccess(
-  value: unknown,
-): value is "read" | "write" | "deny" | "none" {
-  return (
-    value === "read" ||
-    value === "write" ||
-    value === "deny" ||
-    value === "none"
-  );
-}
+const filesystemAccess = new Set<unknown>(["read", "write", "deny", "none"]);
 
 function isValidSpecialPath(value: Record<string, unknown>): boolean {
   if (value.kind === "project_roots") {
@@ -272,8 +213,8 @@ function isValidSpecialPath(value: Record<string, unknown>): boolean {
   return false;
 }
 
-function unsupportedParentSandbox(reason: string): DeepScanNonRetryableError {
-  return new DeepScanNonRetryableError(
+function rejectSandbox(reason: string): never {
+  throw new DeepScanNonRetryableError(
     `Deep Scan cannot safely start a read-only worker: ${reason}.`,
   );
 }

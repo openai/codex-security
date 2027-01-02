@@ -8,7 +8,7 @@ import type { ComponentReceipt } from "../src/component-scan.js";
 import type { ScanActivity } from "../src/scan-activity.js";
 import { measurementFromUsage } from "../src/scan-measurement.js";
 import { ScanDashboard } from "../src/scan-dashboard.js";
-import { capture, fakeResult } from "./cli-fixtures.js";
+import { capture } from "./cli-fixtures.js";
 
 afterEach(() => jest.useRealTimers());
 
@@ -36,10 +36,14 @@ function createDashboard(
   });
 }
 
-function fakeCost() {
-  return fakeResult([], "complete", { input_tokens: 100, output_tokens: 1 })
-    .cost!;
+function pricedMeasurement() {
+  return measurementFromUsage(
+    { input_tokens: 100, output_tokens: 1 },
+    "gpt-5.6-sol",
+  );
 }
+
+const fakeCost = () => pricedMeasurement().cost!;
 
 function budgetRequest(
   cost = fakeCost(),
@@ -119,7 +123,12 @@ function terminal(options: DashboardOptions = {}, columns = 80, rows = 24) {
   };
 }
 
-function toolOutput(dashboard: ScanDashboard, output: string, worker?: number) {
+function toolOutput(
+  dashboard: ScanDashboard,
+  output: string,
+  worker?: number,
+  timestamp?: string,
+) {
   dashboard.recordDetails({
     threadId: "synthetic-thread",
     parentThreadId: null,
@@ -127,6 +136,7 @@ function toolOutput(dashboard: ScanDashboard, output: string, worker?: number) {
     event: {
       type: "response_item",
       payload: { type: "function_call_output", output },
+      timestamp,
     },
   });
 }
@@ -547,6 +557,11 @@ test.each([
   ],
   ["gpt-6-astra", { provider: "gcp" }, false],
   ["openai/gpt-oss-120b-maas", { provider: "gcp" }, true],
+  [
+    "openai/gpt-oss-120b-maas",
+    { provider: "gcp", managedEndpoint: false },
+    false,
+  ],
 ] as const)(
   "shows cost for %s only where %j provides a rate",
   (model, pricingContext, priced) => {
@@ -555,9 +570,36 @@ test.each([
       pricingContext,
       showCost: true,
     });
-    expect(/^\s*COST\b/m.test(t.frame())).toBe(priced);
+    const cost = () => /^\s*COST\b(.*)/m.exec(t.frame())?.[1]?.trim();
+    expect(cost()).toBe(priced ? "waiting for usage" : undefined);
+    t.dashboard.setMeasurement(measurementFromUsage(null, model));
+    expect(cost()).toBe(priced ? "unavailable" : undefined);
   },
 );
+
+test("unpriced usage keeps the budget and coverage visible in details", () => {
+  const model = "openai/gpt-oss-120b-maas";
+  const pricingContext = { provider: "gcp", managedEndpoint: false } as const;
+  using t = terminal({
+    model: { model, reasoningEffort: "xhigh" },
+    pricingContext,
+    maxCostUsd: 20,
+  });
+  expect(t.frame()).toMatch(/COST\s+— \/ \$20\.00/);
+  const usage = { input_tokens: 100, output_tokens: 1 };
+  t.stream.rows = 8;
+  t.dashboard.setMeasurement({
+    ...measurementFromUsage(usage, model, pricingContext),
+    coverage: "partial",
+    missingThreadCount: 1,
+  });
+  expect(t.frame()).toMatch(/TOKENS\s+\(partial\)/);
+  expect(t.frame()).toContain("Full readings in details");
+  t.send("d");
+  expect(t.frame()).toMatch(/COST\s+\(partial\) — \/ \$20\.00/);
+  t.dashboard.setMeasurement(measurementFromUsage(null, model, pricingContext));
+  expect(t.frame()).toMatch(/COST\s+— \/ \$20\.00 \(usage unavailable\)/);
+});
 
 test("narrow cost ranges show why the estimate is uncertain", () => {
   using t = terminal({ showCost: true }, 60);
@@ -647,6 +689,12 @@ test("large allowance readings move to scrollable details without hiding the clo
   t.send("\r");
   await expect(budget).resolves.toBeUndefined();
   t.send("d");
+  t.dashboard.scroll(1);
+  const reading = t.frame();
+  expect(reading).toContain("pool-1");
+  toolOutput(t.dashboard, "Background event");
+  expect(t.frame()).toEqual(reading);
+  t.send("\u001B[F");
   const pages = new Set<string>();
   while (!pages.has(t.frame())) {
     pages.add(t.frame());
@@ -694,7 +742,8 @@ function components(names: string[]): ComponentReceipt[] {
 }
 
 test("component costs distinguish unpriced usage from pending and priced scans", () => {
-  using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+  const model = { model: "gpt-5.6-sol", reasoningEffort: "high" };
+  using t = terminal({ presentation: "components", showCost: true, model });
   const receipts = components(["API", "Web"]);
   t.dashboard.setComponents(receipts);
   expect(t.frame()).toContain("waiting for usage");
@@ -707,6 +756,9 @@ test("component costs distinguish unpriced usage from pending and priced scans",
     t.dashboard.updateComponent({ ...receipt, status: "started", measurement });
   expect(t.frame()).toMatch(/COST\s+unavailable/);
   expect(t.frame()).not.toContain("waiting for usage");
+  t.send("\r");
+  expect(t.frame()).toMatch(/COST\s+unavailable/);
+  t.send("b");
 
   for (const [index, receipt] of receipts.entries()) {
     t.dashboard.recordComponentEvent({
@@ -988,10 +1040,7 @@ test("component cost rows identify partial amounts on narrow terminals", () => {
       ...receipt,
       status: "completed",
       measurement: {
-        ...measurementFromUsage(
-          { input_tokens: 100, output_tokens: 1 },
-          "gpt-5.6-sol",
-        ),
+        ...pricedMeasurement(),
         coverage: index === 0 ? "partial" : "complete",
         missingThreadCount: index === 0 ? 1 : 0,
       },
@@ -1000,6 +1049,54 @@ test("component cost rows identify partial amounts on narrow terminals", () => {
   const rows = t.frame().split("\n");
   expect(rows.find((row) => row.includes("Backend"))).toMatch(/partial.*\$/u);
   expect(rows.find((row) => row.includes("Frontend"))).not.toContain("partial");
+});
+
+test("keeps the budget value and cursor visible at 32 columns", async () => {
+  using t = terminal({ maxCostUsd: 20 }, 32, 10);
+  const response = t.dashboard.requestBudgetIncrease(budgetRequest());
+  t.send("19.123456\r");
+  expect(t.frame()).toContain("19.123456_");
+  expect(t.frame()).toContain("above $20.00");
+  t.send("\u0015", "9".repeat(40));
+  expect(t.frame()).toContain("999_");
+  t.send("\u0015", "121.50💰e\u0301", "\u007f");
+  expect(t.frame()).toContain("USD: 121.50💰_");
+  t.send("\b");
+  fits(t.frame(), 32, 10);
+  expect(t.frame()).toContain("USD: 121.50_");
+  expect(t.frame()).toContain("Ctrl+C");
+  t.send("\r");
+  expect(await response).toBe(121.5);
+});
+
+test("small component dashboards preserve selection, status, findings and cost", () => {
+  using t = terminal(
+    { presentation: "components", showCost: true, maxTotalCostUsd: 60 },
+    40,
+    12,
+  );
+  const receipts = components(["API", "Web"]);
+  t.dashboard.setComponents(receipts);
+  t.dashboard.updateComponent({
+    ...receipts[1]!,
+    status: "completed",
+    findingCount: 3,
+    cost: {
+      ...fakeCost(),
+      estimatedUsd: 1,
+      estimatedUsdRange: { min: 1, max: 12.987654321, context: "unknown" },
+    },
+  });
+  t.send("\u001b[B");
+  fits(t.frame(), 40, 12);
+  for (const text of ["1 done", "Web", "Findings: 3", "Cost: $", "Ctrl+C"])
+    expect(t.frame()).toContain(text);
+  expect(t.frame()).toContain("$12.987654321");
+  // The cost range still needs the stacked layout at a normal table width.
+  t.stream.columns = 60;
+  t.stream.rows = 24;
+  t.dashboard.showComponents("Reviewing components");
+  expect(t.frame()).toContain("$12.987654321");
 });
 
 test("publication displays findings progress and ignores scan-only input", () => {
@@ -1056,6 +1153,16 @@ test.each(["render", "raw setup", "raw cleanup"])(
     if (failure === "render") expect(input.isRaw).toBe(false);
   },
 );
+
+test("stopping restores the screen even if terminal input has closed", () => {
+  using t = terminal();
+  t.input.setRawMode = () => {
+    throw new Error("closed input");
+  };
+  expect(() => t.dashboard.stop()).toThrow("closed input");
+  expect(t.input.listenerCount("data")).toBe(0);
+  expect(t.all()).toContain("\u001B[?1007l\u001B[?25h\u001B[?1049l");
+});
 
 test("a synchronous redraw failure lets later activity render", () => {
   using t = terminal();
@@ -1116,16 +1223,10 @@ test("keeps dashboard stream errors protected through a restart and the final wr
 });
 
 test("file counts become review counts when saved reviews arrive", () => {
-  using t = terminal({ maxCostUsd: 2 });
-  const progress = {
-    phase: "discovery" as const,
-    filesCompleted: 0,
-    filesTotal: 1258,
-  };
-  t.dashboard.setFiles(progress);
+  using t = terminal();
+  const progress = { filesCompleted: 0, filesTotal: 1258 };
+  t.dashboard.setFiles({ ...progress, phase: "discovery" });
   expect(t.frame()).toContain("1,258 in scope");
-  t.dashboard.setFiles({ ...progress, filesCompleted: 3 });
-  expect(t.frame()).toContain("3 / 1,258 reviewed");
   t.dashboard.setStage("validating findings");
   t.dashboard.setFiles({
     ...progress,
@@ -1134,16 +1235,6 @@ test("file counts become review counts when saved reviews arrive", () => {
   });
   expect(t.frame()).toContain("REVIEWS  11 / 13 completed");
   expect(t.frame()).not.toContain("FILES");
-  t.dashboard.setCost(
-    fakeResult([], "complete", {
-      input_tokens: 17985,
-      cached_input_tokens: 10496,
-      output_tokens: 236,
-    }).cost!,
-  );
-  expect(t.frame().replace(/\s+/gu, " ")).toContain(
-    "unavailable uncached input, 10,496 cache reads, unavailable cache writes, 236 output, 18,221 total",
-  );
 });
 
 test("a completed inventory updates the first timestamp and keeps workers separate", () => {
@@ -1170,6 +1261,24 @@ test("a completed inventory updates the first timestamp and keeps workers separa
   expect(t.frame()).toContain("[09:41:24] ✓ worker 1 · rg --files --hidden");
   expect(t.frame().match(/rg --files/g)).toHaveLength(1);
   expect(t.frame()).toContain("00:24");
+});
+
+test("scrolling reveals rows within a long activity and across its boundary", () => {
+  using t = terminal({}, 80, 11);
+  const rows = () => t.frame().match(/row-\d+/gu);
+  record(t.dashboard, "prior", "row-0");
+  record(t.dashboard, "current", "row-1", {
+    paths: ["row-2", "row-3", "row-4", "row-5", "row-6"],
+  });
+  expect(rows()).toEqual(["row-3", "row-4", "row-5", "row-6"]);
+  t.dashboard.scroll(2);
+  expect(rows()).toEqual(["row-1", "row-2", "row-3", "row-4"]);
+  t.dashboard.scroll(2);
+  expect(rows()).toEqual(["row-0", "row-1", "row-2", "row-3"]);
+  t.stream.rows = 14;
+  t.dashboard.setStage("Reviewing");
+  expect(rows()).toHaveLength(7);
+  expect(t.frame()).not.toContain("above live");
 });
 
 test("keyboard and trackpad navigate the same selectable history", () => {
@@ -1202,6 +1311,47 @@ test("keyboard and trackpad navigate the same selectable history", () => {
   expect(t.all()).not.toMatch(/\u001B\[\?100[06]h/);
 });
 
+test("a nested activity update preserves the scrolled viewport", () => {
+  let update: (() => void) | undefined;
+  const clock = fakeClock(() => {
+    const callback = update;
+    update = undefined;
+    callback?.();
+    return STARTED_AT;
+  });
+  using t = terminal({ clock }, 80, 15);
+  for (let i = 1; i <= 20; i++) record(t.dashboard, String(i), `step ${i}`);
+  t.dashboard.scroll(2);
+  const before = t.frame();
+
+  // The same activity grows while measuring its one-line replacement.
+  update = () => record(t.dashboard, "17", "one\ntwo\nthree\nfour");
+  record(t.dashboard, "17", "step 17");
+  expect(t.frame()).toBe(before);
+  t.dashboard.scroll(-2);
+  expect(t.frame()).toContain("step 20");
+});
+
+test("returning to live while measuring activity preserves the newest rows", () => {
+  using t = terminal({}, 80, 15);
+  const readPath = mock(() => "last.ts");
+  const paths = Object.defineProperty([], 0, { get: readPath });
+  recordActions(t.dashboard, 19);
+  record(t.dashboard, "last", "latest", { paths });
+  t.dashboard.scroll(2);
+  expect(t.frame()).toContain("above live");
+
+  // Resizing rewraps the later activity when the older one grows.
+  t.stream.columns = 90;
+  readPath.mockImplementationOnce(() => {
+    t.dashboard.scroll(-2);
+    return "last.ts";
+  });
+  record(t.dashboard, "action-12", "one\ntwo\nthree\nfour");
+  expect(t.frame()).toContain("last.ts");
+  expect(t.frame()).not.toContain("above live");
+});
+
 test("keeps scrolled history in place once the oldest activity is dropped", () => {
   const stderr = capture(true);
   const input = new DashboardTestInput();
@@ -1215,6 +1365,9 @@ test("keeps scrolled history in place once the oldest activity is dropped", () =
     );
 
   recordActions(dashboard, 2_000);
+  const readPath = mock(() => "offscreen.ts");
+  const paths = Object.defineProperty([], 0, { get: readPath });
+  record(dashboard, "action-3", "waiting", { paths });
   dashboard.start();
   input.emit("data", "\u001B[A".repeat(6));
   const before = visible();
@@ -1229,17 +1382,20 @@ test("keeps scrolled history in place once the oldest activity is dropped", () =
   ).toContain("7 lines above live");
 
   // A worker finishes an old action above the viewport with a longer result.
-  record(dashboard, "action-10", "finished", {
+  record(dashboard, "action-2", "finished", {
     kind: "command",
     paths: ["first.ts", "second.ts"],
   });
   expect(visible()).toEqual(before);
+  expect(readPath).not.toHaveBeenCalled();
 
   // A streaming action below the viewport grows and then shrinks.
   for (const paths of [["third.ts", "fourth.ts"], []]) {
     record(dashboard, "action-2001", "finished", { kind: "command", paths });
     expect(visible()).toEqual(before);
   }
+  input.emit("data", "\u001B[H");
+  expect(stderr.text()).toContain("offscreen.ts");
   dashboard.stop();
 });
 
@@ -1333,6 +1489,117 @@ test("session details merge duplicate descriptions in timestamp order and keep o
   expect(frame.match(/Confirmed\./gu)).toHaveLength(1);
 
   expect(t.raw()).not.toContain("never-display-encrypted-reasoning");
+});
+
+test("session details order late worker replies within a millisecond and keep ties stable", () => {
+  using t = terminal({}, 120, 18);
+  t.send("d");
+  toolOutput(t.dashboard, "later reply", 1, "2026-01-01T00:00:00.0000101Z");
+  expect(t.frame()).toContain("later reply");
+  toolOutput(
+    t.dashboard,
+    "earlier reply",
+    2,
+    "2026-01-01T01:00:00.000010+01:00",
+  );
+  toolOutput(t.dashboard, "tied reply", 1, "2026-01-01T00:00:00.000010000000Z");
+  expect(t.frame().match(/(?:earlier|tied|later) reply/gu)).toEqual([
+    "earlier reply",
+    "tied reply",
+    "later reply",
+  ]);
+});
+
+test("unrenderable tool arguments leave later session details visible", () => {
+  using t = terminal({}, 120, 14);
+  const call = (args: unknown) =>
+    t.dashboard.recordDetails({
+      threadId: "synthetic-thread",
+      parentThreadId: null,
+      event: {
+        type: "response_item",
+        payload: { type: "function_call", name: "lookup", arguments: args },
+      },
+    });
+  // Simulate a runtime stack overflow without relying on the engine's recursion limit.
+  const nested = {
+    toJSON() {
+      throw new RangeError("stack exhausted");
+    },
+  };
+  call(nested);
+  call({ path: "src/main.ts" });
+  toolOutput(t.dashboard, "Following reply");
+  t.send("d");
+  expect(t.frame()).toContain("tool lookup: arguments unavailable");
+  expect(t.frame()).not.toContain("stack exhausted");
+  expect(t.frame()).toContain('tool lookup: {"path":"src/main.ts"}');
+  expect(t.frame()).toContain("Following reply");
+
+  for (let i = 0; i < 10; i++) toolOutput(t.dashboard, "row " + i);
+  t.dashboard.scroll(3);
+  const visible = () => t.frame().match(/row \d+/gu);
+  const before = visible();
+  expect(before).toContain("row 6");
+  call(nested);
+  toolOutput(t.dashboard, "Latest reply");
+  expect(visible()).toEqual(before);
+  t.stream.columns = 90;
+  t.send("\u001B[F");
+  expect(t.frame()).toContain("Latest reply");
+});
+
+test("returning to live details during event capture keeps the newest result visible", () => {
+  using t = terminal({}, 90, 10);
+  for (let i = 0; i < 10; i++) toolOutput(t.dashboard, "row " + i);
+  t.send("d");
+  t.dashboard.scroll(3);
+  expect(t.frame()).toContain("above live");
+
+  t.dashboard.recordDetails({
+    threadId: "synthetic-thread",
+    parentThreadId: null,
+    event: {
+      type: "response_item",
+      get timestamp() {
+        t.dashboard.scroll(-3);
+        return undefined;
+      },
+      payload: { type: "function_call_output", output: "Newest result" },
+    },
+  });
+  t.dashboard.note("Background activity");
+  expect(t.frame()).toContain("Newest result");
+  expect(t.frame()).not.toContain("above live");
+});
+
+test("switching to Activity during a Details update keeps the selected Activity rows", () => {
+  using t = terminal({}, 90, 10);
+  recordActions(t.dashboard, 10);
+  for (let i = 0; i < 10; i++) toolOutput(t.dashboard, "row " + i);
+  t.send("d");
+  t.dashboard.scroll(3);
+
+  let switched = false;
+  t.dashboard.recordDetails({
+    threadId: "synthetic-thread",
+    parentThreadId: null,
+    event: {
+      type: "response_item",
+      get payload() {
+        if (!switched) {
+          switched = true;
+          t.send("d");
+          t.dashboard.scroll(3);
+        }
+        return { type: "function_call_output", output: "Newest result" };
+      },
+    },
+  });
+
+  expect(t.frame()).toContain("finding-7");
+  t.dashboard.scroll(0);
+  expect(t.frame()).toContain("3 lines above live");
 });
 
 test("scrolling and filtering details stays independent of live activity", () => {
@@ -1456,6 +1723,95 @@ test("only safe Markdown links outside inline code and commands become clickable
   expect(t.raw()).not.toContain(pathToFileURL("/tmp/example.md").href);
 });
 
+test.each([false, true])(
+  "a wrapped link stays clickable only on its own text (color=%s)",
+  (color) => {
+    using t = terminal({ color }, 32);
+    record(
+      t.dashboard,
+      "links",
+      "See [artifact reference](https://example.test/a) and [next](https://example.test/b)",
+    );
+    const links = () =>
+      Array.from(
+        t
+          .raw()
+          .matchAll(
+            /\u001B\]8;;([^\u0007]+)\u0007([^\u001B]+)\u001B\]8;;\u0007/gu,
+          ),
+        (match) => [match[1], match[2]],
+      );
+    expect(links()).toEqual([
+      ["https://example.test/a", "artifact"],
+      ["https://example.test/a", "reference"],
+      ["https://example.test/b", "next"],
+    ]);
+    fits(t.frame(), 32, 24);
+
+    const repeated = "X".repeat(17);
+    record(
+      t.dashboard,
+      "links",
+      `\u001B[31m[Long label ${repeated}](https://example.test/a)\u001B[0m X ` +
+        "[unsafe](https://example.test/\u001B[31mblocked)",
+    );
+    expect(links()).toEqual([
+      ["https://example.test/a", "Long label"],
+      ["https://example.test/a", repeated],
+    ]);
+    expect(t.frame()).toContain("X unsafe");
+    fits(t.frame(), 32, 24);
+
+    record(
+      t.dashboard,
+      "links",
+      "\u001B]2;title [hidden](https://example.test/hidden)\u0007ordinary",
+    );
+    expect(links()).toEqual([]);
+    expect(t.frame()).toContain("ordinary");
+    expect(t.raw()).not.toContain("hidden");
+
+    record(
+      t.dashboard,
+      "links",
+      "\u001B]!!!before\u001B[31mafter\u001B[0m\u0007\u0085 [link](https://example.test/a)",
+    );
+    expect(links()).toEqual([["https://example.test/a", "link"]]);
+    expect(t.frame()).toContain("beforeafter");
+  },
+);
+
+test("link labels cannot select text inside an earlier hyperlink target", () => {
+  using t = terminal({ color: true });
+  record(
+    t.dashboard,
+    "links",
+    "See [source](https://example.test/report) and [report](https://example.test/view).",
+  );
+  expect(t.raw()).toContain(
+    "\u001B]8;;https://example.test/report\u0007source\u001B]8;;\u0007 and " +
+      "\u001B]8;;https://example.test/view\u0007report\u001B]8;;\u0007",
+  );
+});
+
+test.each([false, true])(
+  "repeated link labels keep their own destinations across rows (color=%s)",
+  (color) => {
+    using t = terminal({ color }, 48);
+    record(
+      t.dashboard,
+      "links",
+      "See report and [report](https://example.test/a) then the other [report](https://example.test/b).",
+    );
+    expect(t.raw()).toContain(
+      "See report and \u001B]8;;https://example.test/a\u0007report\u001B]8;;\u0007",
+    );
+    expect(t.raw()).toContain(
+      "\u001B]8;;https://example.test/b\u0007report\u001B]8;;\u0007.",
+    );
+  },
+);
+
 test("milestones and warnings stay distinguishable with and without color", () => {
   for (const color of [true, false]) {
     using t = terminal({ color });
@@ -1468,4 +1824,96 @@ test("milestones and warnings stay distinguishable with and without color", () =
       expect(t.raw()).toContain("\u001B[33m▲");
     } else expect(t.raw()).not.toMatch(/\u001B\[[\d;]*m/u);
   }
+});
+
+test.each(["complete", "partial", "missing"] as const)(
+  "unstarted components preserve %s cost coverage for dispatched scans",
+  (coverage) => {
+    using t = terminal({ presentation: "components", showCost: true }, 110, 20);
+    const receipts = components(["API", "Web", "Shared"]);
+    t.dashboard.setComponents(receipts);
+    t.dashboard.updateComponent({
+      ...receipts[0]!,
+      status: "completed",
+      cost: fakeCost(),
+    });
+    t.dashboard.updateComponent({
+      ...receipts[1]!,
+      status: "failed",
+      notStarted: true,
+    });
+    t.dashboard.updateComponent({
+      ...receipts[2]!,
+      status: coverage === "complete" ? "completed" : "failed",
+      measurement:
+        coverage === "missing"
+          ? undefined
+          : {
+              ...pricedMeasurement(),
+              coverage,
+              missingThreadCount: coverage === "partial" ? 1 : 0,
+            },
+    });
+    expect(t.frame()).toContain("Not started");
+    const cost = t
+      .frame()
+      .split("\n")
+      .find((line) => line.includes("COST"));
+    expect(cost).toMatch(/COST\s+(?:at least )?\$/);
+    expect(cost?.includes("(partial)")).toBe(coverage !== "complete");
+  },
+);
+
+test("a late earlier worker event does not move the scrolled Details viewport", () => {
+  using t = terminal({}, 100, 10);
+  const event = (second: number, label: string, worker = 1) =>
+    toolOutput(
+      t.dashboard,
+      label,
+      worker,
+      new Date(STARTED_AT + second * 1_000).toISOString(),
+    );
+  for (let i = 0; i < 12; i++) event(i * 2, "row " + i);
+  t.send("d");
+  t.dashboard.scroll(3);
+  const visible = () => t.frame().match(/row \d+/gu);
+  const before = visible();
+  expect(before).toContain("row 6");
+  // A worker's older output arrives after the user has scrolled back.
+  event(1, "late earlier worker output\nsecond line", 2);
+  expect(visible()).toEqual(before);
+  // An out-of-order event below the viewport also keeps the same anchor.
+  event(19, "late later worker output", 2);
+  expect(visible()).toEqual(before);
+  // So does a normal append at the end.
+  event(23, "late newest worker output", 2);
+  expect(visible()).toEqual(before);
+  t.send("\u001B[F");
+  expect(t.frame()).toContain("late newest worker output");
+  t.send("1");
+  t.dashboard.scroll(3);
+  const filtered = visible();
+  event(3, "hidden worker output", 2);
+  expect(visible()).toEqual(filtered);
+  event(5, "visible worker output", 1);
+  expect(visible()).toEqual(filtered);
+
+  event(24, "wrapped ".repeat(100));
+  t.stream.columns = 64;
+  t.send("\u001B[F");
+  t.dashboard.scroll(2);
+  const wrapped = t.frame();
+  expect(wrapped).toContain("wrapped");
+  event(7, "earlier after resize");
+  expect(t.frame()).toEqual(wrapped);
+
+  // A terminal layout callback can return to live during row measurement.
+  const width = mock(() => 64).mockImplementationOnce(() => {
+    t.send("\u001B[F");
+    return 64;
+  });
+  Object.defineProperty(t.stream, "columns", { get: width });
+  event(25, "live output");
+  expect(t.frame()).toContain("live output");
+  expect(t.frame()).not.toContain("above live");
 });

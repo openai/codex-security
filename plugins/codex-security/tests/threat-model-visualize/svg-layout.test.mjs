@@ -9,6 +9,22 @@ const canvas={width:800,height:500};
 const caption=(id,text,anchor,extra={})=>({id,kind:'edge',text,anchor,priority:3,size:13,weight:400,widths:[180,140,100],...extra});
 const plain=v=>JSON.parse(JSON.stringify(v));
 
+test('long node identifiers fit inside the diagram without changing the model',()=>{
+ const title='Workspace.Record.'.repeat(25);
+ const node={x:0,y:0,w:120,h:90,title,subtitle:title};
+ const {rows,overflow}=L.nodeRows(node,null);
+ assert.equal(overflow,false);
+ assert.deepEqual(Array.from(rows,row=>row.key),['title','subtitle']);
+ assert.ok(rows.every(row=>row.text.endsWith('…') && row.w<=100));
+ assert.equal(node.title,title);
+});
+
+test('ellipses preserve complete grapheme clusters',()=>{
+ const node={x:0,y:0,w:75,h:90,title:'👩‍💻'.repeat(5)};
+ const {rows}=L.nodeRows(node,null);
+ assert.equal(rows[0].text,'👩‍💻…');
+});
+
 function assertSeparate(a, b) {
  assert.ok(a.x+a.w <= b.x || b.x+b.w <= a.x || a.y+a.h <= b.y || b.y+b.h <= a.y);
 }
@@ -141,9 +157,13 @@ test('control cards may use an inactive wire corridor but must clear the highlig
  const active={id:'active',layoutActive:true,points:[[0,100],[800,100]]};
  const inactive=[200,215,230,245].map((y,i)=>({id:'context-'+i,layoutActive:false,points:[[0,y],[800,y]]}));
  const item=caption('control:local','Would limit',[350,220],{kind:'control',size:16,weight:600,widths:[156],cardWidth:180,priority:0});
- const p=L.plan([item],nodes,[active,...inactive],canvas).get(item.id);
- assert.equal(p.conflicts,0);assert.ok(p.connectorCrossings>0);
- assert.ok(p.y >= 180 && p.y+p.h <= 260);
+ const stopped={id:'stopped',points:[[0,220],[800,220]],layoutActivePoints:[[0,220],[300,220]]};
+ for(const edges of [[active,...inactive],[stopped]]){
+  const p=L.plan([item],nodes,edges,canvas).get(item.id);
+  assert.equal(p.conflicts,0);assert.ok(p.connectorCrossings>0);
+  assert.ok(p.y >= 180 && p.y+p.h <= 260);
+  if(edges.includes(stopped))assert.ok(p.x>=306,'clear the stop junction while crossing the unreached tail');
+ }
 });
 
 test('a narrow feasible slot preserves full text and leaves clear placements unchanged',()=>{

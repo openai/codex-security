@@ -57,6 +57,34 @@ test("disjoint stage measurements retain the union of known coverage scopes", ()
   ).not.toHaveProperty("coverageScope");
 });
 
+test("a stage with unknown cache writes only widens its own cost bound", () => {
+  const model = "gpt-5.6-sol";
+  const known = measurementFromUsage(
+    { input_tokens: 100_000, cache_write_input_tokens: 0, output_tokens: 0 },
+    model,
+  );
+  const unknown = measurementFromUsage(
+    { input_tokens: 100, output_tokens: 0 },
+    model,
+  );
+  expect(
+    combineMeasurements([known, unknown]).cost?.estimatedUsdRange,
+  ).toMatchObject({ min: 0.5005, max: 1.00125 });
+});
+
+test("flat prices give identical policy cost bounds even with unknown writes", () => {
+  const model = "gpt-oss-120b-maas";
+  const pricing = { provider: "gcp" } as const;
+  const stages = [2003, 3003, 4003].map((input_tokens) =>
+    measurementFromUsage({ input_tokens, output_tokens: 100 }, model, pricing),
+  );
+  const { cost } = combineMeasurements(stages);
+  expect(cost?.estimatedUsdRange).toMatchObject({
+    min: 0.00091881,
+    max: 0.00091881,
+  });
+});
+
 test("distinguishes a missing stage from unpriced measured usage", () => {
   const priced = measurementFromUsage(usage, "gpt-5.6-sol");
   const missing = measurementFromUsage(null, "gpt-5.6-sol");
@@ -66,6 +94,28 @@ test("distinguishes a missing stage from unpriced measured usage", () => {
   expect(partial.missingThreadCount).toBe(1);
   const unpriced = measurementFromUsage(usage, "synthetic-unpriced-model");
   expect(combineMeasurements([priced, unpriced]).cost).toBeNull();
+});
+
+test("combined stages stop reporting a total past the safe integer range", () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const stage = (input_tokens: number) =>
+    measurementFromUsage(
+      { input_tokens, output_tokens: 0 },
+      "synthetic-unpriced-model",
+    );
+  expect(combineMeasurements([stage(max - 2), stage(2)])).toMatchObject({
+    usage: { total_tokens: max },
+    coverage: "complete",
+  });
+  // A later stage must not restart the total.
+  const combined = combineMeasurements([stage(max), stage(2), stage(3)]);
+  expect(combined).toMatchObject({
+    usage: null,
+    cost: null,
+    coverage: "unavailable",
+    threadCount: 3,
+  });
+  expect(measuredScanCost(combined)).toBeNull();
 });
 
 test("a legacy stage keeps the baseline but leaves the upper estimate unknown", () => {

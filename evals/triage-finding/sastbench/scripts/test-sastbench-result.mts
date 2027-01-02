@@ -3,32 +3,41 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ResultFailureReason } from "promptfoo";
 import { parseCaseOutcome } from "./sastbench-result.mts";
-import grade from "../assertions/sastbench-verdict.mts";
-import triageIo from "../../assertions/triage-io.mts";
 import { afterEach } from "../assertions/sastbench-metrics.mts";
+import triageIo from "../../assertions/triage-io.mts";
+import grade from "../assertions/sastbench-verdict.mts";
+import { answer, scannerFinding as finding } from "./sastbench-fixture.mts";
 
-const id = "sastbench-000001";
-const finding = {
-  affected_locations: [],
-  reachable_path: [],
-  counterevidence: [],
-  proof_gaps: [],
-  input_id: id,
-  source_type: "scanner_ticket",
-  verdict: "confirmed",
-  boundary_assessment: { boundary_crossed: true },
-  exploitability_stack_rank: { rank_queue: "confirmed", rank: 1, drivers: [] },
-  fix_finding_handoff: "Check input validation in example.ts",
-  evidence: ['Inline ```code``` with "quotes" and \\ escapes'],
-};
-const answer = (...findings: unknown[]) =>
-  JSON.stringify({ schema_version: "triage-finding/v0", findings });
+const id = finding.input_id;
 const json = answer(finding);
 const fenced = "Summary\n\n   ```json\n" + json + "\n   ```";
 const verdict = (output: string) => parseCaseOutcome(output, id).verdict;
 const truncated =
   '\x60\x60\x60json\n{"schema_version":"triage-finding/v0","findings":[{"evidence":["' +
   '\\"x'.repeat(32_000);
+
+const needsReview = {
+  ...finding,
+  verdict: "needs_review",
+  exploitability_stack_rank: {
+    ...finding.exploitability_stack_rank,
+    rank_queue: "needs_review",
+  },
+  fix_finding_handoff: null,
+};
+
+test("the boundary assessment accepts explicit unknowns for unresolved cases", () => {
+  const output = answer({
+    ...needsReview,
+    boundary_assessment: {
+      ...finding.boundary_assessment,
+      product_surface: "unknown",
+      policy_basis: "unknown",
+      boundary_crossed: null,
+    },
+  });
+  assert.equal(verdict(output), "needs_review");
+});
 
 test("SastBench accepts plain JSON or complete line-delimited blocks after malformed blocks", () => {
   for (const output of [
@@ -114,22 +123,41 @@ test("a benchmark row requires exactly one matching scanner finding and a suppor
   );
   assert.throws(
     () => verdict(answer({ ...finding, verdict: "unexpected" })),
-    /unsupported verdict/,
+    /findings\/0\/verdict/,
   );
 });
 
-function assertInvalid(output: string, reason: RegExp) {
+test("the assertion and counters require the selected verdict to match the schema", () => {
+  for (const output of [
+    answer(null),
+    answer({ ...finding, verdict: undefined }),
+    answer({ ...finding, title: "" }),
+    answer({ ...finding, evidence: ["Example", "\u00a0"] }),
+    answer({ ...finding, evidence: undefined }),
+    answer({ ...finding, evidence: [42] }),
+    answer({ ...finding, boundary_assessment: {} }),
+    answer({ ...finding, proof_gaps: undefined }),
+    "```json\n" + answer({ ...finding, evidence: null }) + "\n```\n" + fenced,
+  ]) {
+    assertInvalid(output, /Invalid triage result/);
+  }
+});
+
+function assertInvalid(output: string, reason: RegExp, positive = true) {
   const vars = { case_id: id };
-  const test = {
-    metadata: { ground_truth: "true_positive", sample_weight: 2.5 },
-  };
-  assert.match(grade(output, { vars, test }).reason, reason);
+  const ground_truth = positive ? "true_positive" : "false_positive";
+  const test = { metadata: { ground_truth, sample_weight: 2.5 } };
+  const result = grade(output, { vars, test });
+  assert.equal(result.pass, false);
+  assert.equal(result.score, 0);
+  assert.match(result.reason, reason);
   const { namedScores, metadata } = afterEach({
     test,
     result: { vars, response: { output } },
   }).result;
   assert.equal(metadata.sastbench.status, "invalid_output");
-  assert.equal(namedScores.strict_fn, 2.5);
+  assert.equal(namedScores.strict_fn, positive ? 2.5 : 0);
+  assert.equal(namedScores.strict_fp, positive ? 0 : 2.5);
   assert.equal(namedScores.decided_cases, 0);
   assert.equal(namedScores.abstention, 0);
   assert.equal(namedScores.invalid_output, 2.5);
@@ -137,65 +165,51 @@ function assertInvalid(output: string, reason: RegExp) {
 }
 
 test("a verdict with a conflicting fix handoff gets no decision or abstention credit", () => {
-  for (const status of ["not_actionable", "needs_review"]) {
-    const output = answer({
-      ...finding,
-      verdict: status,
-      exploitability_stack_rank: {
-        rank_queue: status === "needs_review" ? status : null,
-        rank: status === "needs_review" ? 1 : null,
-        drivers: [],
-      },
-      fix_finding_handoff: null,
-    });
-    assert.equal(verdict(output), status);
-  }
-  for (const [verdict, fix_finding_handoff] of [
-    ["confirmed", null],
-    ["confirmed", undefined],
-    ["needs_review", undefined],
-    ["not_actionable", undefined],
-    ["confirmed", "  "],
-    ["not_actionable", ""],
-    ["not_actionable", "  "],
-    ["needs_review", ""],
-    ["needs_review", "  "],
-    ["not_actionable", "Fix the example"],
-    ["needs_review", "Fix the example"],
-  ]) {
-    const output = answer({ ...finding, verdict, fix_finding_handoff });
-    assertInvalid(output, /fix_finding_handoff/);
+  const closed = {
+    ...needsReview,
+    verdict: "not_actionable",
+    exploitability_stack_rank: {
+      ...needsReview.exploitability_stack_rank,
+      rank_queue: null,
+      rank: null,
+      drivers: [],
+    },
+  };
+  for (const valid of [finding, needsReview, closed]) {
+    assert.equal(verdict(answer(valid)), valid.verdict);
+    const conflicting =
+      valid.verdict === "confirmed" ? null : finding.fix_finding_handoff;
+    for (const fix_finding_handoff of [undefined, "", "  ", conflicting]) {
+      assertInvalid(
+        answer({ ...valid, fix_finding_handoff }),
+        /fix_finding_handoff/,
+      );
+    }
   }
 });
 
 test("confirmation requires a supported boundary crossing", () => {
   assertInvalid(
     answer({ ...finding, boundary_assessment: undefined }),
-    /boundary_crossed/,
+    /boundary_assessment/,
   );
   for (const boundary_crossed of [false, null]) {
-    const boundary_assessment = { boundary_crossed };
+    const boundary_assessment = {
+      ...finding.boundary_assessment,
+      boundary_crossed,
+    };
     assertInvalid(
       answer({ ...finding, boundary_assessment }),
       /boundary_crossed/,
     );
-    const unresolved = {
-      ...finding,
-      boundary_assessment,
-      verdict: "needs_review",
-      exploitability_stack_rank: {
-        rank_queue: "needs_review",
-        rank: 1,
-        drivers: [],
-      },
-      fix_finding_handoff: null,
-    };
-    assert.equal(verdict(answer(unresolved)), "needs_review");
+    assert.equal(
+      verdict(answer({ ...needsReview, boundary_assessment })),
+      "needs_review",
+    );
   }
 });
 
 test("a conflicting review queue earns no decision or abstention credit", () => {
-  const vars = { case_id: id };
   for (const [verdict, rank_queue, rank, drivers] of [
     ["confirmed", null, null, []],
     ["confirmed", "confirmed", 2, []],
@@ -209,18 +223,12 @@ test("a conflicting review queue earns no decision or abstention credit", () => 
       fix_finding_handoff:
         verdict === "confirmed" ? finding.fix_finding_handoff : null,
       exploitability_stack_rank: {
+        ...finding.exploitability_stack_rank,
         rank_queue,
         rank,
         drivers,
       },
     });
-    const test = {
-      metadata: {
-        ground_truth:
-          verdict === "confirmed" ? "true_positive" : "false_positive",
-        sample_weight: 2.5,
-      },
-    };
     const general = triageIo(output, {
       vars: {
         expected_ids: id,
@@ -230,15 +238,59 @@ test("a conflicting review queue earns no decision or abstention credit", () => 
     });
     assert.equal(general.pass, false);
     assert.match(general.reason, /rank/);
-    assert.match(grade(output, { vars, test }).reason, /rank/);
-    const { namedScores } = afterEach({
-      test,
-      result: { vars, response: { output } },
-    }).result;
-    assert.equal(namedScores.invalid_output, 2.5);
-    assert.equal(namedScores.decided_cases, 0);
-    assert.equal(namedScores.abstention, 0);
+    assertInvalid(output, /rank/, verdict === "confirmed");
   }
+});
+
+test("required fields and supplied list items reject whitespace but allow explicit unknowns", () => {
+  const result = JSON.parse(json);
+  const item = result.findings[0];
+  item.affected_locations.push({ ...item.affected_locations[0] });
+  const groups = [
+    [result.repository, ["path"]],
+    [
+      item,
+      [
+        "triage_item_id",
+        "input_id",
+        "title",
+        "recommended_next_step",
+        "evidence",
+        "counterevidence",
+        "proof_gaps",
+        "reachable_path",
+      ],
+    ],
+    [
+      item.normalized_input,
+      [
+        "vulnerable_component",
+        "claimed_source",
+        "claimed_sink",
+        "claimed_control",
+        "affected_version_or_path",
+        "impact",
+        "preconditions",
+        "references",
+      ],
+    ],
+    [item.affected_locations[1], ["label", "path", "lines", "detail"]],
+    [item.boundary_assessment, ["policy_basis", "product_surface"]],
+    [item.exploitability_stack_rank, ["rationale", "drivers"]],
+  ] as const;
+  const blank = " \t\n\u00a0";
+  for (const [target, fields] of groups) {
+    for (const field of fields) {
+      const original = target[field];
+      target[field] = Array.isArray(original) ? ["Example", blank] : blank;
+      assertInvalid(JSON.stringify(result), new RegExp(`/${field}\\b`));
+      target[field] = original;
+    }
+  }
+  item.normalized_input.claimed_source = "unknown";
+  item.affected_locations = [];
+  item.evidence = [];
+  assert.equal(verdict(JSON.stringify(result)), "confirmed");
 });
 
 test("a truncated answer records a weighted parse error and preserves the original result", () => {

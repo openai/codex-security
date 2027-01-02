@@ -1,22 +1,23 @@
 import { writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, expectTypeOf, test } from "bun:test";
 import { codexSecurityRequestContext } from "../src/request-metadata.js";
 import { VERSION } from "../src/version.js";
 import { resolveCodexCommand } from "../src/runtime.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-request-metadata-",
 );
-afterEach(cleanup);
 
 test.each([
   [undefined, "openai"],
   ["openai", "openai"],
   ["amazon-bedrock", "amazon-bedrock"],
+  ["gcp", "gcp"],
   ["openrouter", "openrouter"],
   ["fireworks", "fireworks"],
   ["ollama", "ollama"],
@@ -28,6 +29,17 @@ test.each([
     { surface: "sdk", command: "scan" },
   );
   expect(context.metadata["codex_security_provider"]).toBe(expected);
+});
+
+test("native metadata keeps structured extensions separate from SDK attribution", () => {
+  const extension = { count: 4 };
+  const { metadata, attribution } = codexSecurityRequestContext(
+    { responses_api_metadata: { "custom.key": extension } },
+    { surface: "sdk", command: "scan" },
+  );
+  expectTypeOf(metadata["custom.key"]).not.toExtend<string | undefined>();
+  expect(metadata["custom.key"]).toEqual(extension);
+  expect(attribution).not.toHaveProperty("custom.key");
 });
 
 test("leaves provider attribution to native configuration when unresolved", () => {
