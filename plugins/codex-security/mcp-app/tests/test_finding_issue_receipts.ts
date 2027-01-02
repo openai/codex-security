@@ -134,7 +134,7 @@ test("mixed-case GitHub receipts survive retries and enforce ownership across le
   const destination = {
     type: "github-advisory",
     hostname: "github.com",
-    repository: "team/project",
+    repository: "team/PROJECT",
   };
   const record = (fields = {}) =>
     call("record", { destination, receipts: [{ ...receipt, ...fields }] });
@@ -148,10 +148,20 @@ test("mixed-case GitHub receipts survive retries and enforce ownership across le
   await record({ readback });
   assert.deepEqual(await inspect(), [{ ...receipt, scanId, readback }]);
 
+  // Older writers could save the same receipt under both spellings.
   await record({ operation: "reuse" });
-  db.exec(`UPDATE finding_issue_receipts SET finding_id='another',
-    destination_key='["github-advisory","github.com","TEAM/PROJECT"]'
+  db.exec(`UPDATE finding_issue_receipts SET operation='create',
+    destination_key='["github-advisory","github.com","team/PROJECT"]'
     WHERE operation='reuse'`);
+  const failed = { status: "failed" };
+  await record({ readback: failed });
+  assert.deepEqual(await inspect(), [
+    { ...receipt, scanId, readback },
+    { ...receipt, scanId, readback: failed },
+  ]);
+
+  db.exec(`UPDATE finding_issue_receipts SET finding_id='another',
+    operation='reuse' WHERE id=1`);
   await assert.rejects(record(), /already associated with another finding/);
 });
 

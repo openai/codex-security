@@ -39,13 +39,7 @@ function destinationKey(destination: Destination) {
     ]);
   if (type === "jira")
     return JSON.stringify([type, destination.cloudId, destination.projectId]);
-  // GitHub repository identifiers use ASCII case rules, as does SQLite NOCASE.
-  const key = JSON.stringify([
-    type,
-    destination.hostname,
-    destination.repository,
-  ]);
-  return key.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
+  return JSON.stringify([type, destination.hostname, destination.repository]);
 }
 
 function requireHistory(db: DatabaseSync, source: Source) {
@@ -168,23 +162,24 @@ function record(
 ) {
   const now = timestamp();
   const key = destinationKey(destination);
-  const keys = [key];
-  if ("hostname" in destination) {
-    // Find older spellings once per batch so each ownership check can use
-    // the case-sensitive destination and issue index.
-    const legacy = db.prepare(`
-      SELECT DISTINCT destination_key FROM finding_issue_receipts
-      WHERE destination_key=? COLLATE NOCASE AND destination_key!=?`);
-    for (const row of iterateRows(legacy, [key, key]))
-      keys.push(String(row.destination_key));
-  }
-  const selection = JSON.stringify(keys);
+  // SQLite lower() and NOCASE both fold ASCII. Collect GitHub spellings once
+  // per batch so ownership checks can use the case-sensitive issue index.
+  const githubKeys = `
+    SELECT lower(:key) AS canonical, json_group_array(spelling) AS selection
+    FROM (SELECT lower(:key) AS spelling UNION
+          SELECT destination_key FROM finding_issue_receipts
+          WHERE destination_key=:key COLLATE NOCASE)`;
+  const keys =
+    "hostname" in destination
+      ? db.prepare(githubKeys).get({ key })!
+      : { canonical: key, selection: JSON.stringify([key]) };
+  // Reject any conflicting owner, then prefer the exact spelling on retry.
   const association = db.prepare(`
     SELECT destination_key, finding_id!=? AS conflict,
       occurrence_id=? AND operation=? AS retry
     FROM finding_issue_receipts
     WHERE destination_key IN (SELECT value FROM json_each(?)) AND external_id=?
-    ORDER BY conflict DESC, retry DESC, id LIMIT 1`);
+    ORDER BY conflict DESC, retry DESC, destination_key=? DESC, id LIMIT 1`);
   const save = db.prepare(`INSERT INTO finding_issue_receipts
     (scan_id, finding_id, occurrence_id, destination_key, external_id, external_url,
      operation, readback_json, handoff_only, created_at, updated_at)
@@ -200,8 +195,9 @@ function record(
       r.findingId,
       r.occurrenceId,
       r.operation,
-      selection,
+      keys.selection!,
       r.issueIdentifier,
+      key,
     );
     if (existing?.conflict)
       throw new Error(
@@ -212,7 +208,7 @@ function record(
         scanId,
         r.findingId,
         r.occurrenceId,
-        existing?.retry ? existing.destination_key! : key,
+        existing?.retry ? existing.destination_key! : keys.canonical!,
         r.issueIdentifier,
         r.url ?? null,
         r.operation,
