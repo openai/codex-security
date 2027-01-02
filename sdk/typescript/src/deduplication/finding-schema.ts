@@ -58,7 +58,10 @@ export function findingSchema(): FindingSchema {
       ),
       "utf8",
     ),
-  );
+  ) as {
+    properties: { findings: { items: Omit<FindingSchema, "$defs"> } };
+    $defs: FindingSchema["$defs"];
+  };
   return (schema = {
     ...document.properties.findings.items,
     $defs: document.$defs,

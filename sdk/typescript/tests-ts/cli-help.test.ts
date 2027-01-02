@@ -33,7 +33,10 @@ async function help(args: readonly string[], columns?: number) {
   return stdout.text();
 }
 
-type HelpSection = { properties?: Record<string, { description?: string }> };
+type HelpSection = {
+  properties?: Record<string, { description?: string }>;
+  required?: string[];
+};
 
 async function manifestCommands(...args: string[]) {
   const commands: {
@@ -52,7 +55,9 @@ function option(helpText: string, flag: string): string {
 describe("CLI help", () => {
   test("documents public arguments and options in both the manifest and command help", async () => {
     const commands = await manifestCommands("--llms-full", "--json");
-    expect(commands.map((c) => c.name)).toContain("scan");
+    const scan = commands.find((c) => c.name === "scan")?.schema?.options;
+    expect(scan?.properties).toHaveProperty("maxCost");
+    expect(scan?.required ?? []).toEqual([]);
     const label = (name: string) =>
       name.replace(/[A-Z]/gu, (letter) => "-" + letter.toLowerCase());
     for (const { name, schema = {} } of commands) {
