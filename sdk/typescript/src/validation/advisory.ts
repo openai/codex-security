@@ -16,6 +16,7 @@ import {
 } from "./python-version.js";
 import { compareComposerVersions } from "./composer-version.js";
 import { compareMavenVersions, mavenVersionParts } from "./maven-version.js";
+import { compareDotted } from "./numeric-version.js";
 import { compareNugetVersions, nugetVersionMatches } from "./nuget-version.js";
 import { comparePubVersions } from "./pub-version.js";
 import { compareRubyVersions } from "./ruby-version.js";
@@ -695,17 +696,24 @@ function inRange(
     inclusive && pyRange && !right.includes("+")
       ? compare(left.split("+", 1)[0]!, right)
       : compare(left, right);
-  function later(current: string | undefined, next: string, inclusive = false) {
+  // No endpoint reached yet (undefined), or no unique latest endpoint (null)
+  // when Maven builds and numbered release aliases cannot be ordered.
+  type Boundary = string | null | undefined;
+  function later(current: Boundary, next: string, inclusive = false) {
     if (current === undefined) return next;
+    if (current === null) return null;
     // Between inclusive ends, a public endpoint outranks a local one.
     if (inclusive && pyRange && !next.includes("+"))
       return compareBound(current, next, inclusive)! <= 0 ? next : current;
-    return compareBound(next, current, inclusive)! > 0 ? next : current;
+    const order = compareBound(next, current, inclusive);
+    if (order === undefined) return null;
+    return order > 0 ? next : current;
   }
   const kinds = new Set<string>();
-  let start: string | undefined;
-  let end: string | undefined;
+  let start: Boundary;
+  let end: Boundary;
   let latestNumbers: string | undefined;
+  let latestRank = -1;
   const unranked =
     ecosystem === "Maven" && !semver
       ? new Map<string, boolean | undefined>()
@@ -736,12 +744,11 @@ function inRange(
     if (unranked) {
       const { numeric, qualifier } = mavenVersionParts(boundary)!;
       const numericOrder =
-        latestNumbers === undefined
-          ? 1
-          : comparePythonVersions(numeric, latestNumbers)!;
+        latestNumbers === undefined ? 1 : compareDotted(numeric, latestNumbers);
       if (numericOrder < 0) continue;
       if (numericOrder > 0) {
         latestNumbers = numeric;
+        latestRank = -1;
         start = end = undefined;
         unranked.clear();
       }
@@ -753,6 +760,13 @@ function inRange(
           affected = kinds.has("last_affected") ? false : undefined;
         unranked.set(boundary, affected);
         continue;
+      }
+      // Builds and numbered aliases can disagree only within their rank.
+      // Both supersede earlier transitions such as a release candidate.
+      if (qualifier.rank < latestRank) continue;
+      if (qualifier.rank > latestRank) {
+        latestRank = qualifier.rank;
+        start = end = undefined;
       }
     }
     if (name === "introduced") start = later(start, boundary);
@@ -769,7 +783,9 @@ function inRange(
     affected = start !== undefined || affectedFromBeginning;
   else if (start === undefined) affected = false;
   else {
-    const order = compareBound(start, end, kinds.has("last_affected"))!;
+    if (start === null || end === null) return;
+    const order = compareBound(start, end, kinds.has("last_affected"));
+    if (order === undefined) return;
     // OSV doesn't define the order of a fix and introduction at the same release.
     if (order !== 0 || !kinds.has("fixed")) affected = order > 0;
   }

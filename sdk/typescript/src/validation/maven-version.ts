@@ -1,7 +1,9 @@
-import { compareDotted } from "./numeric-version.js";
+import { compareDigits, compareDotted, digits } from "./numeric-version.js";
 
-// One optional qualifier with a numeric suffix, as in Final, jre8 or Q1.13.
-const suffix = /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+(?:\.\d+)*))?)?$/u;
+// One optional qualifier such as Final, jre8 or Q1.13, then an optional
+// build number as in 4.7.0-3 or 7.2.10.fp1-1.
+const suffix =
+  /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+(?:\.\d+)*))?)?(?:-(\d+))?$/u;
 // Stop only at a qualifier or the end. Empty dotted components and non-ASCII
 // digits can extend Maven's numeric core beyond what we can parse.
 const leadingNumbers = /^\d+(?:\.\d+)*(?=$|-|\.?[A-Za-z])/u;
@@ -19,7 +21,7 @@ const aliases = new Map([
 function parseQualifier(text: string) {
   const parts = suffix.exec(text);
   if (!parts) return;
-  const [, prefix, label, separator, serial = ""] = parts;
+  const [, prefix, label, separator, serial = "", buildDigits] = parts;
   let qualifier = label?.toLowerCase() ?? "";
   if (
     separator &&
@@ -32,14 +34,19 @@ function parseQualifier(text: string) {
   // Only attached numbers form a dotted list. Final1.2 loses the qualifier.
   if (serial.includes(".") && (separator || !qualifier)) return;
   const nonzero = /[1-9]/u.test(serial);
+  // In Final1-1 and rc.0-1 Maven drops the alias or the zero, changing
+  // where the build number sorts.
+  if (label && buildDigits && (!qualifier || (separator === "." && !nonzero)))
+    return;
+  const build = digits(buildDigits);
   let rank = qualifiers.indexOf(qualifier);
   if (rank < 0) rank = qualifiers.length;
-  // In Final1 the alias disappears, leaving a number. Maven sorts that
-  // after all named qualifiers. A trailing zero disappears as well.
-  if (!qualifier && nonzero) rank = qualifiers.length + 1;
+  // Numbered aliases like Final1 and plain builds both sort after named
+  // qualifiers. A trailing zero disappears.
+  if (!qualifier && (nonzero || build !== "0")) rank = qualifiers.length + 1;
   // A zero serial disappears, so 1.0-rc.0 is the same release as 1.0-rc.
   const dotted = separator === "." && nonzero;
-  return { qualifier, serial: serial || "0", rank, dotted };
+  return { qualifier, serial: serial || "0", build, rank, dotted };
 }
 
 function numbers(version: string) {
@@ -72,8 +79,10 @@ export function compareMavenVersions(left: string, right: string) {
   if (!a || !b) return;
   if (a.rank !== b.rank) return a.rank - b.rank;
   if (a.qualifier !== b.qualifier) return a.qualifier < b.qualifier ? -1 : 1;
+  // A published range puts build 7.4.2-1 before alias 7.4.2-ga3, unlike Maven.
+  if (!a.qualifier && (a.build === "0") !== (b.build === "0")) return;
   // Maven orders -rc-9 like -rc9, but -rc.1 sorts after both.
   if (a.dotted !== b.dotted) return a.dotted ? 1 : -1;
   // Zero-padded like the numeric core, so Q1.0 is Q1 and Q3 precedes Q3.5.
-  return compareDotted(a.serial, b.serial);
+  return compareDotted(a.serial, b.serial) || compareDigits(a.build, b.build);
 }
