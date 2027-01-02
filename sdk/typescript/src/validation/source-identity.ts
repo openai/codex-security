@@ -1,6 +1,6 @@
 import { createHash, hash } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { basename, join, relative, sep } from "node:path";
+import { basename, join, posix, relative, sep } from "node:path";
 import { z } from "zod";
 import { portableRelativePath, safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
@@ -193,12 +193,11 @@ export function createFindingSourceCheck(
   signal: AbortSignal,
   nonSourcePaths: ReadonlySet<string>,
 ) {
-  const prefix = relative(repository, sourceRoot).split(sep).join("/");
-  if (prefix) sourceFilePath(prefix, "Finding source root");
+  const scope = relative(repository, sourceRoot).split(sep).join("/") || ".";
+  if (scope !== ".") sourceFilePath(scope, "Finding source root");
   return {
-    prefix,
+    scope,
     async changed() {
-      const scope = prefix || ".";
       if (await dependencyScopeChanged(repository, commit, [scope], signal))
         return true;
       // The caller can keep inputs and progress logs alongside the source.
@@ -214,15 +213,14 @@ export function createFindingSourceCheck(
         .some((path) => path && !nonSourcePaths.has(join(repository, path)));
     },
     async verifyAndResolve(ranges: SourceRange[]) {
-      const files = Map.groupBy(ranges, ({ path }) => {
-        const local = sourceFilePath(path, "Finding evidence path");
-        return prefix ? `${prefix}/${local}` : local;
-      });
-      for (const [path, citations] of files) {
-        const { bytes } = await readDependencyGitSource(
+      const files = Map.groupBy(ranges, ({ path }) =>
+        sourceFilePath(path, "Finding evidence path"),
+      );
+      for (const [local, citations] of files) {
+        const { bytes, path } = await readDependencyGitSource(
           repository,
           commit,
-          path,
+          posix.join(scope, local),
           signal,
         );
         const current = await readRegularInputFileBytes(
