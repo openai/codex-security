@@ -36,7 +36,7 @@ import {
   type StepSource,
 } from "./step-workspace.js";
 import { createBackend } from "./workers.js";
-import { localGit, snapshotSubmodules } from "./workspace.js";
+import { sourceGit, snapshotSubmodules } from "./workspace.js";
 
 const inputSchema = HostedRemediationInputSchema.omit({
   verificationMode: true,
@@ -362,10 +362,9 @@ export async function runPatchStep(
     throw new Error("Use the pinned Git checkout root for this patch run.");
   input.repository = repository;
   const host = await patchHost(repository, environment, signal);
-  const git = localGit({ ...host, signal }, repository);
   const submodules = await snapshotSubmodules(
     repository,
-    await git("ls-tree", "-r", "-z", input.revision),
+    await sourceGit(host.source, "ls-tree", "-r", "-z", input.revision),
     signal,
   );
   // A role sees local submodule files, but the exported tree stores only
@@ -427,15 +426,7 @@ export async function runPatchStep(
     await validatePending(run, root);
     const completed = await advance(
       run,
-      {
-        root,
-        repository,
-        commit: input.revision,
-        submodules,
-        signal,
-        git: host.git,
-        environment: host.environment,
-      },
+      { ...host.source, root, commit: input.revision, submodules },
       step,
     );
     if (completed) run.slots = {};

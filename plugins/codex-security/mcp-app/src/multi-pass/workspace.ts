@@ -22,6 +22,7 @@ import { safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
 import { nullIfMissingFile } from "./host.js";
+import { safeDirectory } from "./environment.js";
 
 // The worker ships beside this module in source, the SDK and the bundled plugin.
 const snapshotPath = join(
@@ -85,11 +86,12 @@ function gitEnvironment(environment: NodeJS.ProcessEnv) {
   return env;
 }
 
-export function localGit(
-  source: Pick<WorkspaceSource, "git" | "environment" | "signal">,
-  cwd: string,
-  metadata?: string,
-) {
+type GitSource = Pick<
+  WorkspaceSource,
+  "repository" | "git" | "environment" | "signal"
+>;
+
+function localGit(source: GitSource, cwd: string, metadata?: string) {
   const env = gitEnvironment(source.environment);
   return async (...args: string[]) => {
     source.signal.throwIfAborted();
@@ -155,11 +157,26 @@ async function readShallowFile(path: string, signal: AbortSignal) {
   }
 }
 
+// Only the two source reads may use the caller's ownership exceptions.
+export async function sourceGit(source: GitSource, ...args: string[]) {
+  const { repository, git, environment, signal } = source;
+  const directory = await safeDirectory(repository, git, environment, signal);
+  return localGit(source, repository)(
+    "-c",
+    "safe.directory=" + directory,
+    ...args,
+  );
+}
+
 async function gitHistory(source: WorkspaceSource) {
-  const origin = localGit(source, source.repository);
   // Linked worktrees share both the object store and the shallow boundary.
   const common = (
-    await origin("rev-parse", "--path-format=absolute", "--git-common-dir")
+    await sourceGit(
+      source,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    )
   ).replace(/\r?\n$/u, "");
   const objects = join(common, "objects");
   const alternates = source.snapshotObjects

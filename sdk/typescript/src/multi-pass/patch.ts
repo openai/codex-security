@@ -262,15 +262,19 @@ export async function patchHost(
     requireOutputOutsideRepositories(roots, path);
   const git = await trustedGitCommand(
     repository,
-    false,
+    true,
     environment,
     roots,
     signal,
   );
   return {
     outside,
-    git: git.executable,
-    environment: git.environment,
+    source: {
+      repository,
+      git: git.executable,
+      environment: git.environment,
+      signal,
+    },
     openRoot: () =>
       prepareOutputDir(undefined, "patch", tmpdir(), (path) =>
         requireOutputOutsideRepositories(roots, path, "temporary"),
@@ -305,17 +309,7 @@ export async function withFinalPatch<T>(
   const root = await host.openRoot();
   try {
     return await withCheckout(
-      {
-        repository,
-        commit,
-        submodules,
-        snapshotObjects,
-        autocrlf,
-        signal,
-        git: host.git,
-        environment: host.environment,
-        root,
-      },
+      { ...host.source, commit, submodules, snapshotObjects, autocrlf, root },
       undefined,
       run,
       "reviewer",
@@ -378,15 +372,12 @@ export async function runMultiPassWorker(
   try {
     root = await host.openRoot();
     const workspace = {
-      repository,
+      ...host.source,
       commit,
       root,
       snapshotObjects,
       submodules,
       autocrlf,
-      git: host.git,
-      environment: host.environment,
-      signal,
     };
     return await runController(
       {
