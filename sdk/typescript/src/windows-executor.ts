@@ -126,8 +126,11 @@ export async function relayWindowsExecutor(
     active = undefined;
   }
 
+  // Match readline's async iterator, which paused above 1024 queued lines.
+  // Pausing after just 16 can hide EOF behind one pipe read during a blocked write.
+  const readAhead = 1024 + 1;
   async function requests() {
-    for await (const line of jsonLines(client.input)) {
+    for await (const line of jsonLines(client.input, readAhead)) {
       const request: Message = JSON.parse(line);
       observeProcess(request);
       const { id, method } = request;
@@ -156,7 +159,7 @@ export async function relayWindowsExecutor(
   }
 
   async function responses() {
-    for await (const line of jsonLines(server.input)) {
+    for await (const line of jsonLines(server.input, readAhead)) {
       const response: Message = JSON.parse(line);
       observeProcess(response);
       if (

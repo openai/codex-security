@@ -114,8 +114,10 @@ test("Windows executor input EOF interrupts a blocked write", async () => {
     output: new PassThrough({ highWaterMark: 1 }),
   };
   const running = relayWindowsExecutor(home.path, client, server);
-  const message = '{"id":1,"method":"process/read"}\n';
-  client.input.end(message);
+  // A full pipe read can pause the input before its final chunk and EOF.
+  const message = '{"id":1,"method":"process/read"}'.padEnd(2047) + "\n";
+  client.input.write(message.repeat(32));
+  client.input.end("{}\n");
   await running;
   server.input.end();
   expect(await text(server.output.end())).toBe(message);

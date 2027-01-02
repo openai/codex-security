@@ -6,8 +6,9 @@ import { Transform } from "node:stream";
 /**
  * @param {import("node:stream").Readable} input
  * @param {() => void} [invalidUtf8]
+ * @param {number} [readableHighWaterMark]
  */
-export function jsonLineStream(input, invalidUtf8) {
+export function jsonLineStream(input, invalidUtf8, readableHighWaterMark) {
   const decoder = new TextDecoder("utf-8", {
     fatal: !!invalidUtf8,
     ignoreBOM: true,
@@ -28,6 +29,7 @@ export function jsonLineStream(input, invalidUtf8) {
   }
   return new Transform({
     readableObjectMode: true,
+    readableHighWaterMark,
     decodeStrings: false,
     transform(chunk, _encoding, done) {
       let start = 0;
@@ -61,10 +63,11 @@ export function jsonLineStream(input, invalidUtf8) {
 
 /**
  * @param {import("node:stream").Readable} input
+ * @param {number} [readableHighWaterMark]
  * @returns {AsyncIterable<string> & {close(): void}}
  */
-export function jsonLines(input) {
-  const lines = jsonLineStream(input);
+export function jsonLines(input, readableHighWaterMark) {
+  const lines = jsonLineStream(input, undefined, readableHighWaterMark);
   let failure;
   function close(error) {
     if (lines.writableEnded) return;
