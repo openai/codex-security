@@ -401,7 +401,7 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
       ? { ...reconciled, findings: scopedFindings }
       : parsed;
     const expectedDigest = preserved.previousDigest;
-    let documentWarnings: string[] | undefined;
+    const warnings = preserved.warnings ?? [];
     const checkpointPath = await artifactDestination(
       context,
       ["drafts", `${randomUUID()}.checkpoint.json`],
@@ -434,14 +434,12 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
       });
       const publish = async () => {
         const result = await runWorkbench(arguments_);
-        return Array.isArray(result?.warnings)
-          ? result.warnings.filter(
-              (warning): warning is string => typeof warning === "string",
-            )
-          : undefined;
+        if (!Array.isArray(result?.warnings)) return;
+        for (const warning of result.warnings)
+          if (typeof warning === "string") warnings.push(warning);
       };
       try {
-        documentWarnings = await publish();
+        await publish();
       } catch (error) {
         const accepted =
           context.mode === "deep" && publication !== undefined
@@ -461,7 +459,7 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
           )
         ) {
           signal?.throwIfAborted();
-          documentWarnings = await publish();
+          await publish();
         } else {
           if (!workbenchScanDraftConflict(error)) throw error;
           signal?.throwIfAborted();
@@ -477,27 +475,23 @@ export async function recordCodexSecurityScanDraftViaWorkbench(
           .catch(() => {}),
       ]);
     }
-    const findingWarnings =
-      context.mode === "standard"
-        ? await sourceReferenceWarnings(
-            context.repoRoot,
-            parsed.findings,
-            findingScope,
-          )
-        : [];
+    if (context.mode === "standard") {
+      const references = await sourceReferenceWarnings(
+        context.repoRoot,
+        parsed.findings,
+        findingScope,
+      );
+      for (const reference of references) warnings.push(reference);
+    }
     if (conflicts.length)
-      findingWarnings.push(
+      warnings.push(
         `findings.json: Cannot complete while these rows share a ruleId and identity (${conflicts.join(", ")}). ${splitFindingAdvice}`,
       );
     const result = draftResult(
       reconciled.scanId,
       findings.length,
       reviewState,
-      [
-        ...(preserved.warnings ?? []),
-        ...(documentWarnings ?? []),
-        ...findingWarnings,
-      ],
+      warnings,
     );
     // A late progress save may leave an accepted final intact or reopen it.
     if (context.mode === "standard")
