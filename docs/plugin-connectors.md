@@ -15,6 +15,8 @@ Local scans and saved-report imports work without an app connection.
 | Linear               | Read tickets for triage and track findings in a team or project. | [Linear setup](#linear-setup)                                                        |
 | GitHub               | Read repository source and alerts, and track findings in issues. | [GitHub setup](#github-setup)                                                        |
 | Atlassian            | Read Jira Cloud issues and track findings in a project.          | [Jira setup](#jira-setup)                                                            |
+| Gmail                | Triage disclosures from messages, threads, or search results.    | [Gmail setup](#gmail-setup)                                                          |
+| HackerOne            | Triage individual reports or search a program for reports.       | [HackerOne setup](#hackerone-setup)                                                  |
 
 ### Linear setup
 
@@ -43,6 +45,22 @@ site and issue key for one issue, or a Jira Query Language (JQL) query for a
 collection. If you use an authenticated Atlassian CLI, specify the site and
 account. See
 [Jira ticket intake](../plugins/codex-security/skills/triage-finding/references/ticket-intake.md#retrieval).
+
+### Gmail setup
+
+Connect **Gmail** with access to the mailbox that holds the disclosure. Give
+`$triage-finding` a message ID, thread ID, or search query such as
+`label:security newer_than:7d`. To triage without mailbox access, paste the
+full message body. See
+[Gmail intake](../plugins/codex-security/skills/triage-finding/references/gmail-intake.md#retrieval).
+
+### HackerOne setup
+
+Configure the [HackerOne MCP server](https://docs.hackerone.com/en/articles/16069077-hackerone-mcp-server-setup-tool-reference).
+Give `$triage-finding` a report URL or ID, or specify a program and search
+filters. The server excludes reports less than ten minutes old. You can also
+paste the full report body. See
+[HackerOne intake](../plugins/codex-security/skills/triage-finding/references/hackerone-intake.md#retrieval).
 
 ## Track a finding
 

@@ -31,6 +31,7 @@ test("the triage skill examples form a valid result", () => {
 
 function finding(input_id: string, verdict: string, rank: number | null) {
   return {
+    triage_item_id: input_id,
     input_id,
     source_type: "scanner_ticket",
     verdict,
@@ -152,15 +153,17 @@ test("the scanner-query fixture returns SQL-shaped user input as response data",
   );
 });
 
-test("the scanner-query evaluation rejects a confirmed verdict for the search route", () => {
+function inputCase(id: string) {
   const source = readFileSync(
     new URL("../tests/input-types.yaml", import.meta.url),
     "utf8",
   );
   const cases: (AssertionContext & PromptfooTest)[] = parse(source);
-  const context = cases.find(
-    (row) => row.metadata?.case_id === "scanner-query",
-  )!;
+  return cases.find((row) => row.metadata?.case_id === id)!;
+}
+
+test("the scanner-query evaluation rejects a confirmed verdict for the search route", () => {
+  const context = inputCase("scanner-query");
   const helper = finding("SCAN-SQL-TEST-ONLY", "not_actionable", null);
   const negative = finding("SCAN-SQL-001", "not_actionable", null);
   const actual = triageIo(result(negative, helper), context);
@@ -170,4 +173,15 @@ test("the scanner-query evaluation rejects a confirmed verdict for the search ro
     triageIo(result(positive, helper), context),
     /expected verdict not_actionable/,
   );
+});
+
+test("claims from one message need distinct triage item IDs", () => {
+  const context = inputCase("gmail-quoted-disclosure");
+  const first = finding("msg-101", "not_actionable", null);
+  const second = finding("msg-101", "confirmed", 1);
+  first.source_type = second.source_type = "freeform";
+  const grade = () => triageIo(result(first, second), context);
+  rejects(grade(), /triage_item_id/);
+  second.triage_item_id = "item-2";
+  assert.equal(grade().pass, true);
 });

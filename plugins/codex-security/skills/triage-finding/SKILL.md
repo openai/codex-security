@@ -1,6 +1,6 @@
 ---
 name: triage-finding
-description: Triage supplied or imported security findings against a repository using its security policy and static code evidence. Accepts scanner reports, advisories, GitHub findings, and Jira or Linear tickets. Do not use for discovery, duplicate triage, runtime validation, or fixes.
+description: Triage supplied or imported security findings against a repository using its security policy and static code evidence. Accepts scanner reports, advisories, GitHub findings, HackerOne reports, Gmail disclosures, and Jira or Linear tickets. Do not use for discovery, duplicate triage, runtime validation, or fixes.
 ---
 
 # Triage finding
@@ -13,7 +13,15 @@ Work inline. Do not delegate, use deep triage mode, search for unrelated vulnera
 
 ## Intake
 
-Accept SARIF results, CVEs, advisories, scanner tickets, bug bounty reports, Codex Security artifacts, and freeform vulnerability claims. If no finding is supplied, ask for one before inspecting code or emitting `triage-finding/v0`. Ask about the repository or claim only when it is too vague to inspect; otherwise record missing facts as proof gaps.
+Accept SARIF results, CVEs, advisories, scanner tickets, bug bounty reports, Codex Security artifacts, and freeform vulnerability claims. If the user supplies neither a finding nor an intake source (including a GitHub repository), list the supported formats, ask for input, and stop before inspecting code or emitting `triage-finding/v0`. Ask about the repository or claim only when it is too vague to inspect; otherwise record missing facts as proof gaps.
+
+### Gmail intake
+
+Read `references/gmail-intake.md` for disclosures in messages, threads, or mailbox searches.
+
+### HackerOne intake
+
+Read `references/hackerone-intake.md` for individual reports or program searches.
 
 ### Jira and Linear intake
 
@@ -27,7 +35,7 @@ Read `references/github-rest-intake.md` before repository intake. It owns reposi
 
 ## Normalize the inputs
 
-Read `references/triage-result-contract.md` and normalize the supplied collection before assigning verdicts. Assign `triage_item_id`, preserve external identifiers in `input_id`, and extract:
+Read `references/triage-result-contract.md` and normalize the supplied collection before assigning verdicts. Preserve external identifiers in `input_id`. Assign each finding a distinct `triage_item_id` even when several share one `input_id`. Extract:
 
 - title, source type, component, affected version or path;
 - claimed actor, controlled source, control or sink, preconditions, and impact;
