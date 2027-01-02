@@ -301,6 +301,10 @@ test("SDK discovery overrides merge independently with legacy settings", async (
     discoveryModel: "sdk-model",
     discoveryReasoningEffort: "high",
   });
+  expect(model.sources).toMatchObject({
+    discoveryModel: "override",
+    discoveryReasoningEffort: "legacy",
+  });
   const effort = await resolveDeepScanConfig(
     { discoveryReasoningEffort: "low" },
     input.source,

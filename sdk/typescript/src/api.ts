@@ -1885,6 +1885,7 @@ export class CodexSecurity {
       options.maxCostUsd,
       model.model,
       scanPricingContext(configuration, this.#dependencies.environment),
+      inputs.deepScanConfiguration?.settings.discoveryModel,
     );
     const archiveDir =
       options.archiveExisting === true
@@ -2747,14 +2748,13 @@ export class CodexSecurity {
       } satisfies ScanExpectation;
       const { model, reasoningEffort } =
         scanModelConfiguration(effectiveConfig);
-      validateScanCostLimit(options.maxCostUsd, model, pricingContext);
       const discoveryModel = deepScanConfiguration?.settings.discoveryModel;
-      if (discoveryModel)
-        validateScanCostLimit(
-          options.maxCostUsd,
-          discoveryModel,
-          pricingContext,
-        );
+      validateScanCostLimit(
+        options.maxCostUsd,
+        model,
+        pricingContext,
+        discoveryModel,
+      );
       const localStandard = standard && !hosted;
       const trackStoppedPhase =
         localStandard &&
@@ -7231,11 +7231,15 @@ function turnPricingMetadata(context?: ScanPricingContext) {
 
 function validateScanCostLimit(
   maxCostUsd: number | undefined,
-  model: string,
+  parentModel: string,
   pricingContext?: ScanPricingContext,
+  discoveryModel?: string,
 ): void {
-  if (maxCostUsd === undefined || providerModelPricing(model, pricingContext))
-    return;
+  if (maxCostUsd === undefined) return;
+  const model = [parentModel, discoveryModel].find(
+    (name) => name !== undefined && !providerModelPricing(name, pricingContext),
+  );
+  if (model === undefined) return;
   const region =
     pricingContext?.provider === "amazon-bedrock"
       ? pricingContext.region

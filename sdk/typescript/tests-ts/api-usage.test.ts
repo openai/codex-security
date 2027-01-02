@@ -34,6 +34,21 @@ const { temporaryDirectory, cleanup, scanDirectories } =
   createApiTestFixtures();
 afterEach(cleanup);
 
+test("Deep preflight checks the discovery model against the scan budget", async () => {
+  const { repository, codexHome, scanDir } = await scanDirectories();
+  await using client = new TestClient(
+    { codexOverrides: { model: "gpt-5.6-sol" } },
+    scanRuntimeDependencies(codexHome, scanDir),
+  );
+  const options = { mode: "deep", discoveryModel: "unpriced" } as const;
+  await expect(client.preflight(repository, options)).resolves.toMatchObject(
+    options,
+  );
+  await expect(
+    client.preflight(repository, { ...options, maxCostUsd: 1 }),
+  ).rejects.toThrow("configured model: unpriced");
+});
+
 test.each([undefined, 20000, 20001] as const)(
   "discovery pricing respects the exact mixed model budget (parent=%p)",
   async (parent) => {

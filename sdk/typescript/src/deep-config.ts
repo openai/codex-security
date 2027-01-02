@@ -22,12 +22,13 @@ import type { ScanMode } from "./scan-modes.js";
 
 const allSettings = [...DEEP_SCAN_SETTINGS, ...DISCOVERY_SETTINGS];
 type SchedulingKey = (typeof DEEP_SCAN_SETTINGS)[number][0];
-export type DeepScanSources = Record<
-  SchedulingKey,
-  "default" | "legacy" | "override"
->;
+type DeepSettings = Required<Pick<DeepScanOptions, SchedulingKey>> &
+  DeepScanOptions;
+export type DeepScanSources = {
+  [K in keyof DeepSettings]: "default" | "legacy" | "override";
+};
 export interface ResolvedDeepScanConfig {
-  settings: Required<Pick<DeepScanOptions, SchedulingKey>> & DeepScanOptions;
+  settings: DeepSettings;
   sources: DeepScanSources;
   source: string;
   document: TomlTable;
@@ -138,8 +139,9 @@ export async function resolveDeepScanConfig(
   }
   for (const [name, key] of DISCOVERY_SETTINGS) {
     const value = explicit[name] ?? configured[key];
-    if (value !== undefined)
-      settings[name] = requireDeepScanValue(name, value, key);
+    if (value === undefined) continue;
+    settings[name] = requireDeepScanValue(name, value, key);
+    sources[name] = explicit[name] === undefined ? "legacy" : "override";
   }
   return {
     settings,
