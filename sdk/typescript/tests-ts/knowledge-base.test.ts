@@ -745,6 +745,19 @@ test.each(["relative", "linked parent"])(
   },
 );
 
+test("reads UTF-16 text documents with a byte order mark", async () => {
+  const root = await temporaryDirectory();
+  const text = "café 🌲\r\n";
+  const little = Buffer.from("\uFEFF" + text, "utf16le");
+  await source(root, "guide.md", "guide");
+  await source(root, "little.txt", little);
+  await source(root, "big.custom", Buffer.from(little).swap16());
+  // A leading < code unit and a UTF-32LE BOM can both look like UTF-16.
+  await source(root, "sample.bin", "<\0AB");
+  await source(root, "utf32", Buffer.from("fffe000061000000", "hex"));
+  expect(await documents(root)).toEqual([text, text, "guide"]);
+});
+
 test("rejects empty, missing, and binary-only selections", async () => {
   const root = await temporaryDirectory();
   await expect(prepareKnowledgeBase([""])).rejects.toThrow("cannot be empty");
@@ -765,6 +778,9 @@ test("rejects empty, missing, and binary-only selections", async () => {
 });
 
 test.each([
+  ["truncated.txt", new Uint8Array([0xff, 0xfe, 0x61]), "not valid UTF-16LE"],
+  ["zero.md", Buffer.from("\uFEFFa\0b", "utf16le"), "contains binary data"],
+  ["utf32be", Buffer.from("0000feff00000061", "hex"), "contains binary data"],
   ["invalid.md", new Uint8Array([0xc3, 0x28]), "not valid UTF-8"],
   ["invalid.pdf", "not PDF", "Cannot extract text from knowledge base PDF"],
   [

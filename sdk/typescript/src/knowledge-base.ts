@@ -33,7 +33,7 @@ import {
   nullIfMissingFile,
 } from "./targets.js";
 import { isWindowsUnsafePathComponent } from "./windows-path.js";
-import { xmlEncoding } from "./xml-encoding.js";
+import { bomEncoding, xmlEncoding } from "./xml-encoding.js";
 
 const DOCUMENT_EXTENSIONS = new Set([
   ".md",
@@ -296,18 +296,25 @@ async function isAppleDouble(path: string): Promise<boolean> {
   }
 }
 
-function decodeText(path: string, bytes: Uint8Array, encoding = "utf-8") {
-  if (encoding === "utf-8" && bytes.includes(0)) {
-    throw new Error(`Knowledge base document contains binary data: ${path}`);
-  }
+function decodeText(
+  path: string,
+  bytes: Uint8Array,
+  encoding = bomEncoding(bytes),
+) {
+  const binary = `Knowledge base document contains binary data: ${path}`;
+  if (encoding === "utf-8" && bytes.includes(0)) throw new Error(binary);
+  let text: string;
   try {
-    return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+    text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
   } catch (cause) {
     throw new Error(
       `Knowledge base document is not valid ${encoding.toUpperCase()}: ${path}`,
       { cause },
     );
   }
+  // UTF-32LE and other binary data can start like UTF-16.
+  if (encoding !== "utf-8" && text.includes("\0")) throw new Error(binary);
+  return text;
 }
 
 async function extractPdf(
