@@ -570,7 +570,7 @@ describe("multiscan", () => {
     }
   });
 
-  test("incomplete, legacy, and stale supervisor identities block until expiry", async () => {
+  test("keeps a live process lease and reclaims incomplete, legacy or foreign leases on expiry", async () => {
     const { paths } = await repositoryFixture("lease");
     const lock = join(paths.output, ".lock");
     const configured = options(paths, client(completeRun));
@@ -580,6 +580,14 @@ describe("multiscan", () => {
       processStartedAt: performance.timeOrigin,
       ownerId: 'previous: "owner"',
     };
+    const ownerPath = join(lock, "owner.json");
+    await mkdir(lock, { recursive: true, mode: 0o700 });
+    await writeFile(ownerPath, JSON.stringify(owner));
+    await expire(ownerPath);
+    // No SQLite writer is present to hide a failure to recognize this process.
+    await expect(runMultiscan(configured)).rejects.toThrow(alreadyRunning);
+    expect(await readFile(ownerPath, "utf8")).toBe(JSON.stringify(owner));
+    await rm(ownerPath);
     // Every resume must acquire the lease, even when the receipt is complete.
     for (const [name, identity] of Object.entries({
       incomplete: undefined,

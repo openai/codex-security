@@ -425,6 +425,8 @@ test('review-based reports preserve manifest status and findings without a cover
   delete value.coverage;
   delete value.manifest.scan.coverageRef;
   value.manifest.scan.review = {excludedPaths: [], deferredCount: 2};
+  Object.assign(value, {review: {excludedPaths: []}});
+  assert.equal((await analyze()).deferredCount, 2);
   Object.assign(value, {review: {excludedPaths: [], deferredCount: 0}});
   for (const status of ['completed', 'failed', 'interrupted', 'canceled']) {
     value.manifest.scan.status = status;

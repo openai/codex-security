@@ -35,13 +35,16 @@ export function runTestInSubprocess(
 
 // Keep test bundles under the SDK so Node resolves its external packages.
 // Callers that supply a directory own its lifetime.
-export async function buildNodeModule(entrypoint: string, outdir?: string) {
+export async function buildNodeModule(
+  entrypoint: string | string[],
+  outdir?: string,
+) {
   const sdk = join(import.meta.dirname, "../..");
   const directory = outdir ?? (await mkdtemp(join(sdk, ".node-")));
   if (outdir === undefined)
     onTestFinished(() => removeTemporaryDirectory(directory));
   const built = await Bun.build({
-    entrypoints: [resolve(sdk, entrypoint)],
+    entrypoints: [entrypoint].flat().map((path) => resolve(sdk, path)),
     outdir: directory,
     target: "node",
     format: "esm",
