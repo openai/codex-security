@@ -49,8 +49,10 @@ function snykIdentity(value: unknown, project: string | null): string {
 function snykSarifProject(run: Record<string, unknown>): string | null {
   const details = run["automationDetails"];
   const id = isRecord(details) ? text(details["id"]) : null;
-  // The formatter appends a run index and export timestamp after the project name.
-  return /^Snyk\/Open Source\/(.+)\/\d+\/[^/]+$/su.exec(id ?? "")?.[1] ?? null;
+  // The timestamp follows the project path and an optional run index.
+  // A lone number is the index of an unnamed run.
+  const scope = /^Snyk\/Open Source\/(.+)\/[^/]+$/su.exec(id ?? "")?.[1];
+  return scope?.replace(/(?:^|\/)\d+$/u, "") || null;
 }
 
 function pluginIdentity(value: unknown): string {
