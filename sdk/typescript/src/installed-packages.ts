@@ -11,6 +11,7 @@ import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
 import {
+  hasExactPin,
   lockfileNames,
   lockfileParser,
   uvPackages,
@@ -19,6 +20,7 @@ import { parseProject, projectDependencies } from "./maven-project.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
 import { pythonVersionKey } from "./validation/python-version.js";
+import { xmlEncoding } from "./xml-encoding.js";
 
 export const mavenArchive = /\.(?:jar|war|ear|hpi|jpi)$/iu;
 
@@ -117,6 +119,19 @@ export async function installedPackages({
   const pruned =
     process.platform === "win32" ? excluded : (path: string) => roots.has(path);
 
+  async function listsPin(path: string) {
+    // Strict inventory does not report unsupported files.
+    if (!warn) return false;
+    const bytes = await withRegularInputFile(
+      join(repository, path),
+      repository,
+      (file) => file.readFile({ signal }),
+    ).catch(unreadable);
+    if (Array.isArray(bytes)) return false;
+    // Windows PowerShell saves `pip freeze > requirements.txt` as UTF-16.
+    return hasExactPin(new TextDecoder(xmlEncoding(bytes)).decode(bytes));
+  }
+
   const directories = [""];
   const files: MetadataFile[] = [];
   const unsupported: string[] = [];
@@ -157,6 +172,7 @@ export async function installedPackages({
       )
         continue;
       if (skip) {
+        if (name === "requirements.txt" && !(await listsPin(path))) continue;
         unsupported.push(path);
         continue;
       }

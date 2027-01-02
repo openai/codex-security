@@ -330,6 +330,33 @@ test("dependency alerts summarizes unsupported lockfiles without changing SARIF"
   );
 });
 
+test("dependency alerts warns about requirements.txt only when it has an exact pin", async () => {
+  await using tmp = await scopedTemporaryDirectory("pinned-requirements-");
+  const deps = dependencies({ currentDirectory: tmp.path });
+  deps.requestLeadData = throwing("Unexpected OSV request");
+  const requirements = join(tmp.path, "requirements.txt");
+
+  // Case 1: an exact pin
+  await writeFile(requirements, "jinja2==2.10\n");
+  const pinned = createCliTest(main);
+  expect(await pinned.runCli(["dependency", "alerts"], deps)).toBe(0);
+  expect(JSON.parse(pinned.stdout.text()).runs[0].results).toEqual([]);
+  expect(pinned.stderr.text()).toContain("requirements.txt");
+
+  // Case 2: a range
+  await writeFile(requirements, "jinja2>=2.10\n");
+  const range = createCliTest(main);
+  expect(await range.runCli(["dependency", "alerts"], deps)).toBe(0);
+  expect(JSON.parse(range.stdout.text()).runs[0].results).toEqual([]);
+  expect(range.stderr.text()).toBe("");
+
+  // Case 3: an exact pin saved as UTF-16 by Windows PowerShell
+  await writeFile(requirements, "\ufeffjinja2==2.10\r\n", "utf16le");
+  const utf16 = createCliTest(main);
+  expect(await utf16.runCli(["dependency", "alerts"], deps)).toBe(0);
+  expect(utf16.stderr.text()).toContain("requirements.txt");
+});
+
 test("dependency alerts reports an OSV outage instead of an empty report", async () => {
   await using tmp = await scopedTemporaryDirectory("installed-dependency-");
   const installed = join(tmp.path, "node_modules", "decoder");

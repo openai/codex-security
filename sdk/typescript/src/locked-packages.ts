@@ -31,11 +31,19 @@ export const lockfileNames = new Set([
   "Pipfile.lock",
   "pdm.lock",
   "pylock.toml",
+  "requirements.txt",
   "gradle.lockfile",
   "Gemfile.lock",
   "composer.lock",
   "packages.lock.json",
 ]);
+
+// A requirements file can list only ranges, which do not name a release.
+export function hasExactPin(requirements: string) {
+  return /^[ \t]*\w[\w.-]*[ \t]*(?:\[[^\]\n]*\])?[ \t]*={2,3}[ \t]*[^\s,;*#]+[ \t]*(?:[;#\\]|--|$)/mu.test(
+    requirements,
+  );
+}
 
 export function lockfileParser(
   path: string,
