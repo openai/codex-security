@@ -85,9 +85,14 @@ export function requireIdentity(
     throw new CodexSecurityError(`${field} must contain valid Unicode.`);
 }
 
-/** Assign one-based source positions while retaining earlier exclusions. */
-export function sourcePositionCounter(excluded: ExternalFindings["excluded"]) {
+/** Assign the remaining positions around exclusions and grouped findings. */
+export function sourcePositionCounter(
+  excluded: ExternalFindings["excluded"],
+  grouped?: ReadonlyMap<string, readonly number[]>,
+) {
   const skipped = new Set(excluded.map(({ position }) => position));
+  for (const rows of grouped?.values() ?? [])
+    for (const row of rows) skipped.add(row);
   let position = 0;
   return () => {
     do {

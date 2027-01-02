@@ -436,7 +436,8 @@ function repositorySelection(
   const findings = repositoryFindings(report, severities);
   if (findings.length === report.findings.length) return report;
   const excluded = [...report.excluded];
-  const nextPosition = sourcePositionCounter(excluded);
+  const sourcePositions = scannerSourcePositions.get(report.findings);
+  const nextPosition = sourcePositionCounter(excluded, sourcePositions);
   function exclude(position: number, id: string | null, severity: string) {
     excluded.push({
       position,
@@ -444,7 +445,6 @@ function repositorySelection(
       reason: `The repository publisher does not accept severity ${JSON.stringify(severity)}. A local import or an available private inbox can retain this finding.`,
     });
   }
-  const sourcePositions = scannerSourcePositions.get(report.findings);
   // Serialized OpenGrep selections retain every trace but lose the reader's
   // position map. All these traces have unknown severity, so the remaining
   // source rows are provably excluded even when their individual IDs are lost.
@@ -457,10 +457,10 @@ function repositorySelection(
   } else {
     const retained = new Set(findings);
     for (const finding of report.findings) {
-      const position = nextPosition();
-      if (retained.has(finding)) continue;
       const { source_finding_id, evidence } = finding;
-      for (const row of sourcePositions?.get(source_finding_id) ?? [position])
+      const rows = sourcePositions?.get(source_finding_id) ?? [nextPosition()];
+      if (retained.has(finding)) continue;
+      for (const row of rows)
         exclude(row, source_finding_id, evidence.severity);
     }
   }

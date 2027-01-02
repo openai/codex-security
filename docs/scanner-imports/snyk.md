@@ -80,13 +80,14 @@ in the original evidence. With the .NET SDK on the `PATH`, Snyk reports
 [each target framework](https://docs.snyk.io/developer-tools/snyk-cli/commands/test#dotnet-runtime-resolution)
 of a project as its own result, so the same occurrence can appear several
 times. For a repeated occurrence, the reader imports one finding with the
-first result’s project context if the project `path` and full vulnerability
-record agree. Otherwise it excludes every copy. `Read` counts every copy.
+first result’s project context if the project path, name, target file and
+full vulnerability record agree. Otherwise it excludes every copy.
+`Read` counts every copy.
 [Native result fields](https://github.com/snyk/cli/blob/main/src/lib/snyk-test/legacy.ts)
 
-For Cloud severity exclusions to list every original row, publish from the
-file or pass the reader’s original `findings` array to
-`prepareNormalizedExternalPublication`. Copying or serializing the array
+Cloud exclusions list the original rows when you publish from the file
+or by local import ID. With `prepareNormalizedExternalPublication`, pass
+the reader’s original `findings` array. Copying or serializing the array
 loses the positions of grouped records.
 
 ## Snyk plugin export

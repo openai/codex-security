@@ -459,6 +459,8 @@ export function normalizeSnykJson(
       // already covers the package manager and manifest.
       sameOccurrence: (first, other) =>
         first.context["path"] === other.context["path"] &&
+        first.context["projectName"] === other.context["projectName"] &&
+        first.context["targetFile"] === other.context["targetFile"] &&
         isDeepStrictEqual(first.value, other.value),
     },
   );

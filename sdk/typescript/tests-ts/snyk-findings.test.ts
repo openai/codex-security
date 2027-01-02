@@ -414,7 +414,12 @@ test("findings shared by .NET target frameworks are imported once", () => {
     expect(excluded.map((item) => item.position)).toEqual(positions);
   }
   const changed = scan(2, { ...shared, fixedIn: ["2.0.0"] });
-  for (const last of [changed, { ...project, path: "/work/another" }])
+  for (const last of [
+    changed,
+    { ...project, path: "/work/another" },
+    { ...project, projectName: "another" },
+    { ...project, targetFile: "another.csproj" },
+  ])
     expectConflict([project, project, last], [1, 2, 3]);
 
   // JSON serialization would turn the overflowing number into null.

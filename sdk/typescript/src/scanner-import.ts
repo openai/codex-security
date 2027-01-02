@@ -859,7 +859,11 @@ export function normalizeRecords<T>(
     });
   }
   result.excluded.sort((a, b) => a.position - b.position);
-  if (options.sameOccurrence)
+  // A grouped report needs the original positions even for its singleton rows.
+  if (
+    options.sameOccurrence &&
+    result.findings.length + result.excluded.length < result.read
+  )
     scannerSourcePositions.set(result.findings, positions);
   return result;
 }

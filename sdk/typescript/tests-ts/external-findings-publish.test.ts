@@ -6188,6 +6188,33 @@ test("repository severity exclusions identify every copy of a Snyk record", asyn
   }
 });
 
+test("saved Snyk imports retain source rows through Cloud validation and severity filtering", async () => {
+  const cloud = await fixture();
+  cloud.state.catalogHeaders["Codex-Security-Repository-Import-Severities"] =
+    "high";
+  await using local = await storedPublicationFixture(cloud);
+  const project = snykJson();
+  const high = project.vulnerabilities[0]!;
+  const low = { ...high, id: "low", severity: "low" };
+  const long = { ...high, id: "long", title: "x".repeat(600) };
+  async function save(...vulnerabilities: object[]) {
+    const input = normalizeSnykJson({ ...project, vulnerabilities }, "local");
+    return (await local.store("snyk", input)).importId!;
+  }
+  const { preview } = await local.group(await save(long, low, high, low, long));
+  expect(preview.read).toBe(5);
+  expect(preview.excluded.map((item) => item.position)).toEqual([1, 2, 4, 5]);
+  const result = await local.prepare({
+    repository: local.repository,
+    importId: await save(low, low),
+  });
+  expect(result.groups).toBeEmpty();
+  expect(result.excluded).toMatchObject([
+    { reason: expect.stringContaining("low") },
+  ]);
+  expect(cloud.posts).toBeEmpty();
+});
+
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
   const input = { ...opengrepJson(), results: [] };
   const f = await fixture(input);

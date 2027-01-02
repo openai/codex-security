@@ -40,6 +40,7 @@ import {
 import {
   externalImportDisposition,
   requireIdentity,
+  scannerSourcePositions,
   sourcePositionCounter,
   validateSourceEnvelope,
   validateSourceRecords,
@@ -1870,6 +1871,9 @@ function preparedLocalStorage(
     repository,
     source: { provider, source_key: sourceKey },
   };
+  // Copies belong to this import, not to the versioned finding evidence.
+  const copies =
+    provider === "snyk" && scannerSourcePositions.get(current.findings);
   const store =
     disposition === "ready" &&
     prepare(
@@ -1878,6 +1882,7 @@ function preparedLocalStorage(
         provider,
         sourceKey,
         read: current.read,
+        ...(copies && { sourcePositions: [...copies] }),
         excluded: current.excluded,
         report: reportForJson(current.report),
         provenance,
@@ -1975,7 +1980,9 @@ export async function selectLocalExternalFindings(
     );
   const context = await localContext(repository, dependencies, "read");
   const read = context.prepare("read-external-findings", pins);
-  const selected = selectionReply.parse(await read());
+  const { sourcePositions, ...selected } = selectionReply.parse(await read());
+  if (sourcePositions)
+    scannerSourcePositions.set(selected.findings, new Map(sourcePositions));
   checkRows(selected.findings, context.repository);
   validateSourceRecords(selected, "reader");
   if (pins.findings) {
@@ -2034,7 +2041,12 @@ type PublicationReceipts = z.infer<typeof destination> & {
 };
 
 const readReply = z.object({ findings: z.array(storedFinding) });
-const selectionReply = sourceSummarySchema.extend(readReply.shape);
+const selectionReply = sourceSummarySchema.extend({
+  ...readReply.shape,
+  sourcePositions: z
+    .array(z.tuple([identity, z.array(z.int().positive())]))
+    .optional(),
+});
 const storeReply = readReply.extend({
   importId: identity,
   counts: z.object({ created: count, updated: count, unchanged: count }),
@@ -2065,6 +2077,7 @@ type LocalFindingCommands = {
   "store-external-findings": ExternalFindings &
     Pick<NormalizedLocalImportOptions, "provider" | "sourceKey"> & {
       provenance: ExternalFindingProvenance;
+      sourcePositions?: [string, readonly number[]][];
     };
   "list-external-imports": Record<string, never>;
   "record-external-finding-publications": PublicationReceipts;

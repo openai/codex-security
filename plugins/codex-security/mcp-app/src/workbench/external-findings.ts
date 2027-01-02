@@ -29,6 +29,7 @@ export interface ExternalFindingsImport {
     inspectorProjectMap?: [string, string][];
   };
   read?: number;
+  sourcePositions?: [string, readonly number[]][];
   excluded?: unknown[];
   report?: Record<string, unknown>;
 }
@@ -135,6 +136,7 @@ export function storeExternalFindings(
     read: input.read ?? input.findings.length,
     excluded: input.excluded ?? [],
     report: input.report,
+    sourcePositions: input.sourcePositions,
   };
   requireFiniteNumbers(selection);
   const selectionJson = stringifyJson(selection, 0);
