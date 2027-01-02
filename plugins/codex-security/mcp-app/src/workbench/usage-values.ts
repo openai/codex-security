@@ -18,6 +18,8 @@ export type Tokens = typeof empty & {
 export interface RolloutUsage {
   parentThreadId?: string;
   tokens: Tokens;
+  /** Response receipts grouped by the model that produced them. */
+  models: Map<string, Tokens>;
   warnings: Set<string>;
   tokensUpdatedAt?: bigint;
   rateLimits: Map<string, RateLimit>;
@@ -40,6 +42,16 @@ export function addTokens(total: Tokens, addition: Tokens) {
   }
   if (addition.cacheWriteInputTokensReported === false)
     total.cacheWriteInputTokensReported = false;
+}
+
+export function addModelTokens(
+  models: Map<string, Tokens>,
+  model: string,
+  addition: Tokens,
+) {
+  const total = models.get(model) ?? emptyTokens();
+  addTokens(total, addition);
+  models.set(model, total);
 }
 
 export function uncachedInput(tokens: Tokens) {

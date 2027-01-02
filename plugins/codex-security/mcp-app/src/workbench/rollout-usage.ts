@@ -2,6 +2,7 @@ import { scanUuid } from "../workbench-arguments";
 import { isRecord } from "../record";
 import { LegacyCounters, usageCounts } from "./rollout-snapshots";
 import {
+  addModelTokens,
   addTokens,
   emptyTokens,
   tokenFields,
@@ -123,6 +124,7 @@ export async function readRolloutUsage(
   const warnings = new Set<string>();
   const result: RolloutUsage = {
     tokens: emptyTokens(),
+    models: new Map(),
     warnings,
     rateLimits: new Map(),
   };
@@ -194,6 +196,8 @@ export async function readRolloutUsage(
     if (turnUsage && tokenFields.some((key) => turnUsage[key] > observed[key]))
       warnings.add("token_record_incomplete");
     addTokens(responses, usage);
+    if (typeof payload.model === "string" && payload.model)
+      addModelTokens(result.models, payload.model, usage);
     if (
       resumeOwner &&
       typeof turn === "string" &&

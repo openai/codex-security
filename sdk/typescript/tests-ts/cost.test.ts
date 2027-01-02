@@ -17,7 +17,11 @@ import {
   type ScanUsageMeasurement,
 } from "../src/cost.js";
 import type { ScanActivity } from "../src/scan-activity.js";
-import { formatTokenUsage, tokenUsage } from "../src/cost-model.js";
+import {
+  formatScanCost,
+  formatTokenUsage,
+  tokenUsage,
+} from "../src/cost-model.js";
 import { measuredScanCost } from "../src/scan-measurement.js";
 import { readScanLogs } from "../src/scan-logs.js";
 import { sessionParentThreadId } from "../src/scan-sessions.js";
@@ -98,6 +102,52 @@ test("warning-only budget measurements keep the reason for partial coverage in t
     warnings: ["turn_interrupted"],
     totalTokens: ownedPluginUsage.totalTokens,
   });
+});
+
+test.each([true, false])(
+  "a cheaper turn is covered only by its own session receipts (parent=%p)",
+  async (parent) => {
+    const observed: Array<[number, boolean]> = [];
+    const tracker = costTracker(await codexHome(), {
+      model: "gpt-6-astra",
+      maxCostUsd: 5,
+      readBudgetUsage: async () => ({
+        usage: tokenUsage(basicUsage(1_100_000, 0)),
+        parentUsage: tokenUsage(basicUsage(parent ? 1_100_000 : 100_000, 0)),
+        models: new Map([["gpt-6-luna", tokenUsage(basicUsage(1_000_000, 0))]]),
+        complete: true,
+        coverageScope: ["thread:standard", "thread:worker"],
+      }),
+      onCost: (cost, complete) => observed.push([cost.estimatedUsd, complete]),
+    });
+    tracker.start("standard");
+    await tracker.stop(basicUsage(1_000_000, 0));
+    // A stale parent counter cannot be covered by unrelated worker tokens.
+    expect(observed.at(-1)).toEqual(parent ? [1.1, true] : [10, false]);
+  },
+);
+
+test("compares the indexed worker at its own price against a larger SDK receipt", async () => {
+  const observed: Array<[number, boolean]> = [];
+  const tracker = costTracker(await codexHome(), {
+    model: "gpt-6.1-sol",
+    maxCostUsd: 5,
+    readBudgetUsage: async () => ({
+      usage: tokenUsage(basicUsage(1_100_000, 0)),
+      models: new Map([
+        ["gpt-6.1-sol", tokenUsage(basicUsage(100_000, 0))],
+        ["gpt-6-astra", tokenUsage(basicUsage(1_000_000, 0))],
+      ]),
+      complete: true,
+      coverageScope: ["thread:standard", "thread:worker"],
+    }),
+    onCost: (cost, complete) => observed.push([cost.estimatedUsd, complete]),
+  });
+  tracker.start("standard");
+  tracker.recordUsage(basicUsage(2_000_000, 0), "leads");
+  await tracker.stop();
+  // The index costs $10.20. The larger receipt costs only $4.
+  expect(observed.at(-1)).toEqual([10.2, false]);
 });
 
 test.each(["index", "receipt"])(
@@ -801,10 +851,12 @@ function nativeUsageRecord(
   responseId: string,
   usage: Record<string, number>,
   total: Record<string, number> = usage,
+  model?: string,
 ): Record<string, unknown> {
   return {
     type: "token_usage_record",
     payload: {
+      ...(model === undefined ? {} : { model }),
       thread_id: threadId,
       response_id: responseId,
       usage,
@@ -1445,6 +1497,154 @@ describe("live scan cost tracking", () => {
       coverage: "partial",
       missingThreadCount: 1,
     });
+  });
+
+  test.each([
+    ["gpt-6-astra", 15],
+    ["gpt-6-luna", 0.15],
+    ["unpriced", null],
+  ] as const)(
+    "prices worker model %s at its own rate",
+    async (model, workerUsd) => {
+      const home = await codexHome();
+      const usage = basicUsage(1_000_000, 100_000);
+      await writeSession(home, scanThreadId, basicUsage(100_000, 10_000));
+      const worker = await writeScanWorker(home, "worker", usage);
+      await appendRecord(
+        worker,
+        nativeUsageRecord("worker", "response", usage, usage, model),
+      );
+      const tracker = startCostTracker(home, { model: "gpt-6.1-sol" });
+      const { cost } = await tracker.stop();
+      expect(cost).toMatchObject({
+        model: "gpt-6.1-sol",
+        inputTokens: 1_100_000,
+        outputTokens: 110_000,
+        byModel: [
+          { model: "gpt-6.1-sol", estimatedUsd: 0.3 },
+          { model, estimatedUsd: workerUsd },
+        ],
+      });
+      expect(cost?.estimatedUsd).toBeCloseTo(0.3 + (workerUsd ?? 0), 12);
+      expect(cost?.pricing).toBeUndefined();
+      if (workerUsd === null) {
+        expect(cost?.estimatedUsdRange).toEqual({
+          min: 0.3,
+          max: null,
+          context: "unknown",
+        });
+        expect(formatScanCost(cost!)).toStartWith("at least $0.30");
+      }
+    },
+  );
+
+  test("keeps priced work even when the scan model has no price or no tokens", async () => {
+    const home = await codexHome();
+    const usage = basicUsage(1_000_000, 0);
+    const model = "gpt-6-astra";
+    const log = await writeSessionEvents(home, scanThreadId, [
+      nativeUsageRecord(scanThreadId, "a", usage, usage, model),
+    ]);
+    const read = async () =>
+      (await startCostTracker(home, { model: "unpriced" }).stop()).cost;
+    expect(await read()).toMatchObject({ model, estimatedUsd: 10 });
+    const corrected = await startCostTracker(home, {
+      model: "gpt-6.1-sol",
+    }).stop({
+      ...usage,
+      cache_write_input_tokens: 1_000_000,
+    });
+    expect(corrected.cost?.estimatedUsd).toBe(12.5);
+    await appendRecord(
+      log,
+      nativeUsageRecord(scanThreadId, "b", usage, basicUsage(2_000_000, 0)),
+    );
+    expect(await read()).toMatchObject({
+      inputTokens: 2_000_000,
+      estimatedUsdRange: { min: 10, max: null },
+      byModel: [
+        { model: "unpriced", estimatedUsd: null },
+        { model, estimatedUsd: 10 },
+      ],
+    });
+  });
+
+  test("splits one thread that changes models and counts an archived copy once", async () => {
+    const home = await codexHome();
+    const each = basicUsage(100_000, 0);
+    const rows = [
+      nativeUsageRecord(scanThreadId, "a", each, each, "gpt-6.1-sol"),
+      nativeUsageRecord(
+        scanThreadId,
+        "b",
+        each,
+        basicUsage(200_000, 0),
+        "gpt-6-astra",
+      ),
+    ];
+    await writeSessionEvents(home, scanThreadId, rows);
+    await writeSessionEvents(home, scanThreadId, rows, { archived: true });
+    const tracker = startCostTracker(home, { model: "gpt-6.1-sol" });
+    // 0.1M at $2 and 0.1M at $10 per million.
+    expect((await tracker.stop()).cost).toMatchObject({
+      inputTokens: 200_000,
+      estimatedUsd: 1.2,
+    });
+  });
+
+  test("keeps known parent cache writes when a different worker model omits them", async () => {
+    const home = await codexHome();
+    const usage = {
+      ...basicUsage(1_000_000, 0),
+      cache_write_input_tokens: 1_000_000,
+    };
+    await writeSessionEvents(home, scanThreadId, [
+      nativeUsageRecord(scanThreadId, "parent", usage, usage, "gpt-6-astra"),
+    ]);
+    const worker = basicUsage(1_000_000, 0);
+    await writeSessionEvents(
+      home,
+      "worker",
+      [nativeUsageRecord("worker", "child", worker, worker, "gpt-6-luna")],
+      { parent: scanThreadId },
+    );
+    const tracker = startCostTracker(home, { model: "gpt-6-astra" });
+    const { cost } = await tracker.stop();
+    // The worker omits its write count. The parent's $12.50 is still known.
+    expect(cost?.estimatedUsd).toBe(12.6);
+    expect(cost?.cacheWriteInputTokensReported).toBe(false);
+  });
+
+  test("a spending limit sees the worker model reported by the workbench", async () => {
+    const observed: number[] = [];
+    const counts = (inputTokens: number, outputTokens: number) => ({
+      ...ownedPluginUsage,
+      cacheWriteInputTokensReported: true,
+      inputTokens,
+      outputTokens,
+      totalTokens: inputTokens + outputTokens,
+    });
+    const tracker = startCostTracker(await codexHome(), {
+      model: "gpt-6.1-sol",
+      maxCostUsd: 5,
+      readBudgetUsage: (threadId) =>
+        readScanBudgetUsage(
+          async () => ({
+            ...counts(1_100_000, 110_000),
+            threadCount: 2,
+            coverage: "complete",
+            byModel: [
+              { model: "gpt-6.1-sol", ...counts(100_000, 10_000) },
+              { model: "gpt-6-astra", ...counts(1_000_000, 100_000) },
+            ],
+          }),
+          "scan",
+          threadId,
+        ),
+      onCost: (cost) => observed.push(cost.estimatedUsd),
+    });
+    await tracker.stop();
+    expect(observed.at(-1)).toBe(15.3);
   });
 
   test("bills a fork's receipts across compaction and resume, excluding parent receipts", async () => {

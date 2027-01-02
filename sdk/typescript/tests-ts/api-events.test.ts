@@ -370,7 +370,7 @@ describe("one-shot scan events", () => {
           output_tokens: 3,
         });
         await writeFile(report, "# Sealed report");
-        return null;
+        return { usage: null, cost: null };
       },
     });
     expect(result.toJSON()).toMatchObject({

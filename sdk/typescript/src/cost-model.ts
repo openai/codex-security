@@ -35,7 +35,16 @@ export interface ScanCost {
     usdPerMillionTokens: TokenPrices;
     longContextUsdPerMillionTokens?: TokenPrices;
   };
+  /**
+   * Present when several models used the tokens. A null amount means the model
+   * has no known price. Its tokens are left out of estimatedUsd and the range
+   * has no maximum.
+   */
+  byModel?: { model: string; estimatedUsd: number | null }[];
 }
+
+/** Measured tokens by the model that produced them. */
+export type ModelTokenUsage = Map<string, ScanTokenUsage | null>;
 
 type TokenPrices = ReturnType<typeof usdPerMillionTokens>;
 
@@ -130,6 +139,18 @@ export function subtractTokenUsage(
   });
 }
 
+// When checking a subset of a total, only subtract recorded writes.
+// Inherited prefixes use a more conservative bound in subtractTokenUsage.
+export function subtractRecordedUsage(
+  total: ScanTokenUsage,
+  receipt: ScanTokenUsage,
+) {
+  const writes = receipt.cache_write_input_tokens;
+  return writes > total.cache_write_input_tokens
+    ? null
+    : subtractTokenUsage(total, receipt, writes);
+}
+
 export function providerModelPricing(
   model: string,
   context?: ScanPricingContext | string | null,
@@ -148,6 +169,18 @@ export function providerModelPricing(
   return undefined;
 }
 
+function costCounts(usage: ScanTokenUsage) {
+  return {
+    inputTokens: usage.input_tokens,
+    cachedInputTokens: usage.cached_input_tokens,
+    cacheWriteInputTokens: usage.cache_write_input_tokens,
+    ...(usage.cache_write_input_tokens_reported === false
+      ? { cacheWriteInputTokensReported: false }
+      : {}),
+    outputTokens: usage.output_tokens,
+  };
+}
+
 /**
  * Estimates Standard token costs using the selected provider's published rates.
  * A string (or null for an unknown region) selects Bedrock for compatibility.
@@ -163,12 +196,13 @@ export function estimateScanCost(
   const normalized = tokenUsage(usage);
   if (rate === undefined || normalized === null) return null;
   const { short, long, unitsPerUsd, source, asOf } = rate;
+  const counts = costCounts(normalized);
   const {
-    input_tokens: inputTokens,
-    cached_input_tokens: cachedInputTokens,
-    cache_write_input_tokens: cacheWriteInputTokens,
-    output_tokens: outputTokens,
-  } = normalized;
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens,
+    outputTokens,
+  } = counts;
 
   const uncachedTokens =
     inputTokens - cachedInputTokens - cacheWriteInputTokens;
@@ -191,11 +225,7 @@ export function estimateScanCost(
 
   return {
     model,
-    inputTokens,
-    cachedInputTokens,
-    cacheWriteInputTokens,
-    ...(unknownWrites ? { cacheWriteInputTokensReported: false } : {}),
-    outputTokens,
+    ...counts,
     estimatedUsd,
     estimatedUsdRange: {
       min: estimatedUsd,
@@ -217,6 +247,54 @@ export function estimateScanCost(
             ),
           }),
     },
+  };
+}
+
+/**
+ * Prices each model's measured tokens at that model's own rate. Tokens without
+ * a recorded model use the scan model's rate.
+ */
+export function estimateScanCostByModel(
+  model: string,
+  usage: ScanTokenUsage | null,
+  models: ModelTokenUsage | undefined,
+  context?: ScanPricingContext | null,
+): ScanCost | null {
+  const fallback = () => estimateScanCost(model, usage, context);
+  if (!usage || !models?.size) return fallback();
+  let rest: ScanTokenUsage | null = usage;
+  const groups: { model: string; cost: ScanCost | null }[] = [];
+  for (const [name, tokens] of models) {
+    if (name === model || tokens?.total_tokens === 0) continue;
+    // Counters that disagree with the total cannot be split reliably.
+    rest = tokens && subtractRecordedUsage(rest, tokens);
+    if (!rest) return fallback();
+    groups.push({ model: name, cost: estimateScanCost(name, tokens, context) });
+  }
+  if (!groups.length) return fallback();
+  const own = models.get(model);
+  if (own) {
+    const extra = subtractRecordedUsage(rest, own);
+    if (!extra) return fallback();
+    // Missing writes on another model do not weaken a fully measured group.
+    if (!extra.total_tokens) rest = own;
+  }
+  if (rest.total_tokens)
+    groups.unshift({ model, cost: estimateScanCost(model, rest, context) });
+  const priced = groups.flatMap(({ cost }) => cost ?? []);
+  if (groups.length === 1 && priced.length) return priced[0]!;
+  if (!priced.length && !fallback()) return null;
+  const range = sumScanCostRanges(priced);
+  return {
+    model,
+    ...costCounts(usage),
+    estimatedUsd: range.min,
+    estimatedUsdRange:
+      priced.length === groups.length ? range : { ...range, max: null },
+    byModel: groups.map(({ model, cost }) => ({
+      model,
+      estimatedUsd: cost?.estimatedUsd ?? null,
+    })),
   };
 }
 
@@ -311,6 +389,14 @@ export function formatUsd(value: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 9,
   }).format(value);
+}
+
+export function addModelTokenUsage(
+  models: ModelTokenUsage,
+  model: string,
+  usage: ScanTokenUsage | null,
+): void {
+  models.set(model, usage && addTokenUsage(models.get(model), usage));
 }
 
 /** Start from undefined. Null means the total passed the safe integer range. */

@@ -24,7 +24,9 @@ import {
   openRaw,
 } from "./workbench-database-fixture.ts";
 
-const { collectScanUsage } = await importSource("src/workbench/scan-usage.ts");
+const { collectScanUsage, readScanUsage } = await importSource(
+  "src/workbench/scan-usage.ts",
+);
 const { stateDatabase, rolloutLines } = await importSource(
   "src/workbench/rollout-files.ts",
 );
@@ -612,7 +614,8 @@ function indexedSessions(
       parent,
       cwd,
       at = defaultTime,
-    }: { parent?: string; cwd?: string; at?: string } = {},
+      model,
+    }: { parent?: string; cwd?: string; at?: string; model?: string } = {},
   ) {
     const path = join(state, thread + ".jsonl");
     const event = (type: string, payload: object) =>
@@ -628,6 +631,15 @@ function indexedSessions(
         timestamp: at,
       }) +
       event("event_msg", { type: "task_started", turn_id: "turn" }) +
+      (model
+        ? event("token_usage_record", {
+            thread_id: thread,
+            turn_id: "turn",
+            response_id: thread,
+            model,
+            usage: counts(total),
+          })
+        : "") +
       event("event_msg", {
         type: "token_count",
         info: { total_token_usage: counts(total) },
@@ -668,6 +680,30 @@ async function terminalSessions(t: TestContext, state: string, scanId: string) {
     });
   return { directory, receipt, ...indexedSessions(t, state, index, at) };
 }
+
+test("a corrected worker receipt cannot borrow parent input for its model", async (t) => {
+  const { scanId, state, db, command } = await createDeepScan(t);
+  const { directory, rollout } = await terminalSessions(t, state, scanId);
+  await rollout("owner", 10);
+  await rollout("worker", 20, { model: "worker-model" });
+  db.prepare(
+    "INSERT INTO deep_scan_worker_threads(scan_id,worker_id,sdk_thread_id) VALUES(?,?,?)",
+  ).run(scanId, "discovery", "worker");
+  const at = new Date().toISOString();
+  await writeReceipt(
+    directory,
+    { ...counts(21), input_tokens: 17, output_tokens: 4 },
+    {
+      scanId,
+      threadId: "worker",
+      startedAt: at,
+      observedAt: at,
+    },
+  );
+  const live = await command("read-scan-usage", { scanId, threadId: "owner" });
+  assert.equal(live.totalTokens, 31);
+  assert.equal(live.byModel, undefined);
+});
 
 test("terminal history retains registered and verified descendants after cleanup", async (t) => {
   const { state, command, registerDraft } = await createWorkbenchFixture(t);
@@ -827,6 +863,22 @@ async function indexedUsage(t: TestContext, mode: string) {
   return { ...fixture, ...sessions };
 }
 
+test("overflow across threads of one model makes live usage unavailable", async (t) => {
+  const { db, state, index } = await sessionUsage(t, "standard");
+  t.after(replaceEnvironment({ CODEX_STATE_DB: index }));
+  const { rollout } = indexedSessions(t, state, index);
+  const model = "worker-model";
+  await rollout("scan-parent", Number.MAX_SAFE_INTEGER, { model });
+  await rollout("child", 10, { parent: "scan-parent", model });
+  const live = await readScanUsage(db, state, {
+    scanId: id,
+    threadId: "scan-parent",
+  });
+  assert.equal(live.coverage, "unavailable");
+  assert.ok(live.warnings.includes("token_breakdown_unavailable"));
+  assert.equal(live.byModel, undefined);
+});
+
 test("a damaged rollout path cannot select another file or erase other threads", async (t) => {
   const { state, graph, rollout, collect } = await indexedUsage(t, "standard");
   await rollout("child-\ufffd", 90, { parent: "scan-parent" });
@@ -959,12 +1011,12 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
       new Date().toISOString(),
     );
     const review = join(state, "lead-review-" + scanId);
-    await rollout("scan-parent", 10);
+    await rollout("scan-parent", 10, { model: "parent-model" });
     await rollout("first", 20, { cwd: review });
     await rollout("current", 30);
     await rollout("validation", 40, { cwd: join(scanDir, "artifacts") });
     await rollout("other-scan", 100, { cwd: join(state, "lead-review-other") });
-    await rollout("child", 5, { parent: "first" });
+    await rollout("child", 5, { parent: "first", model: "worker-model" });
     // An explicit thread can be known before its working directory is indexed.
     if (validationThreadId) {
       const partial = await command("read-scan-usage", {
@@ -982,6 +1034,18 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
       ...owner,
       validationThreadId,
     });
+    assert.deepEqual(
+      new Map(
+        live.byModel.map((entry: { model: string; totalTokens: number }) => [
+          entry.model,
+          entry.totalTokens,
+        ]),
+      ),
+      new Map([
+        ["parent-model", 10],
+        ...(count > 2 ? [["worker-model", 5] as const] : []),
+      ]),
+    );
     await writeJson(join(scanDir, "findings.json"), { findings: [] });
     await writeJson(join(scanDir, "scan-manifest.json"), {
       scan: {
@@ -999,6 +1063,7 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
       assert.equal(usage.totalTokens, total);
       assert.equal(usage.threadCount, count);
     }
+    assert.equal(scan.usage.byModel, undefined);
   });
 }
 

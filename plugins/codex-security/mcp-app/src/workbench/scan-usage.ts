@@ -14,10 +14,12 @@ import {
 } from "./usage-graph";
 import { compareTokenQuality } from "./usage-merge";
 import {
+  addModelTokens,
   addTokens,
   emptyTokens,
   isoformat,
   timestamp,
+  tokenFields,
   uncachedInput,
   UsageError,
   type Tokens,
@@ -40,7 +42,7 @@ function unavailable(
 export async function collectScanUsage(
   db: DatabaseSync,
   state: string,
-  request: UsageRequest & { sessionLinks?: SessionLinks },
+  request: UsageRequest & { sessionLinks?: SessionLinks; live?: boolean },
   env: NodeJS.ProcessEnv,
   observed: bigint,
   completedAt?: string,
@@ -82,6 +84,7 @@ export async function collectScanUsage(
   const excluded = new Set<string>();
   const accepted = new Map<string, { parent?: string; complete: boolean }>();
   const measured = new Map<string, Tokens>();
+  const modelGroups = new Map<string, Map<string, Tokens>>();
   const rates = new Map<string, RateLimit>();
   let updated: bigint | undefined;
   function measure(id: string, tokens: Tokens, at?: bigint) {
@@ -143,6 +146,7 @@ export async function collectScanUsage(
       continue;
     }
     measure(id, usage.tokens, usage.tokensUpdatedAt);
+    if (request.live && usage.models.size) modelGroups.set(id, usage.models);
   }
 
   // Directory matches may precede their parents. Follow verified spawn edges
@@ -178,6 +182,23 @@ export async function collectScanUsage(
   for (const [id, receipt] of runtime.receipts) {
     const native = measured.get(id);
     if (native && compareTokenQuality(receipt.tokens, native) <= 0) continue;
+    // Reclassify cache writes when one model owns the entire thread.
+    // Otherwise a stale group cannot borrow another thread's tokens.
+    const group = modelGroups.get(id);
+    if (native && group) {
+      const only = group.size === 1 && group.entries().next().value;
+      if (
+        only &&
+        only[1].inputTokens === receipt.tokens.inputTokens &&
+        only[1].outputTokens === receipt.tokens.outputTokens
+      )
+        group.set(only[0], receipt.tokens);
+      else if (
+        tokenFields.some((key) => native[key] > receipt.tokens[key]) ||
+        uncachedInput(native) > uncachedInput(receipt.tokens)
+      )
+        modelGroups.delete(id);
+    }
     usedReceipt = true;
     measure(id, receipt.tokens, receipt.updated);
     // A completed SDK session can be ahead of its indexed rollout.
@@ -210,6 +231,7 @@ export async function collectScanUsage(
   const byRole = { parent: emptyRole(), workers: emptyRole() };
   const tokens = emptyTokens();
   const scope = runtime.scope;
+  const models = new Map<string, Tokens>();
   try {
     for (const [id, count] of measured) {
       const role = scan.parents.has(id) ? byRole.parent : byRole.workers;
@@ -225,6 +247,8 @@ export async function collectScanUsage(
         return unavailable(noBreakdown, warnings, accountRateLimits);
       addTokens(tokens, role);
     }
+    for (const group of modelGroups.values())
+      for (const [model, count] of group) addModelTokens(models, model, count);
   } catch (error) {
     // Individually safe counters can overflow when combined across threads.
     if (!(error instanceof UsageError)) throw error;
@@ -239,6 +263,11 @@ export async function collectScanUsage(
     updated > ended
   )
     ended = updated;
+  const byModel = Array.from(models, ([model, count]) => ({ model, ...count }));
+  // Live budget checks distinguish measured writes from legacy estimates.
+  if (request.live)
+    for (const count of [tokens, ...byModel])
+      count.cacheWriteInputTokensReported ??= true;
   return {
     coverage: warnings.size || missingThreadCount ? "partial" : "complete",
     source: usedReceipt ? "codex_runtime" : "codex_rollout",
@@ -246,6 +275,7 @@ export async function collectScanUsage(
     threadCount: measured.size,
     coverageScope: [...scope].sort(compareCodePoints),
     byRole,
+    ...(byModel.length ? { byModel } : {}),
     window: { startedAt: isoformat(started), endedAt: isoformat(ended) },
     observedAt: isoformat(observed),
     accountRateLimits,
@@ -286,14 +316,11 @@ export async function readScanUsage(
     throw new Error(
       "read-scan-usage requires a scanId, threadId and optional validationThreadId.",
     );
-  const usage = await collectScanUsage(
+  return collectScanUsage(
     db,
     state,
-    request.data,
+    { ...request.data, live: true },
     process.env,
     BigInt(Date.now()) * 1000n,
   );
-  if ("cacheWriteInputTokens" in usage)
-    usage.cacheWriteInputTokensReported ??= true;
-  return usage;
 }

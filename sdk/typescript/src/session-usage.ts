@@ -6,10 +6,12 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { asRecord, isRecord } from "./record.js";
 import {
+  addModelTokenUsage,
   addTokenUsage,
   subtractTokenUsage,
   tokenUsage,
   type ScanTokenUsage,
+  type ModelTokenUsage,
 } from "./cost-model.js";
 import {
   isSessionToolCall,
@@ -122,6 +124,8 @@ export class SessionUsage {
   accountRateLimits: Map<string, ScanAccountRateLimit> | null;
   responseUsage: ScanTokenUsage | null | undefined;
   responseIds = new Set<string>();
+  /** Response receipts grouped by the model that produced them. */
+  models: ModelTokenUsage = new Map();
   eventPosition = 0;
   events?: SessionObservation<Record<string, unknown>>[];
   calls = new Map<string, SessionActivity>();
@@ -217,6 +221,9 @@ export function readSessionEvent(
     if (usage === null) return;
     session.responseIds.add(responseId);
     session.responseUsage = addTokenUsage(session.responseUsage, usage);
+    const model = payload["model"];
+    if (typeof model === "string" && model)
+      addModelTokenUsage(session.models, model, usage);
     // Native thread totals include compaction and any earlier turns. They are
     // scoped to thread_id, unlike inherited legacy token_count snapshots.
     const total = tokenUsage(payload["thread_token_usage"]);
