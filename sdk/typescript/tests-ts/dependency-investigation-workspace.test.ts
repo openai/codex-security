@@ -8,11 +8,59 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalJson } from "../src/record.js";
 import { DependencyAttemptStore } from "../src/validation/attempt-store.js";
-import { toolRegistry } from "../src/validation/investigation-session.js";
+import {
+  openInvestigationGraph,
+  toolRegistry,
+} from "../src/validation/investigation-session.js";
 import { createInvestigationWorkspace } from "../src/validation/investigation-workspace.js";
 import { git } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
+
+const bundledSearch =
+  "the investigation graph can search with only bundled ripgrep";
+test(bundledSearch, async () => {
+  if (runTestInSubprocess(import.meta.filename, bundledSearch)) return;
+  await using tmp = await scopedTemporaryDirectory("trace-tools-");
+  const repository = tmp.path;
+  await mkdir(join(repository, "app"));
+  await mkdir(join(repository, "requirements"));
+  await writeFile(join(repository, "app/package.json"), '{"name":"codec"}');
+  await writeFile(join(repository, "requirements/base.txt"), "codec==1");
+  await writeFile(join(repository, "build.yml"), "project: app");
+  // The SDK must use its own installation, even with a custom Codex launcher.
+  process.env["CODEX_CLI_PATH"] = join(repository, "bin", "codex");
+  process.env["PATH"] = "";
+  const graph = await openInvestigationGraph(
+    { repository, revision: "HEAD" },
+    false,
+    { productionDiscovery: false },
+  );
+  try {
+    // A zero-hop directory lookup defers the package.json analyzer.
+    const result = await graph.call("trace-code", {
+      package: "codec",
+      max_hops: 0,
+      time_budget_ms: 10000,
+    });
+    expect(result).toMatchObject({
+      coverage: { limits: ["hop limit"], partial: [] },
+      textMatches: expect.arrayContaining([
+        expect.objectContaining({ source: "requirements/base.txt" }),
+        expect.objectContaining({ source: "app/package.json" }),
+      ]),
+    });
+    expect(
+      await graph.call("resolve-services", { project: "app" }),
+    ).toMatchObject({
+      complete: true,
+      references: [{ path: "build.yml", line: 1 }],
+    });
+    expect(process.env["PATH"]).toBe("");
+  } finally {
+    await graph.close();
+  }
+});
 
 test("tools must advertise object inputs and retain their full schema", () => {
   const tool = { name: "example", description: "", run() {} };

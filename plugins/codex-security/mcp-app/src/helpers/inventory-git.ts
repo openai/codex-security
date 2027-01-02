@@ -1340,9 +1340,13 @@ function matchesDirectory(root: string, parts: string[], scope: string[]) {
 // and Greek varia to ASCII. Verify these wider matches in the worktree.
 const unicodeAliases = /[kK;`]+/gu;
 function componentGlob(part: string) {
-  return /^[\x00-\x7f]+$/u.test(part)
-    ? part.replace(/[\\*?\[]/gu, "\\$&").replace(unicodeAliases, "*")
-    : "*";
+  if (!/^[\x00-\x7f]+$/u.test(part)) return "*";
+  // Git for Windows treats a backslash as a path separator before glob
+  // matching. Use a character class to match a literal opening bracket.
+  return part
+    .replace(/[\\*?]/gu, "\\$&")
+    .replaceAll("[", "[[]")
+    .replace(unicodeAliases, "*");
 }
 
 export function gitlinkQuery(
@@ -1350,6 +1354,7 @@ export function gitlinkQuery(
   pathspec: string,
   ignoreCase: () => Buffer,
   descendants = false,
+  ...options: string[]
 ) {
   // Include enclosing gitlinks as well as descendants. A literal listing of
   // the selected directory can miss either after a case-only rename.
@@ -1375,6 +1380,7 @@ export function gitlinkQuery(
     "--no-literal-pathspecs",
     "ls-files",
     "--stage",
+    ...options,
     "-z",
     "--",
     ...paths,

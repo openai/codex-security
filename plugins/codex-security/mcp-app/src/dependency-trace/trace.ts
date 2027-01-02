@@ -3,6 +3,8 @@ import { createTraceCache } from "./cache.ts";
 import { scopeSummary } from "./rule-config.ts";
 import { localProvider, sourceFileScopes } from "./provider.ts";
 import type {
+  Discovery,
+  DiscoverText,
   ScopeResult,
   TraceProvider,
   TraceRequest,
@@ -41,13 +43,18 @@ function scopeKey(scope: TraceScope) {
   ]);
 }
 
-type Lookup = (scope: TraceScope, signal: AbortSignal) => Promise<ScopeResult>;
+type Lookup = (
+  scope: TraceScope,
+  signal: AbortSignal,
+  discovery: Discovery,
+) => Promise<ScopeResult>;
 
 export async function processTrace(
   request: TraceRequest,
   lookup: Lookup,
   concurrency: number,
   signal?: AbortSignal,
+  active = new Set<Promise<void>>(),
 ): Promise<TraceResult> {
   signal?.throwIfAborted();
   const controller = new AbortController();
@@ -65,6 +72,7 @@ export async function processTrace(
   };
   const scheduled = new Map<string, Scheduled>();
   const pending = new Set<Scheduled>();
+  const deferred = new Map<Scheduled, DiscoverText>();
   const frontier = new Map<string, TraceScope>();
   const limits = new Set<string>();
 
@@ -99,10 +107,56 @@ export async function processTrace(
     for (const child of children) schedule(child, discovery ? hops : hops + 1);
   }
 
-  const running = new Map<
-    Scheduled,
-    Promise<{ entry: Scheduled; result: ScopeResult }>
-  >();
+  const running = new Set<Promise<void>>();
+  async function run(entry: Scheduled, finish?: DiscoverText) {
+    const { node } = entry;
+    try {
+      if (finish) {
+        const status = await finish();
+        if (!stopped.aborted) {
+          node.complete = status.complete;
+          node.reason = status.reason;
+        }
+      } else {
+        const discovery: Discovery = { hits: node };
+        const result = await lookup(node.scope, stopped, discovery);
+        if (stopped.aborted) return;
+        node.complete = result.complete && !discovery.finish;
+        node.reason = result.reason;
+        node.evidence = result.evidence;
+        if (result.ruleExecution) node.ruleExecution = result.ruleExecution;
+        if (result.textMatches) node.textMatches = result.textMatches;
+        if (result.omissions) node.omissions = result.omissions;
+        entry.children = result.next;
+        expand(entry);
+        if (discovery.finish) deferred.set(entry, discovery.finish);
+      }
+    } catch (error) {
+      if (!stopped.aborted) {
+        node.complete = false;
+        node.reason = error instanceof Error ? error.message : String(error);
+      }
+    }
+  }
+
+  // Register a waiting lookup before another trace can reclaim its slot
+  // for supplemental work. Both phases share the same session limit.
+  async function acquire(entry: Scheduled, finish?: DiscoverText) {
+    while (active.size >= concurrency) {
+      if (stopped.aborted) return;
+      await Promise.race(active);
+    }
+    if (stopped.aborted) return;
+    const task = run(entry, finish).finally(() => active.delete(task));
+    active.add(task);
+    return task;
+  }
+
+  function start(entry: Scheduled, finish?: DiscoverText) {
+    const task = acquire(entry, finish).finally(() => running.delete(task));
+    running.add(task);
+  }
+
   try {
     const base = { package: request.package, version: request.version };
     const operation = {
@@ -131,39 +185,23 @@ export async function processTrace(
       request.files ?? [],
     ))
       schedule(scope, 0);
-    while (!stopped.aborted && (pending.size || running.size)) {
+    while (
+      !stopped.aborted &&
+      (pending.size || running.size || deferred.size)
+    ) {
+      // Structural work has priority. A busy worker must not prevent another
+      // worker from reporting text hits for a completed directory lookup.
       for (const entry of pending) {
         if (running.size >= concurrency) break;
         pending.delete(entry);
-        const task = lookup(entry.node.scope, stopped).catch(
-          (error: unknown): ScopeResult => ({
-            evidence: [],
-            next: [],
-            complete: false,
-            reason: error instanceof Error ? error.message : String(error),
-          }),
-        );
-        running.set(
-          entry,
-          task.then((result) => ({ entry, result })),
-        );
+        start(entry);
       }
-      const done = await Promise.race([
-        interrupted.promise,
-        ...running.values(),
-      ]);
-      if (!done || stopped.aborted) break;
-      const { entry, result } = done;
-      running.delete(entry);
-      const { node } = entry;
-      node.complete = result.complete;
-      node.reason = result.reason;
-      node.evidence = result.evidence;
-      if (result.ruleExecution) node.ruleExecution = result.ruleExecution;
-      if (result.textMatches?.length) node.textMatches = result.textMatches;
-      if (result.omissions?.length) node.omissions = result.omissions;
-      entry.children = result.next;
-      expand(entry);
+      for (const [entry, finish] of deferred) {
+        if (running.size >= concurrency) break;
+        deferred.delete(entry);
+        start(entry, finish);
+      }
+      await Promise.race([interrupted.promise, ...running]);
     }
     signal?.throwIfAborted();
     if (request.source_terms) {
@@ -201,11 +239,11 @@ export function createDependencyTracer(
   provider: TraceProvider = localProvider(root),
   concurrency = traceConcurrency(),
 ) {
-  const running = new Set<Promise<ScopeResult>>();
+  const active = new Set<Promise<void>>();
   const cache = createTraceCache();
   const lifetime = new AbortController();
 
-  async function lookup(scope: TraceScope, signal: AbortSignal) {
+  const lookup: Lookup = async (scope, signal, discovery) => {
     signal.throwIfAborted();
     const fingerprint = () =>
       provider.fingerprint?.(scope, signal).catch(() => undefined);
@@ -217,7 +255,7 @@ export function createDependencyTracer(
       if (cached) return cached;
     }
     signal.throwIfAborted();
-    const result = await provider.run(scope, signal);
+    const result = await provider.run(scope, signal, discovery);
     if (result.complete && result.fingerprint) {
       signal.throwIfAborted();
       if (result.fingerprint !== (await fingerprint())) {
@@ -230,33 +268,18 @@ export function createDependencyTracer(
       if (!signal.aborted) cache.store(key(result.fingerprint), result);
     }
     return result;
-  }
-
-  async function acquireAndRun(scope: TraceScope, signal: AbortSignal) {
-    while (running.size >= concurrency) {
-      signal.throwIfAborted();
-      await Promise.race(running).catch(() => {});
-    }
-    signal.throwIfAborted();
-    const task = lookup(scope, signal);
-    running.add(task);
-    try {
-      return await task;
-    } finally {
-      running.delete(task);
-    }
-  }
+  };
 
   return {
     trace(request: TraceRequest, signal?: AbortSignal) {
       const stop = signal
         ? AbortSignal.any([lifetime.signal, signal])
         : lifetime.signal;
-      return processTrace(request, acquireAndRun, concurrency, stop);
+      return processTrace(request, lookup, concurrency, stop, active);
     },
     async close() {
       lifetime.abort();
-      await Promise.allSettled(running);
+      await Promise.allSettled(active);
       cache.clear();
       provider.close?.();
     },

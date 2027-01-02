@@ -466,6 +466,7 @@ test("discovery distinguishes text leads from files with structural analyzers", 
   const root = await testDirectories(t).create("trace-discovery-");
   const recipe = "FROM debian:stable\nRUN apt-get install -y ffmpeg\n";
   const containers = {
+    ".ci.Dockerfile": recipe,
     Dockerfile: recipe,
     "ci.Containerfile": recipe,
     "deploy/Containerfile.ci": recipe,
@@ -473,8 +474,10 @@ test("discovery distinguishes text leads from files with structural analyzers", 
     "prod.Dockerfile": recipe,
   };
   const manifests = [
+    ".github/requirements/lint.txt",
     "dart/pubspec.lock",
     "dart/pubspec.yaml",
+    "dotnet/.tools.csproj",
     "dotnet/App.csproj",
     "dotnet/Directory.Build.props",
     "dotnet/Directory.Packages.props",
@@ -487,8 +490,12 @@ test("discovery distinguishes text leads from files with structural analyzers", 
     "gradle/libs.versions.toml",
     "php/composer.json",
     "php/composer.lock",
+    "python/.requirements.txt",
+    "python/dev-requirements.txt",
     "python/pdm.lock",
     "python/pylock.toml",
+    "python/requirements/base.txt",
+    "python/requirements/extras/video.txt",
     "ruby/example.gemspec",
     "swift/Package.resolved",
     "swift/Package.swift",
@@ -498,6 +505,8 @@ test("discovery distinguishes text leads from files with structural analyzers", 
     ...Object.fromEntries(manifests.map((file) => [file, '"ffmpeg"\n'])),
     "dotnet/App.csproj.user": "ffmpeg\n",
     "docs/guide.md": "image_lib decode ffmpeg\n",
+    "docs/notes.txt": "image_lib ffmpeg\n",
+    "python/requirements/README.md": "ffmpeg\n",
     "batch/consumer.js": "decoder.decode(input);\n",
     "preview/consumer.js": "decoder.decode(input);\n",
     "batch/package.json": '{"dependencies":{"image_lib":"1"}}\n',
@@ -551,19 +560,31 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
 
   await writeSources(root, {
     ".gitignore": "vendor/\n",
+    "vendor/.ci.Dockerfile": "before",
+    "vendor/.requirements.txt": "before",
+    "vendor/Requirements.txt": "before",
     "vendor/lib.py": "before",
     "vendor/package.json": "before",
+    "vendor/requirements/base.txt": "before",
     "vendor/old/untrusted.py": "before",
+    "vendor/old/requirements.txt": "before",
   });
   fixtureGit(root, ["add", "-f", "vendor"]);
   await writeSources(root, {
+    "vendor/.ci.Dockerfile": "image_lib",
+    "vendor/.requirements.txt": "image_lib",
+    "vendor/Requirements.txt": "image_lib",
     "vendor/lib.py": "image_lib",
     "vendor/package.json": "image_lib",
+    "vendor/requirements/base.txt": "image_lib",
+    "vendor/requirements/untracked.txt": "image_lib",
+    "vendor/dev-requirements.txt": "image_lib",
     "vendor/ignored.py": "image_lib",
     "vendor/catalog-info.yaml": "kind: Component\n",
     "new.txt": "image_lib",
   });
   await writeFile(join(external, "untrusted.py"), "image_lib");
+  await writeFile(join(external, "requirements.txt"), "image_lib");
   await rm(join(root, "vendor", "old"), { force: true, recursive: true });
   await symlink(
     external,
@@ -577,10 +598,18 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
       signal,
     );
     assert.equal(result.complete, true, result.reason ?? "incomplete");
-    const manifest = "vendor/package.json";
+    const manifests = [
+      "vendor/.ci.Dockerfile",
+      "vendor/.requirements.txt",
+      ...(["darwin", "win32"].includes(process.platform)
+        ? ["vendor/Requirements.txt"]
+        : []),
+      "vendor/package.json",
+      "vendor/requirements/base.txt",
+    ];
     assert.deepEqual(
       result.textMatches?.map(({ source }) => source).sort(),
-      kind === "search" ? ["vendor/lib.py", manifest] : [manifest],
+      kind === "search" ? ["vendor/lib.py", ...manifests].sort() : manifests,
     );
     return result.next.map(({ kind, path }) => [kind, path]).sort();
   };
@@ -620,16 +649,30 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
   if (process.platform !== "darwin")
     for (const dir of [root, join(root, "vendor")])
       await writeFile(rawPath(dir, invalidName), "image_lib");
-  const result = await localProvider(root).run(
-    { kind: "search", package: "image_lib", path: "." },
-    signal,
-  );
+  const provider = localProvider(root);
+  const request = { kind: "search", package: "image_lib", path: "." } as const;
+  const result = await provider.run(request, signal);
   assert.deepEqual(result.textMatches?.map(({ source }) => source).sort(), [
     "vendor/keep.js",
     "visible.js",
   ]);
   assert.equal(result.complete, false);
   assert.match(result.reason ?? "", /UTF-8/u);
+
+  // The replacement is now visible. Its hit must not mask the invalid
+  // index entry even when that entry is absent from the worktree.
+  if (process.platform !== "darwin")
+    for (const dir of [root, join(root, "vendor")])
+      await rm(rawPath(dir, invalidName));
+  await writeFile(join(root, ".gitignore"), "vendor/*\n!vendor/\uFFFD.js\n");
+  const visible = await provider.run(request, signal);
+  assert.deepEqual(visible.textMatches?.map(({ source }) => source).sort(), [
+    "vendor/keep.js",
+    "vendor/\uFFFD.js",
+    "visible.js",
+  ]);
+  assert.equal(visible.complete, false);
+  assert.match(visible.reason ?? "", /UTF-8/u);
 });
 
 test("scoped traces return a nearby declared Backstage component and system", async (t) => {
