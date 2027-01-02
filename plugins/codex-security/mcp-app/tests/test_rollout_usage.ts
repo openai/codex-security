@@ -227,12 +227,17 @@ test("rollout ownership, response receipts and late legacy classifications match
   const next = { ...usage(140, 29, 5), output_tokens: 8, total_tokens: 148 };
   const pairedReceipt = receipt(later, { usage: first });
   const prefix = [pairedReceipt, counter(paired)];
-  for (const events of [prefix, prefix.toReversed()]) {
+  for (const events of [
+    [...prefix, tail(later), tail(later)],
+    [...prefix.toReversed(), tail(later)],
+    [pairedReceipt, tail(later), counter(paired)],
+    [...prefix, tail(later), counter(paired)],
+  ]) {
     await check(
       [
         fork,
         counter(inherited),
-        ...turn(later, [...events, tail(later), tail(later)]),
+        ...turn(later, events),
         ...turn("next", [counter(next)]),
       ],
       tokens(40, 6, 46, 9, 5),
@@ -292,6 +297,16 @@ test("rollout ownership, response receipts and late legacy classifications match
       { parentThreadId: "parent" },
     );
   }
+
+  // A late confirmation of a billed turn must not displace the next one.
+  await check(
+    [
+      meta,
+      ...turn("one", [counter(first)]),
+      ...turn("two", [counter(second), receipt("one", { usage: first })]),
+    ],
+    tokens(40, 4, 44, 8, 7),
+  );
 
   // The same counter can accompany a known response replay on restart.
   const original = receipt("one", { usage: first });
