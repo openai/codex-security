@@ -154,17 +154,20 @@ test("keeps Continuum artifacts and the source ID in a capture or its normalized
 });
 
 test("normalizes tracker IDs and blank fields only in the report", async () => {
+  const score = wireJson.rawJSON("6.9000000000000001");
   const rows = [
     { id: 1, title: "Weak generator", description: null },
     { id: null, title: " ", summary: "", description: "Unescaped input" },
     { occurrenceId: "", findingId: 0, id: 2, title: null, summary: "Caller" },
     { id: " 01 ", title: " Padded " },
+    { id: "local", title: "Score", source_finding_id: "ref", evidence: score },
   ];
   expect(await checkFindings(rows, rows)).toMatchObject([
     { id: "1", title: "Weak generator" },
     { id: "finding-2", title: "Unescaped input" },
     { id: "0", title: "Caller" },
     { id: "01", title: "Padded" },
+    { id: "local", title: "Score" },
   ]);
 });
 
@@ -175,6 +178,10 @@ test("rejects malformed fields, unsafe IDs and duplicate IDs before investigatio
     [{ ...row(), summary: {} }, "Invalid finding"],
     [row(2 ** 53), "safe integer"],
     [row(wireJson.rawJSON("9007199254740990.75")), "safe integer"],
+    [
+      { ...importedAlert(), number: wireJson.rawJSON("12.0000000000000001") },
+      "Invalid GitHub alert",
+    ],
     [[row(1), row("1")], "Duplicate finding ID: 1"],
     [[row(), row("finding-1")], "Duplicate finding ID: finding-1"],
   ] as const) {

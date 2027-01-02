@@ -32,9 +32,10 @@ import {
 
 const optionalText = z.string().trim().nullish();
 const idField = optionalText.or(z.int().transform(String));
-const idFields = { occurrenceId: idField, findingId: idField, id: idField };
 const finding = z.object({
-  ...idFields,
+  occurrenceId: idField,
+  findingId: idField,
+  id: idField,
   title: optionalText,
   summary: optionalText,
   description: optionalText,
@@ -48,10 +49,9 @@ function findingRows({ contents, json }: FindingInput): unknown[] {
   try {
     document = JSON.parse(
       contents.replace(/^\uFEFF/u, ""),
-      // Keep a rounded fraction as raw JSON so it can't pass as an integer ID.
-      (key, value: unknown, context?: { source?: string }) =>
+      // Keep the original digits in evidence and let each reader validate IDs.
+      (_key, value: unknown, context?: { source?: string }) =>
         typeof value === "number" &&
-        (key === "source_finding_id" || Object.hasOwn(idFields, key)) &&
         context?.source &&
         canonicalNumber(context.source) !== String(value)
           ? wireJson.rawJSON(context.source)
@@ -71,13 +71,19 @@ function findingRows({ contents, json }: FindingInput): unknown[] {
   return document["findings"];
 }
 
+// A raw number is a JavaScript object, but cannot be a scanner envelope.
+function evidenceObject(value: unknown) {
+  return wireJson.isRawJSON(value) ? undefined : asRecord(value);
+}
+
 function readFindings(inputs: FindingInput[]) {
   const ids = new Set<string>();
   return inputs.flatMap(findingRows).map((row, index) => {
     // Extract report metadata while keeping the original evidence for the model.
-    const record = asRecord(row);
-    const retained = asRecord(record?.["source_data"]);
-    const native = asRecord((retained ?? record)?.["finding"]);
+    const record = evidenceObject(row);
+    const evidence = evidenceObject(record?.["evidence"]);
+    const retained = evidenceObject(record?.["source_data"]);
+    const native = evidenceObject((retained ?? record)?.["finding"]);
     let fields = row;
     if (record?.["source"] === "github-code-scanning") {
       const { findings, excluded } = normalizeGitHubRecords(
@@ -91,11 +97,8 @@ function readFindings(inputs: FindingInput[]) {
           `Invalid GitHub alert at index ${index}: ${excluded[0]!.reason}`,
         );
       fields = { id: alert.source_finding_id, title: alert.evidence.title };
-    } else if (
-      isRecord(record?.["evidence"]) &&
-      "source_finding_id" in record
-    ) {
-      fields = { ...record["evidence"], id: record["source_finding_id"] };
+    } else if (record && evidence && "source_finding_id" in record) {
+      fields = { ...evidence, id: record["source_finding_id"] };
     } else if (native?.["findingArn"]) {
       // Continuum wraps selected findings with artifacts and retains the
       // original finding under source_data in normalized evidence.
