@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { CodexSecurityError } from "../errors.js";
+import { pythonVersionKey } from "./python-version.js";
 
 export const cveIdSchema = z.string().regex(/^CVE-\d{4}-\d{4,}$/u);
 
@@ -75,8 +76,9 @@ export function packageKey({ ecosystem, name }: DependencyPackage) {
 }
 
 export function releaseKey(pin: PackagePin) {
-  const version =
-    pin.ecosystem === "npm" ? pin.version.replace(/^v/u, "") : pin.version;
+  let version = pin.version;
+  if (pin.ecosystem === "npm") version = version.replace(/^v/u, "");
+  if (pin.ecosystem === "PyPI") version = pythonVersionKey(version) ?? version;
   return JSON.stringify([packageKey(pin), version]);
 }
 

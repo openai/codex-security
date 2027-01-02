@@ -5,7 +5,6 @@ import {
   packageKey,
   releaseKey,
   type InstalledPackage,
-  type PackagePin,
 } from "./validation/package.js";
 import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
@@ -18,7 +17,6 @@ import {
 import { parseProject, projectDependencies } from "./maven-project.js";
 import { withRegularInputFile } from "./prompt-files.js";
 import { isWithin } from "./trusted-executable.js";
-import { pythonVersionKey } from "./validation/python-version.js";
 
 export const mavenArchive = /\.(?:jar|war|ear|hpi|jpi)$/iu;
 
@@ -224,7 +222,7 @@ export async function installedPackages({
           }
           if (parse !== uvPackages) return parse(text);
           return uvPackages(text, (pin, host) =>
-            skipped.push({ key: uvKey(pin), path, host }),
+            skipped.push({ key: releaseKey(pin), path, host }),
           );
         } catch (error) {
           // Strict inventory can reject a valid file with unresolved releases.
@@ -311,7 +309,7 @@ export async function installedPackages({
   if (skipped.length) {
     const message = uvCoverageWarning(
       files,
-      packages,
+      releases,
       skipped.filter(({ path }) => !malformed.has(path)),
     );
     if (message) incomplete(message);
@@ -322,13 +320,9 @@ export async function installedPackages({
 
 type SkippedUvRelease = { key: string; path: string; host: string };
 
-function uvKey(pin: PackagePin) {
-  return packageKey(pin) + "@" + pythonVersionKey(pin.version);
-}
-
 function uvCoverageWarning(
   files: MetadataFile[],
-  packages: InstalledPackage[],
+  releases: ReadonlyMap<string, InstalledPackage>,
   skipped: SkippedUvRelease[],
 ) {
   // Every uv.lock bounds its own project, even if it lists no private releases.
@@ -336,10 +330,9 @@ function uvCoverageWarning(
   for (const file of files)
     if (file.parse === uvPackages)
       projects.set(posix.dirname(file.path), new Set());
-  for (const pin of packages) {
-    if (pin.ecosystem !== "PyPI" || !pin.locations.length) continue;
-    const key = uvKey(pin);
-    for (const location of pin.locations) {
+  for (const [key, { ecosystem, locations }] of releases) {
+    if (ecosystem !== "PyPI") continue;
+    for (const location of locations) {
       let dir = posix.dirname(location);
       while (dir !== "." && !projects.has(dir)) dir = posix.dirname(dir);
       projects.get(dir)?.add(key);

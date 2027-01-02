@@ -60,8 +60,10 @@ cs scan . --include-dependencies --dependency-source ../.venv
 ```
 
 Repeat `--dependency-source` for additional directories. Access is read-only.
-Only exact versions matched from the checkout’s lockfiles qualify. Codex
-Security never installs or downloads packages.
+Only exact versions matched from the checkout’s lockfiles qualify. For Python,
+`1.0` and `1.0.0` identify the same release. A local build such as
+`1.0+vendor` needs its own matching pin. Codex Security never installs or
+downloads packages.
 
 ## Check coverage
 
