@@ -125,17 +125,22 @@ test.each([
   expect(run).not.toHaveBeenCalled();
 });
 
+test("checks exact JSON numbers before deriving evidence IDs", () => {
+  for (const token of ["1e-700", "1.0000000000000001", "9007199254740993"])
+    expect(() => parseSecurityEventInputText(`{"cost":${token}}`)).toThrow(
+      /precision|safe range/,
+    );
+  expect(parseSecurityEventInputText('{"cost":1.2500e+0}')).toEqual({
+    cost: 1.25,
+  });
+});
+
 test("rejects fields that would disappear or collide before assigning citation IDs", () => {
   const fields = JSON.parse('{"__proto__":{"admin":true}}');
   for (const input of [
     { ...trail.Records[0], requestParameters: fields },
     { ...ocsf, unmapped: [fields] },
-    parseSecurityEventInputText(
-      JSON.stringify({ ...ocsf, unmapped: { sequence: "N" } }).replace(
-        '"N"',
-        "9007199254740993",
-      ),
-    ),
+    { ...ocsf, unmapped: { sequence: Number.MAX_SAFE_INTEGER + 1 } },
   ]) {
     expect(securityEventInputSchema.safeParse(input).success).toBe(false);
     expect(() => parseSecurityEventBatch(input)).toThrow(

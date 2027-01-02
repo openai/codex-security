@@ -3260,10 +3260,10 @@ CloudTrail citations use `eventID`. OCSF uses `metadata.uid` or a hash of recurs
 key-sorted JSON when the UID is absent. Legacy custom events inside a group use `id`.
 
 For JSON input, send one value per invocation with no duplicate keys.
-A record matching both CloudTrail
-and OCSF is ambiguous. The reviewer rejects such records, JSON properties named
-`__proto__`, and integers outside JavaScript's safe range to prevent evidence
-loss. Encode large identifiers as strings.
+The CLI rejects numbers that would change value when reserialized. Encode
+precision-sensitive values as strings. Both the SDK and CLI reject records
+matching both CloudTrail and OCSF, properties named `__proto__`, and integers
+outside JavaScript's safe range.
 
 By default each nonempty group gets one read-only Codex review. With `--screen-with-decisions`, the command sends that group's evidence and service context to the OpenAI Decisions API using `OPENAI_API_KEY`. This is an additional API call even when full reviews use a different Codex provider. The v1 screen uses `gpt-6-luna` and skips Codex only for a `routine` choice whose confidence meets or exceeds the cutoff. Set `--decisions-cutoff` to a number from 0 to 1 (default 0.95). Setting the cutoff alone leaves screening off. Uncertain or suspicious activity goes to Codex with the same evidence. Empty groups make no model calls.
 
