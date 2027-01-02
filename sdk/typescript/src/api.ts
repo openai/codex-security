@@ -4741,6 +4741,8 @@ export class CodexSecurity {
         savedLimitUnverified &&
         snapshot?.cost === null &&
         !warnings?.includes("codex_state_unavailable") &&
+        !warnings?.includes("scan_root_unavailable") &&
+        !warnings?.includes("scan_thread_unavailable") &&
         !warnings?.includes("rollout_unavailable");
       if (
         activeScan !== null &&
