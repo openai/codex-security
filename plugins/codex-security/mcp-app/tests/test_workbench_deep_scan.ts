@@ -69,6 +69,43 @@ async function fixture(t: TestContext) {
 }
 
 test(
+  "a legacy Git scan without a resume digest stops at a subscription limit",
+  linux,
+  async (t) => {
+    const { db, cmd, read } = await fixture(t);
+    db.prepare(
+      "UPDATE scans SET target_revision=?, source_scopes_json=json_remove(source_scopes_json, '$.resumeDigest')",
+    ).run("a".repeat(40));
+    await cmd("fail-deep-scan", {
+      message: "You’ve hit your usage limit.",
+      deepStatus: "interrupted",
+    });
+    const saved = await read();
+    assert.equal(saved.status, "failed");
+    assert.ok(!saved.resumeAvailable);
+  },
+);
+
+test(
+  "a worker refusal takes precedence over a concurrent subscription stop",
+  linux,
+  async (t) => {
+    const { worker, cmd, read } = await fixture(t);
+    const denied = await worker("denied");
+    const errorMessage = "Request blocked by cyberPolicy.";
+    await denied.update("failed", { errorMessage, terminalFailure: true });
+    await cmd("fail-deep-scan", {
+      message: "You’ve hit your usage limit.",
+      deepStatus: "interrupted",
+    });
+    const saved = await read();
+    assert.equal(saved.status, "failed");
+    assert.equal(saved.error, errorMessage);
+    assert.ok(!saved.resumeAvailable);
+  },
+);
+
+test(
   "only the current valid heartbeat extends a coordinator lease",
   linux,
   async (t) => {

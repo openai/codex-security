@@ -130,14 +130,14 @@ export const commands = {
   ...scanStarts,
   "begin-deep-scan": longCommand(
     "thread-id",
-    "model-thread-id scan-id target-path scope user-context user-context-stdin scan-root claim-token model reasoning-effort service-tier available-parallelism deep-scan-project-json project-config-path confirmed-concurrent-scan-id join-only workflow-version",
+    "model-thread-id scan-id resume-generation target-path scope user-context user-context-stdin scan-root claim-token model reasoning-effort service-tier available-parallelism deep-scan-project-json project-config-path confirmed-concurrent-scan-id join-only workflow-version",
     { exclusive: [["scan-id target-path", true], userContext] },
   ),
   "get-deep-scan": longCommand("scan-id thread-id"),
   "acknowledge-deep-scan-result": command("scan-id"),
-  "claim-deep-scan-coordinator": command(
+  "claim-deep-scan-coordinator": longCommand(
     "scan-id thread-id",
-    "claim-token coordinator-generation",
+    "claim-token coordinator-generation resume-generation model reasoning-effort",
   ),
   "upsert-deep-scan-worker": longCommand(
     "scan-id worker-id kind status prompt-path artifact-dir",

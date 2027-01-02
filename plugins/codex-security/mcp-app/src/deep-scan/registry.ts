@@ -2,7 +2,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { DeepScanCoordinator } from "./coordinator.js";
 import type { CoordinatorOptions } from "./coordinator.js";
 import { isTransientPersistenceError } from "./store.js";
-import type { DeepScanCoordinatorClaim, DeepScanRunState } from "./types.js";
+import type {
+  DeepScanCoordinatorLeaseInput,
+  DeepScanCoordinatorClaim,
+  DeepScanRunState,
+} from "./types.js";
 
 const COORDINATOR_LEASE_MS = 30_000;
 const COORDINATOR_POLL_MS = 1_000;
@@ -138,7 +142,9 @@ export class DeepScanRemoteCoordinator {
 }
 
 export async function startOrJoinDeepScanCoordinator(
-  input: ConstructorParameters<typeof DeepScanRemoteCoordinator>[0],
+  input: ConstructorParameters<typeof DeepScanRemoteCoordinator>[0] & {
+    settings?: Pick<DeepScanCoordinatorLeaseInput, "model" | "reasoningEffort">;
+  },
 ): Promise<{
   coordinator: DeepScanCoordinator | DeepScanRemoteCoordinator;
   joined: boolean;
@@ -153,6 +159,10 @@ export async function startOrJoinDeepScanCoordinator(
   }
   const claim = await input.options.store.claimCoordinator({
     scanId: input.run.scanId,
+    ...(input.run.resumeAvailable && {
+      resumeGeneration: input.run.coordinatorGeneration,
+      ...input.settings,
+    }),
     threadId,
     handoffClaimToken: input.options.handoffClaimToken,
   });

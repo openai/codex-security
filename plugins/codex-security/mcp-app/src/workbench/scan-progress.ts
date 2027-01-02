@@ -87,11 +87,12 @@ SELECT coalesce(run.updated_at, '') AS review_updated_at,
                WHEN ${observedPhase} IS NOT NULL
                    THEN json_object('lastObservedPhase', json(${observedPhase}))
                WHEN run.scan_id IS NULL THEN '{}' ELSE (
-               SELECT json_object('independentReviews', json_object(
+               SELECT json_object('resumeGeneration', CASE WHEN scans.status='running' AND run.status='interrupted'
+                   THEN run.coordinator_generation END, 'independentReviews', json_object(
                    'active', active,
                    'completed', run.completion_sequence,
                    'maximum', run.max_discovery_runs,
-                   'consolidating', json(CASE WHEN scans.status = 'running' AND (
+                   'consolidating', json(CASE WHEN scans.status = 'running' AND run.status <> 'interrupted' AND (
                        run.phase IN ('reducing', 'terminal') OR (active = 0 AND buffered > 0)
                    ) THEN 'true' ELSE 'false' END)
                ))
@@ -217,6 +218,8 @@ function authorize(
         "SELECT coordinator_generation,status FROM deep_scan_runs WHERE scan_id=?",
       )
       .get(args.scanId);
+    if (coordinator?.status === "interrupted")
+      throw new Error("A paused Deep Scan cannot update progress.");
     if (
       coordinator &&
       (coordinator.status === "running" ||

@@ -95,7 +95,9 @@ export function scanThreads(
     SELECT ${textColumn("s.continuation_thread_id")} AS continuation,
       ${textColumn("s.deep_scan_owner_thread_id")} AS owner,
       ${textColumn("w.thread_id")} AS workspace,
-      s.mode, s.recipe_json IS NOT NULL AS dedicated
+      s.mode, s.recipe_json IS NOT NULL AS dedicated,
+      CASE WHEN s.mode='deep' AND json_valid(s.source_scopes_json)
+        THEN json_extract(s.source_scopes_json, '$.quotaPausedAt') END AS paused
     FROM scans s LEFT JOIN workspaces w ON w.id=s.workspace_id WHERE s.id=?
   `,
     )
@@ -115,7 +117,9 @@ export function scanThreads(
           .all(scanId)
           .map((row) => read(row.thread, "worker_thread_unavailable"))
       : [];
-  return { owners, workers, dedicated: !!scan.dedicated };
+  const quotaPausedAt =
+    typeof scan.paused === "string" ? scan.paused : undefined;
+  return { owners, workers, dedicated: !!scan.dedicated, quotaPausedAt };
 }
 
 export function threads(ids: (string | null)[]) {
@@ -153,7 +157,10 @@ export function saveScanSessions(
 }
 
 export function scanThreadFields(database: DatabaseSync, scanId: string) {
-  const { owners, workers, dedicated } = scanThreads(database, scanId);
+  const { owners, workers, dedicated, quotaPausedAt } = scanThreads(
+    database,
+    scanId,
+  );
   const row = database
     .prepare(
       `
@@ -203,6 +210,7 @@ export function scanThreadFields(database: DatabaseSync, scanId: string) {
   }
   return {
     threadIds,
+    ...(quotaPausedAt && { quotaPausedAt }),
     rolloutSessions: Array.from(links, ([threadId, parentThreadId]) => ({
       threadId,
       parentThreadId,

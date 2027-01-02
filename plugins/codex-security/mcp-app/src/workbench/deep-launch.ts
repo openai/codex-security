@@ -25,10 +25,12 @@ import { existingDeepScan, concurrentConfirmation } from "./deep-admission";
 import { deepSetup, inspectSetup } from "./setup-inspection";
 import { dataVersion, transaction, type SyncValue } from "./transaction";
 
-export const launch = begin.omit({ scanId: true }).extend({
-  targetPath: z.string(),
-  scanRoot: upsert.shape.promptPath,
-});
+export const launch = begin
+  .omit({ scanId: true, resumeGeneration: true })
+  .extend({
+    targetPath: z.string(),
+    scanRoot: upsert.shape.promptPath,
+  });
 
 // Terminal results may be recovered by another thread until acknowledged.
 // Compare the original spelling of the project path even if it no longer exists.
@@ -109,6 +111,7 @@ async function attemptLaunch<T extends SyncValue>(
   const { binding, identity } = selected;
   const previousSnapshot = await selected.previousDigest(terminal, ...match);
   const instructions = instructionDigest();
+  await selected.captureResumeDigest();
   await recheckScanTarget(db, selected, async () =>
     launchTarget(db, await inspect(), before),
   );

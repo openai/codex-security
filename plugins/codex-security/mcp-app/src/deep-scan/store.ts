@@ -50,7 +50,7 @@ interface Writes extends Omit<
   "begin-deep-scan": Omit<
     DeepScanInputs["begin-deep-scan"],
     "scanId" | "targetPath"
-  > & { scanId?: string; targetPath?: string };
+  > & { scanId?: string; targetPath?: string; resumeGeneration?: number };
   "update-progress": ProgressInput;
   "preserve-scan-results": PreserveInput;
 }
@@ -136,6 +136,7 @@ export class WorkbenchDeepScanStore {
 
   async begin(input: {
     scanId?: string;
+    resumeGeneration?: number;
     targetPath?: string;
     scope?: string;
     confirmedConcurrentScanIds?: string[];
@@ -153,6 +154,7 @@ export class WorkbenchDeepScanStore {
       threadId: input.threadId,
       modelThreadId: input.modelThreadId,
       scanId: input.scanId || undefined,
+      resumeGeneration: input.resumeGeneration,
       targetPath: input.targetPath || undefined,
       projectConfigPath: input.projectConfigPath,
       scope: input.scope || undefined,
@@ -232,6 +234,9 @@ export class WorkbenchDeepScanStore {
     const result = await this.enqueueWrite("claim-deep-scan-coordinator", {
       scanId,
       threadId,
+      resumeGeneration: input.resumeGeneration,
+      model: input.model,
+      reasoningEffort: input.reasoningEffort,
       coordinatorGeneration: this.coordinatorGeneration(scanId),
       claimToken: handoffClaimToken || undefined,
     });

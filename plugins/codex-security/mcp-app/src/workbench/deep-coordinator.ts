@@ -1,3 +1,4 @@
+import { codexWorkerTurnError, SubscriptionLimit } from "../deep-scan/errors";
 import { isRecord } from "../record";
 import type { DeepState } from "./deep-state";
 import { readdirSync } from "node:fs";
@@ -10,7 +11,7 @@ import { openScanReadRoot } from "../scan-read-root";
 import { requireScanDirectory } from "./scan-archive";
 import { timestamp, upsert, type Worker } from "./deep-workers";
 import { microsecondKey, scanStartKey } from "./scan-summary";
-import { stripScanText } from "./scan-text";
+import { optionalText, stripScanText } from "./scan-text";
 
 export class DeepStateUnavailable extends Error {
   constructor() {
@@ -26,6 +27,9 @@ export const claim = z.strictObject({
   ...identity,
   threadId: z.string(),
   claimToken: z.string().optional(),
+  resumeGeneration: z.int().positive().optional(),
+  model: z.string().optional(),
+  reasoningEffort: z.string().optional(),
 });
 export const publicationFailure = z.strictObject({
   ...identity,
@@ -194,6 +198,21 @@ export function coordinatorLeaseLive(
   return pulse !== undefined && live(pulse, now, 30);
 }
 
+export function saveWorkerSettings(
+  db: DatabaseSync,
+  {
+    scanId,
+    model,
+    reasoningEffort,
+  }: Pick<z.infer<typeof claim>, "scanId" | "model" | "reasoningEffort">,
+) {
+  const selected = optionalText(model, 200);
+  if (selected || reasoningEffort !== undefined)
+    db.prepare(
+      "UPDATE scans SET model=COALESCE(?,model),reasoning_effort=COALESCE(?,reasoning_effort) WHERE id=?",
+    ).run(selected, reasoningEffort ?? null, scanId);
+}
+
 export function claimCoordinator(
   db: DatabaseSync,
   dir: string,
@@ -205,10 +224,20 @@ export function claimCoordinator(
   const now = timestamp();
   let disposition = "claimed";
   let restore: ReturnType<typeof ledgerRecovery>;
-  if (requested !== undefined) requireGeneration(generation, requested);
+  const resuming = request.resumeGeneration !== undefined;
+  if (resuming) {
+    requireGeneration(generation, request.resumeGeneration);
+    saveWorkerSettings(db, request);
+    db.prepare(
+      "UPDATE deep_scan_runs SET status='running', error_message=NULL WHERE scan_id=?",
+    ).run(scanId);
+  }
+  const renewing = !resuming && requested !== undefined;
+  if (renewing) requireGeneration(generation, requested);
   else {
     const legacy = generation === 1;
-    if (coordinatorLeaseLive(db, dir, scanId, state, now)) return "observing";
+    if (!resuming && coordinatorLeaseLive(db, dir, scanId, state, now))
+      return "observing";
     if (!legacy || state.phase !== "setup") {
       restore = recover(db, scanId, dir, legacy, now);
       disposition = "adopted";
@@ -217,7 +246,7 @@ export function claimCoordinator(
   db.prepare(
     `UPDATE deep_scan_runs SET coordinator_generation=coordinator_generation+?,updated_at=?
     WHERE scan_id=? AND status='running'`,
-  ).run(Number(requested === undefined), now, scanId);
+  ).run(Number(!renewing), now, scanId);
   if (restore) {
     requireScanDirectory(dir);
     const root = openScanReadRoot(dir, true);
@@ -315,7 +344,9 @@ export function failDeepScan(
   requireGeneration(state.coordinatorGeneration, request.coordinatorGeneration);
   const scan = db
     .prepare(
-      `SELECT s.status, s.canceled_at, s.seal_manifest_digest, json_quote(s.failure_message) AS failure,
+      `SELECT s.status, s.canceled_at, s.recipe_json IS NULL AS plugin, s.seal_manifest_digest, json_quote(s.failure_message) AS failure,
+    s.target_snapshot_digest IS NOT NULL AND (s.target_revision='unversioned'
+      OR json_type(s.source_scopes_json,'$.resumeDigest')='text') AS verifiable,
     json_quote(r.error_message) AS original FROM scans s JOIN deep_scan_runs r ON r.scan_id=s.id WHERE s.id=?`,
     )
     .get(scanId)!;
@@ -375,6 +406,31 @@ export function failDeepScan(
     throw new Error("Deep Scan coordinator manifest path is immutable.");
   // Cleanup must not overwrite a terminal cause saved by a worker.
   const cause = state.status === "running" ? (original ?? message) : message;
+  if (
+    request.deepStatus === "interrupted" &&
+    scan.plugin &&
+    codexWorkerTurnError(message) instanceof SubscriptionLimit &&
+    state.status === "running" &&
+    !state.cancelRequested &&
+    !scan.canceled_at &&
+    !scan.seal_manifest_digest &&
+    !manifestPath
+  ) {
+    // Older Git scans lack the raw snapshot required to resume. Publish
+    // their saved work, as for a concurrent permanent worker failure.
+    if (!original && scan.verifiable) {
+      db.prepare(
+        "UPDATE deep_scan_runs SET status='interrupted',error_message=?,updated_at=? WHERE scan_id=?",
+      ).run(message, now, scanId);
+      cancelActiveWorkers(db, scanId, now, "coordinator_shutdown");
+      db.prepare(
+        `UPDATE scans SET updated_at=?, source_scopes_json=json_insert(
+        coalesce(source_scopes_json,'{}'), '$.quotaPausedAt', ?) WHERE id=?`,
+      ).run(now, now, scanId);
+      return;
+    }
+    request.deepStatus = "failed";
+  }
   let publication;
   try {
     requireEmptyDrafts(db, scanId, dir, workers());

@@ -319,6 +319,13 @@ const optionalClaimToken = handoffClaimTokenSchema.optional();
 const startDeepScanSchema = {
   confirmedConcurrentScanIds: confirmedConcurrentScanIdsSchema,
   projectConfigPath: projectConfigPathSchema,
+  resumeGeneration: z
+    .int()
+    .positive()
+    .optional()
+    .describe(
+      "After a usage limit resets, pass the generation returned with the paused scan ID to resume.",
+    ),
   returnScanIdEarly: z
     .boolean()
     .optional()
@@ -908,6 +915,7 @@ export function createCodexSecurityServer(): McpServer {
         scope,
         confirmedConcurrentScanIds,
         returnScanIdEarly,
+        resumeGeneration,
         userContext,
         handoffClaimToken,
         projectConfigPath,
@@ -939,6 +947,8 @@ export function createCodexSecurityServer(): McpServer {
           "Deep Scan currently requires the whole target; use scope '.'.",
         );
       }
+      if (hasTarget && resumeGeneration !== undefined)
+        return toolErrorResult("resumeGeneration requires a paused scan ID.");
       if (hasTarget && handoffClaimToken !== undefined) {
         return toolErrorResult(
           "handoffClaimToken is only valid with an existing Deep Scan ID.",
@@ -1026,6 +1036,7 @@ export function createCodexSecurityServer(): McpServer {
       const preparing = deepScanStartLock.run(async () => {
         const begun = await deepScanStore.begin({
           scanId,
+          resumeGeneration,
           targetPath,
           scope: hasTarget ? (scope ?? ".") : undefined,
           confirmedConcurrentScanIds,
@@ -1046,7 +1057,10 @@ export function createCodexSecurityServer(): McpServer {
             threadId,
           });
         }
-        const immediate = deepScanTerminalResult(begun);
+        const immediate =
+          resumeGeneration === undefined
+            ? deepScanTerminalResult(begun)
+            : undefined;
         if (immediate) {
           const coordinator = deepScanCoordinators.get(begun.scanId);
           completion =
@@ -1400,7 +1414,9 @@ export function createCodexSecurityServer(): McpServer {
       const progress = asRecord(scan?.progress);
       const running = !occurrenceId && progress?.status === "running";
       if (running && progress.independentReviews)
-        guidance = deepScanWaitGuidance;
+        guidance = progress.resumeGeneration
+          ? pauseInstructions(scanId, progress.resumeGeneration)
+          : deepScanWaitGuidance;
       if (running && scan?.includeDependencies === true) {
         scanContext.dependencyReviewGuidance = dependencyReviewGuidance;
         guidance += "\n\n" + dependencyReviewGuidance;
@@ -1949,6 +1965,9 @@ function workspaceResult(workspace: WorkspaceState, scanId?: unknown) {
 
 const standardAccessGuidance =
   "For a ChatGPT-backed scan, follow the optional account check in the plugin's references/access-advisory.md before review. Skip it for Amazon Bedrock or API-key-only scans.";
+function pauseInstructions(scanId: string, generation: unknown) {
+  return `Deep Scan ${scanId} paused at the subscription limit. Report incomplete coverage and stop this turn. After the allowance resets, resume on request from this thread with start_codex_security_deep_scan, scanId ${scanId}, resumeGeneration ${generation} and any original handoffClaimToken. The discovery deadline still applies. Do not finalize or start a replacement scan.`;
+}
 const deepScanWaitGuidance =
   "For status requests, report this saved progress. During a scan, wait for the coordinator. " +
   "If disconnected, rejoin in the owning thread with start_codex_security_deep_scan using the same scanId and any issued handoffClaimToken. " +
@@ -2218,7 +2237,10 @@ function deepScanTerminalResult(
     const outcome =
       run.terminalReason === "capped" && run.completionSequence === 0
         ? "The discovery deadline expired before any Standard scan completed. Report the coverage limitation."
-        : "Report the retained findings from completed Standard scans.";
+        : run.terminalReason === "capped" &&
+            run.dispatchedCount < run.config.maxDiscoveryRuns
+          ? "The discovery deadline expired. Report the retained findings and the limit on coverage."
+          : "Report the retained findings from completed Standard scans.";
     const instructions = run.sdkOwnsCompletion
       ? `Deep Scan ${run.scanId} stopped. ${outcome} End this turn with the returned scanId and manifestPath. The SDK owns finalization and report generation after the turn ends.`
       : `Deep Scan ${run.scanId} completed. ${outcome} The coordinator sealed scan-manifest.json and findings.json and generated report.md under ${run.scanDir}. Use the returned authoritative scanId, scanDir, and manifestPath. Do not call complete_codex_security_scan again during this turn. Do not rerun worker phases, list candidates, submit another draft, or start a replacement scan. Link the generated report.`;
@@ -2245,6 +2267,23 @@ function deepScanTerminalResult(
         status: "canceled",
         scanId: run.scanId,
         scanDir: run.scanDir,
+        instructions,
+      },
+      instructions,
+    );
+  }
+  if (run.resumeAvailable) {
+    const instructions =
+      pauseInstructions(run.scanId, run.coordinatorGeneration) +
+      "\n" +
+      run.error;
+    return scanActionResult(
+      {
+        status: "interrupted",
+        resumeAvailable: true,
+        resumeGeneration: run.coordinatorGeneration,
+        scanId: run.scanId,
+        completedAudits: run.completionSequence,
         instructions,
       },
       instructions,

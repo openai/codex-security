@@ -20,6 +20,7 @@ import {
   checkoutGit,
   directoryContentDigest,
   gitSelection,
+  resumeCheckoutDigest,
   worktreeContentDigest,
 } from "./checkout-digest";
 import { databaseDecoder } from "./database";
@@ -109,6 +110,7 @@ export function prepareCheckoutSnapshot(
   validation?: {
     headChanged?: string;
     fullCheckout?: boolean;
+    resume?: boolean;
     replayPaths?: string | null;
   },
 ) {
@@ -213,14 +215,16 @@ export function prepareCheckoutSnapshot(
         return true;
       };
       if (!checkHead()) return;
-      digest = await worktreeContentDigest(
-        git,
-        root,
-        scope.checkout.relative,
-        expected,
-      );
+      digest = validation?.resume
+        ? await resumeCheckoutDigest(scan.path, git)
+        : await worktreeContentDigest(
+            git,
+            root,
+            scope.checkout.relative,
+            expected,
+          );
       if (!digest || !checkHead()) return;
-      if (validation?.fullCheckout) {
+      if (validation?.fullCheckout && !validation.resume) {
         const tracked = checkoutGit(git, scan.path, ["ls-files", "-v", "-z"]);
         if (tracked.status !== 0) return;
         const entries = tracked.stdout.toString("latin1");

@@ -28,7 +28,7 @@ const nonnegative = new Set(
   ),
 );
 const positive = new Set(
-  "available-parallelism coordinator-generation limit deep-review-pass expected-version".split(
+  "available-parallelism coordinator-generation resume-generation limit deep-review-pass expected-version".split(
     " ",
   ),
 );
