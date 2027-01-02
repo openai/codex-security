@@ -47,10 +47,7 @@ export async function prepareContinuumSubmissions(
   if (!arn.endsWith(`:environments/${environmentId}`)) {
     throw new Error("Continuum returned a different environment.");
   }
-  const source = await singleRepositorySource(
-    environment,
-    client.getIntegration,
-  );
+  const source = await singleRepositorySource(environment, request);
   if (!source.gitOnly)
     throw new Error(
       "Continuum validation requires a single Git source to match submitted file paths.",
