@@ -40,10 +40,14 @@ type ScanFilter = {
   aliases?: Set<string>;
 };
 
+// A selection of approved scans can span multiple checkouts.
+export type FindingScope = ScanFilter | { allowedScanIds: string[] };
+
 // A linked checkout can still have pre-migration fingerprints while offline.
 // Normalize only aliases verified by the live scope, before testing whether
 // the history of a target identifies a single generation for its unbound rows.
-export function indexedScans(scope?: ScanFilter) {
+export function indexedScans(filter?: FindingScope) {
+  const scope = filter && "clause" in filter ? filter : undefined;
   const aliases =
     scope?.generation && scope.aliases?.size
       ? [JSON.stringify([...scope.aliases]), scope.generation]
@@ -54,8 +58,15 @@ export function indexedScans(scope?: ScanFilter) {
   // Only the requested target can contribute unbound scans. Check all of
   // its generations for uniqueness, even those outside the selected scope.
   const target = scope?.targetId === undefined ? [] : [scope.targetId];
+  // Restrict the input before inferring a generation for unbound scans.
+  // A filter on selected alone would still let excluded history affect it.
+  const allowed =
+    filter && "allowedScanIds" in filter
+      ? [JSON.stringify(filter.allowedScanIds)]
+      : [];
   const sql = `WITH recorded AS NOT MATERIALIZED (
     SELECT scans.*, ${generation} AS bound_generation FROM scans
+    ${allowed.length ? "WHERE scans.id IN (SELECT value FROM json_each(?))" : ""}
   ), generations AS (
     SELECT target_id, min(bound_generation) AS generation FROM recorded
     WHERE bound_generation IS NOT NULL ${target.length ? "AND target_id = ?" : ""}
@@ -68,7 +79,10 @@ export function indexedScans(scope?: ScanFilter) {
     FROM recorded scans
     WHERE ${scope?.clause ?? "1"}
   )`;
-  return { sql, values: [...aliases, ...target, ...(scope?.values ?? [])] };
+  return {
+    sql,
+    values: [...aliases, ...allowed, ...target, ...(scope?.values ?? [])],
+  };
 }
 
 export const matchedOccurrences = `FROM scan_comparison_matches m
@@ -264,7 +278,7 @@ export function preservedLeadIds(
   return originals;
 }
 
-export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
+export function findingGroups(database: DatabaseSync, scope?: FindingScope) {
   return collectGroups(
     database,
     scope,
@@ -282,7 +296,7 @@ export function findingGroups(database: DatabaseSync, scope?: ScanFilter) {
   );
 }
 
-export function openFindingCount(database: DatabaseSync, scope: ScanFilter) {
+export function openFindingCount(database: DatabaseSync, scope: FindingScope) {
   const index = collectGroups(database, scope, (latest) => ({ latest }));
   let count = 0;
   for (const group of index.groups.values())
@@ -292,7 +306,7 @@ export function openFindingCount(database: DatabaseSync, scope: ScanFilter) {
 
 function collectGroups<T extends Group>(
   database: DatabaseSync,
-  scope: ScanFilter | undefined,
+  scope: FindingScope | undefined,
   create: (latest: Occurrence) => T,
   include?: (group: T, entry: Occurrence) => void,
 ) {
@@ -321,7 +335,7 @@ function collectGroups<T extends Group>(
   const targets = new Map<string, string>();
   const linked = new Set<string>();
   for (const entry of entries.values()) {
-    if (scope || entry.recorded === null) continue;
+    if ((scope && "clause" in scope) || entry.recorded === null) continue;
     const key = root(entry.id);
     if (targets.has(key) && targets.get(key) !== entry.targetId)
       linked.add(key);

@@ -186,14 +186,7 @@ export function getFinding(
 }
 
 export function listFindings(path: string, request: FindingPageRequest) {
-  const {
-    limit = findingPreviewLimit,
-    offset = 0,
-    severity,
-    sort,
-    status,
-    occurrenceHash,
-  } = request;
+  const { severity, sort, status } = request;
   if (
     !lists.pagination.validate(request) ||
     !lists.findings.severity.validate(severity) ||
@@ -213,47 +206,63 @@ export function listFindings(path: string, request: FindingPageRequest) {
       .get(scanId);
     if (!scan) throw new Error("Codex Security scan not found.");
 
-    const decoder = databaseDecoder(database);
-    const values = [scanId];
-    const filters = ["o.scan_id = ?"];
-    if (occurrenceHash !== undefined) {
-      database.function("occurrence_hash", { deterministic: true }, (value) =>
-        hash("sha256", decoder.decode(value as Uint8Array)),
-      );
-      filters.push("occurrence_hash(CAST(o.id AS BLOB)) = ?");
-      values.push(occurrenceHash);
-    }
-    if (severity !== undefined) {
-      filters.push("o.severity = ?");
-      values.push(severity);
-    }
-    if (status !== undefined) {
-      filters.push("COALESCE(t.status, 'open') = ?");
-      values.push(status);
-    }
-    const query = folded(stripScanText(request.query ?? ""));
-    if (query) {
-      filters.push(findingSearch(database, decoder, query));
-    }
-    const from = `FROM finding_occurrences o LEFT JOIN finding_triage t ON t.occurrence_id = o.id
-      WHERE ${filters.join(" AND ")}`;
-    const total = Number(
-      database.prepare("SELECT count(*) AS n " + from).get(...values)!.n,
-    );
-    const rows = pageRows(database, from, values, limit, offset, sort);
+    const { rows, ...page } = indexedFindingPage(database, scanId, request);
     const findings = renderFindings(database, scanId, rows);
     if (!findings)
       throw new Error("Could not read the indexed findings for this scan.");
-    const nextOffset = offset + rows.length;
-    return {
-      findingsPage: {
-        findings,
-        limit,
-        offset,
-        nextOffset: nextOffset < total ? nextOffset : null,
-        scanId,
-        total,
-      },
-    };
+    return { findingsPage: { ...page, findings } };
   }
+}
+
+// Source previews and artifact recovery belong to the workbench renderer.
+export function indexedFindingPage(
+  database: DatabaseSync,
+  scanId: string,
+  request: FindingPageRequest,
+) {
+  const {
+    limit = findingPreviewLimit,
+    offset = 0,
+    severity,
+    sort,
+    status,
+    occurrenceHash,
+  } = request;
+  const decoder = databaseDecoder(database);
+  const values = [scanId];
+  const filters = ["o.scan_id = ?"];
+  if (occurrenceHash !== undefined) {
+    database.function("occurrence_hash", { deterministic: true }, (value) =>
+      hash("sha256", decoder.decode(value as Uint8Array)),
+    );
+    filters.push("occurrence_hash(CAST(o.id AS BLOB)) = ?");
+    values.push(occurrenceHash);
+  }
+  if (severity !== undefined) {
+    filters.push("o.severity = ?");
+    values.push(severity);
+  }
+  if (status !== undefined) {
+    filters.push("COALESCE(t.status, 'open') = ?");
+    values.push(status);
+  }
+  const query = folded(stripScanText(request.query ?? ""));
+  if (query) {
+    filters.push(findingSearch(database, decoder, query));
+  }
+  const from = `FROM finding_occurrences o LEFT JOIN finding_triage t ON t.occurrence_id = o.id
+      WHERE ${filters.join(" AND ")}`;
+  const total = Number(
+    database.prepare("SELECT count(*) AS n " + from).get(...values)!.n,
+  );
+  const rows = pageRows(database, from, values, limit, offset, sort);
+  const nextOffset = offset + rows.length;
+  return {
+    rows,
+    limit,
+    offset,
+    nextOffset: nextOffset < total ? nextOffset : null,
+    scanId,
+    total,
+  };
 }

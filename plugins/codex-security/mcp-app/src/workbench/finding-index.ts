@@ -2,7 +2,7 @@ import * as lists from "./collection-filters";
 import { lstatSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { expandHome } from "../helpers/resolve-security-md";
-import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue, StatementSync } from "node:sqlite";
 import { compareCodePoints } from "../helpers/json";
 import { findingSearch, previewText } from "./finding-text";
 import { decodedRows, iterateRows } from "./sqlite-rows";
@@ -12,6 +12,7 @@ import {
   requireSupportedHistory,
 } from "./database";
 import {
+  type FindingScope,
   findingGroups,
   indexedScans,
   openFindingCount,
@@ -72,20 +73,8 @@ export async function listGlobalFindings(
       (request.targetId !== undefined || !isAbsolute(request.repository)))
   )
     throw new Error("Invalid finding filters or pagination.");
-  const limit = Math.min(
-    findingPreviewLimit,
-    request.limit ?? findingPreviewLimit,
-  );
-  const offset = request.offset ?? 0;
-  const empty = {
-    findings: [],
-    limit,
-    nextOffset: null,
-    offset,
-    projectionAvailable: true,
-  };
+  const { empty, read } = findingProjection(request);
   if (!lstatSync(path, { throwIfNoEntry: false })) return empty;
-  const query = folded(stripScanText(request.query ?? ""));
   return readIndex(path, (database, decoder) => {
     let repository = request.repository;
     if (request.targetId !== undefined) {
@@ -105,6 +94,33 @@ export async function listGlobalFindings(
       throw new Error(
         "Repository findings are unavailable because the checkout no longer matches its saved scan history.",
       );
+    const { total: _total, ...page } = read(database, decoder, scope);
+    return page;
+  });
+}
+
+export function findingProjection(request: GlobalFindings) {
+  const limit = Math.min(
+    findingPreviewLimit,
+    request.limit ?? findingPreviewLimit,
+  );
+  const offset = request.offset ?? 0;
+  const empty = {
+    findings: [],
+    limit,
+    nextOffset: null,
+    offset,
+    projectionAvailable: true,
+  };
+  return { empty, read };
+
+  function read(
+    database: DatabaseSync,
+    decoder: TextDecoder,
+    scope?: FindingScope,
+  ) {
+    const query = folded(stripScanText(request.query ?? ""));
+    const singleGeneration = scope && "clause" in scope;
     const index = findingGroups(database, scope);
     // Include empty scans. A scoped checkout has one latest scan across generations.
     const latestScan = new Map<string, string>();
@@ -124,7 +140,7 @@ export async function listGlobalFindings(
         string,
         string,
       ];
-      latestScan.set(scope ? "" : generation, id);
+      latestScan.set(singleGeneration ? "" : generation, id);
     }
 
     // Search the full text but only load descriptions for the requested page.
@@ -134,7 +150,7 @@ export async function listGlobalFindings(
     if (query) {
       let match = findingSearch(database, decoder, query);
       // Only global and targetId searches include the checkout path.
-      if (request.repository === undefined)
+      if ((!scope || singleGeneration) && request.repository === undefined)
         match += " OR finding_matches(CAST(t.current_path AS BLOB))";
       search = database.prepare(`SELECT 1 ${source} AND (${match})`);
     }
@@ -168,7 +184,7 @@ export async function listGlobalFindings(
         const item = JSON.parse(
           String(description.get(latest.id)!.details),
         ) as Description;
-        const last = latestScan.get(scope ? "" : latest.generation);
+        const last = latestScan.get(singleGeneration ? "" : latest.generation);
         const scans = [...group.scans].sort(
           ([idA, a], [idB, b]) =>
             index.compare(a, b) || compareCodePoints(idA, idB),
@@ -199,10 +215,11 @@ export async function listGlobalFindings(
       });
     return {
       ...empty,
+      total: selected.length,
       findings,
       nextOffset: offset + limit < selected.length ? offset + limit : null,
     };
-  });
+  }
 }
 
 type Repository = {
@@ -216,6 +233,20 @@ type Repository = {
   countsAvailable?: boolean;
   duplicateName?: boolean;
 };
+
+// The newest start wins unless it completed. Then prefer the last
+// completion among completed scans, independent of subsequent edits.
+export function latestRepositoryScan(
+  current: Record<string, SQLOutputValue>,
+  next: Record<string, SQLOutputValue>,
+) {
+  return current.status === "complete" &&
+    next.status === "complete" &&
+    (next.completion_sequence as bigint) >
+      (current.completion_sequence as bigint)
+    ? next
+    : current;
+}
 
 function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
   registerScanTime(database, decoder);
@@ -234,7 +265,7 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
     ORDER BY scan_time(CAST(scans.started_at AS BLOB)) DESC NULLS LAST, scans.id DESC, targets.id`);
   rows.setReadBigInts(true);
   const repositories = new Map<string, Repository>();
-  const sequence = new Map<string, bigint>();
+  const latest = new Map<string, Record<string, SQLOutputValue>>();
   const activity = new Map<string, string>();
   const names = new Map<string, number>();
   for (const row of decodedRows(rows, decoder)) {
@@ -260,17 +291,12 @@ function repositorySummaries(database: DatabaseSync, decoder: TextDecoder) {
     const updated = scanStartKey(summary.updatedAt) ?? "";
     if (updated > (activity.get(id) ?? "")) activity.set(id, updated);
     repository.scanCount++;
-    const previous = sequence.get(id);
-    // The newest start wins unless it completed. Then prefer the last
-    // completion among completed scans, independent of subsequent edits.
-    if (
-      repository.latestScan === null ||
-      (previous !== undefined &&
-        row.status === "complete" &&
-        (row.completion_sequence as bigint) > previous)
-    ) {
-      if (row.status === "complete")
-        sequence.set(id, row.completion_sequence as bigint);
+    const previous = latest.get(id);
+    if (!previous || latestRepositoryScan(previous, row) === row) {
+      latest.set(id, {
+        status: row.status,
+        completion_sequence: row.completion_sequence,
+      });
       repository.latestScan = summary;
     }
   }
