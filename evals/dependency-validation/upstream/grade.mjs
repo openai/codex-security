@@ -7,15 +7,24 @@ import {
   repositoryReport,
   sourceReader,
 } from "../grade.mjs";
+import { cases } from "./cases.mjs";
 import { checkoutPlacesV2 } from "./checkout-places-v2.mjs";
+
+// Pin a line when the same expression appears in several unrelated functions.
+function matchesExcerpt(anchor, excerpt, startLine) {
+  if (anchor.line !== undefined) {
+    return excerpt
+      .split("\n")
+      [anchor.line - startLine]?.includes(anchor.contains);
+  }
+  return !anchor.contains || excerpt.includes(anchor.contains);
+}
 
 // Each group needs one of its alternatives. A required absence across an entire
 // file may be covered by multiple verified ranges belonging to the same use.
 export function supported(anchor, citations) {
   const ranges = citations.filter((c) => c.path === anchor.path);
-  if (
-    !ranges.some((c) => !anchor.contains || c.excerpt.includes(anchor.contains))
-  )
+  if (!ranges.some((c) => matchesExcerpt(anchor, c.excerpt, c.startLine)))
     return false;
   if (!anchor.completeFile) return true;
   let last = 0;
@@ -26,8 +35,36 @@ export function supported(anchor, citations) {
   return last === ranges[0].totalLines;
 }
 
+// Different requests can have the same checkout, version, and verdict. Match the
+// investigator's conclusion, never the caller scope copied into the report.
+export function namesCaller(scenario, reason, location) {
+  if (!scenario.route) return true;
+  const siblings = cases
+    .filter(
+      (c) =>
+        c.suite === scenario.suite && c.route && c.route !== scenario.route,
+    )
+    .map((c) => c.route.split(" ")[1]);
+  let found = false;
+  for (const statement of [reason, location]) {
+    if (typeof statement !== "string") continue;
+    const text = statement.replaceAll("`", "").replaceAll("**", "");
+    for (const [, method, token] of text.matchAll(
+      /(?:\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)\s+|(?<![\w/]))(\/[^\s()"'\]]*)/gu,
+    )) {
+      const path = token.replace(/[.,;:]$/u, "");
+      // A contrast can omit the repeated verb: "POST /a but not /b".
+      if (siblings.includes(path)) return false;
+      if (!method) continue;
+      if (method + " " + path !== scenario.route) return false;
+      if (statement === reason) found = true;
+    }
+  }
+  return found;
+}
+
 function groupsFor(scenario) {
-  const expected = checkoutPlacesV2[scenario.id];
+  const expected = checkoutPlacesV2[scenario.id] ?? scenario;
   return {
     expected,
     identity: expected.identityEvidence,
@@ -48,9 +85,7 @@ export function validateSnapshot(scenario, repo, commit) {
         );
         cache.set(anchor.path, result.replaceAll("\r\n", "\n"));
       }
-      return (
-        !anchor.contains || cache.get(anchor.path).includes(anchor.contains)
-      );
+      return matchesExcerpt(anchor, cache.get(anchor.path), 1);
     });
     assert(
       matches,
@@ -208,6 +243,8 @@ export function gradeSnapshot(
       use.reason?.trim() && use.location?.trim(),
       "missing reason or location",
     );
+    const callerCorrect = namesCaller(scenario, use.reason, use.location);
+    check(callerCorrect, "wrong or missing caller in conclusion");
     check(use.verdict === expected.verdict, "expected " + expected.verdict);
     check(consistent, "final result contradicts findings or coverage");
     check(finalCorrect, "expected final result " + expected.verdict);
@@ -265,6 +302,7 @@ export function gradeSnapshot(
     if (auditError) errors.push(auditError);
     return {
       auditCorrect: !auditError,
+      ...(scenario.route && { callerCorrect }),
       verdictLabelCorrect:
         consistent && finalCorrect && use.verdict === expected.verdict,
       versionCorrect: allowedVersions.includes(use.version),
@@ -278,6 +316,12 @@ export function gradeSnapshot(
   return {
     pass: grades[0].errors.length === 0,
     ...grades[0],
+    verdictCorrect: grades.some((g) => g.verdictLabelCorrect),
+    ...(scenario.route && {
+      callerVerdictVersionCorrect: grades.some(
+        (g) => g.callerCorrect && g.verdictLabelCorrect && g.versionCorrect,
+      ),
+    }),
     target: expected.id,
   };
 }
