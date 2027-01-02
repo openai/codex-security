@@ -432,6 +432,7 @@ async function extractDocx(
       "http://schemas.microsoft.com/office/drawing/2010/main",
       "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
       "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+      "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
       "urn:schemas-microsoft-com:vml",
     ]);
     // Saxes namespace mode walks all ancestor tags per name. Index declarations

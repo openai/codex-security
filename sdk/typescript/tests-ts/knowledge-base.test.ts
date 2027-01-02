@@ -562,9 +562,11 @@ test.each([
     `<w:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml">${alternates(
       [
         `<w:drawing><a:graphic>
-          <a:graphicData><wps:wsp>
-            <wps:txbx>${textBox('<w:r><w:t>Require</w:t><w:t xml:space="preserve"> </w:t><w:t>MFA.</w:t></w:r>')}</wps:txbx>
-          </wps:wsp></a:graphicData>
+          <a:graphicData><wpc:wpc xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas">
+            <wps:wsp>
+              <wps:txbx>${textBox('<w:r><w:t>Require</w:t><w:t xml:space="preserve"> </w:t><w:t>MFA.</w:t></w:r>')}</wps:txbx>
+            </wps:wsp>
+          </wpc:wpc></a:graphicData>
         </a:graphic></w:drawing>`,
       ],
       `<w:pict><v:shape>
