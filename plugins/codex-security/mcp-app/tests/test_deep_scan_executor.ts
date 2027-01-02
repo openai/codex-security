@@ -324,17 +324,18 @@ try {
         FAKE_CODEX_BLOCKED_SCRATCH: workers,
       });
       try {
-        const executor = new CodexSdkWorkerExecutor({
-          parentSandbox: {
-            filesystemDenies: [],
-            filesystemWriteRules: [root, temp].map((path) => ({
-              path,
-              access: "write",
-            })),
-          },
-          artifactContext: { pluginRoot: root, repoRoot, scanId: randomUUID() },
-        });
-        const run = async (dir: string) => {
+        const scanId = randomUUID();
+        const run = async (dir: string, id = scanId) => {
+          const executor = new CodexSdkWorkerExecutor({
+            parentSandbox: {
+              filesystemDenies: [],
+              filesystemWriteRules: [root, temp].map((path) => ({
+                path,
+                access: "write",
+              })),
+            },
+            artifactContext: { pluginRoot: root, repoRoot, scanId: id },
+          });
           await executor.run(
             workerRequest(prompt, dir, {
               artifactContext: { root: dir, layout: "worker" },
@@ -350,6 +351,8 @@ try {
         const other = await run(sibling);
         assert.equal(path.dirname(other.tmpdir), temp);
         assert.notEqual(other.tmpdir, tmpdir);
+        // A new scan can reuse the same output path after --archive-existing.
+        assert.notEqual((await run(output, randomUUID())).tmpdir, tmpdir);
         await fs.rmdir(tmpdir);
         await symlink(temp, tmpdir, "junction");
         assertReadOnlyWorkerPolicy((await run(output)).argv);
