@@ -1,7 +1,8 @@
 import { basename, dirname } from "node:path";
 import { surfaceDispositionSchema } from "../artifact-contracts";
+import { scanReceiptList } from "../artifact-scan-draft";
 import { recordReceiptPath } from "../coverage-publication";
-import { asRecord, isNonEmptyString, isRecord } from "../record";
+import { isNonEmptyString, isRecord } from "../record";
 import type { openScanReadRoot } from "../scan-read-root";
 import { portableRelativePath } from "../contract-values";
 
@@ -53,13 +54,8 @@ export function prepareWorkerReview(
         );
         row.disposition = "needs_follow_up";
       }
-      const provenance =
-        key === "surfaces" ? asRecord(row.provenance) : undefined;
-      const { scanReceiptRefs = [] } = provenance ?? {};
-      const shared = Array.isArray(scanReceiptRefs)
-        ? new Set(scanReceiptRefs)
-        : null;
-      if (shared?.size && provenance && Object.keys(provenance).length === 1)
+      const inherited = key === "surfaces" ? scanReceiptList(row) : [];
+      if (inherited?.length && Object.keys(row.provenance ?? {}).length === 1)
         delete row.provenance;
 
       // At the deadline, keep worker-only links in the original checkpoint.
@@ -74,9 +70,10 @@ export function prepareWorkerReview(
 
       const receipts = row.receiptRefs;
       if (!("receiptRefs" in row)) {
-        if (shared?.size === 0) continue;
+        if (inherited?.length === 0) continue;
         if (!deadlinePaths) return;
       }
+      const shared = inherited && new Set(inherited);
       // Ambiguous ownership must never substitute a local receipt for shared evidence.
       if (
         !Array.isArray(receipts) ||
