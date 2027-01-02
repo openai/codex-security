@@ -399,20 +399,21 @@ async function extractDocx(
   try {
     const document = await readDocxPart(bytes, "word/document.xml", signal);
     signal?.throwIfAborted();
-    const text = parseDocxXml(path, document);
+    const references = {
+      footnotes: new Set<string>(),
+      endnotes: new Set<string>(),
+    };
+    const text = parseDocxXml(path, document, undefined, references);
     const extras: string[] = [];
     for (const part of ["word/footnotes.xml", "word/endnotes.xml"] as const) {
-      let notes: Buffer;
       try {
-        notes = await readDocxPart(bytes, part, signal);
+        const notes = await readDocxPart(bytes, part, signal);
+        signal?.throwIfAborted();
+        const content = parseDocxXml(path, notes, part, references).trim();
+        if (content) extras.push(content);
       } catch (error) {
-        if (error instanceof Error && error.message === `Missing ${part}.`)
-          continue;
-        throw error;
+        signal?.throwIfAborted();
       }
-      signal?.throwIfAborted();
-      const content = parseDocxXml(path, notes, part).trim();
-      if (content) extras.push(content);
     }
     return extras.length ? text.trimEnd() + "\n\n" + extras.join("\n\n") : text;
   } catch (error) {
@@ -427,6 +428,10 @@ function parseDocxXml(
   path: string,
   document: Buffer,
   notesPart?: string,
+  references = {
+    footnotes: new Set<string>(),
+    endnotes: new Set<string>(),
+  },
 ): string {
   try {
     const xml = decodeText(path, document, xmlEncoding(document));
@@ -450,6 +455,11 @@ function parseDocxXml(
     const wordNamespaces = new Set([
       "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
       "http://purl.oclc.org/ooxml/wordprocessingml/main",
+    ]);
+    const separatorTypes = new Set([
+      "separator",
+      "continuationSeparator",
+      "continuationNotice",
     ]);
     // Saxes namespace mode walks all ancestor tags per name. Index declarations
     // by prefix and decode once so deeply nested document XML stays linear.
@@ -533,11 +543,13 @@ function parseDocxXml(
         (localName === "sdtContent" && placeholders.at(-1)) ||
         // A hidden text box belongs to a separate field scope.
         (parent?.hidden && localName === "txbxContent") ||
-        // Separator and continuation notices carry no document prose.
+        // Only notes referenced from visible body text carry document prose.
         (notesPart !== undefined &&
           (localName === "footnote" || localName === "endnote") &&
-          (Number(wordAttribute(attributes, "id", true)) <= 0 ||
-            wordAttribute(attributes, "type", true) !== ""));
+          (!references[localName === "footnote" ? "footnotes" : "endnotes"].has(
+            wordAttribute(attributes, "id", true),
+          ) ||
+            separatorTypes.has(wordAttribute(attributes, "type", true))));
       elements.push({
         wordName,
         ignored,
@@ -577,6 +589,10 @@ function parseDocxXml(
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tab" || localName === "ptab") append("\t");
       else if (localName === "noBreakHyphen") append("-");
+      if (wordName === "footnoteReference")
+        references.footnotes.add(wordAttribute(attributes, "id", true));
+      if (wordName === "endnoteReference")
+        references.endnotes.add(wordAttribute(attributes, "id", true));
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
       const element = elements.pop();
