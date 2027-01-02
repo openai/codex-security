@@ -11,7 +11,8 @@ import {
   fakeSecurity,
   savedRecipe,
 } from "./cli-fixtures.js";
-import { createCliTest, captureCli } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { createCliTest } from "./support/cli-run.js";
 
 const result = fakeResult([], "complete", {
   input_tokens: 1250,
@@ -25,24 +26,21 @@ test.each([false, true])("scan cost visibility with TTY %p", async (tty) => {
     ["--show-cost"],
     ["--show-cost=false", "--max-cost", "20"],
   ]) {
-    const { stdout, stderr, runCli } = createCliTest(main, { stderr: tty });
-
-    expect(
-      await runCli(
-        ["scan", ".", ...costFlags, ...(tty ? [] : ["--json"])],
-        dependencies({
-          result,
-          costUpdates: [result.cost!],
-        }),
-      ),
-    ).toBe(0);
-    const text = stderr.text();
+    const { stdout, stderr: text } = await expectCliExit(
+      0,
+      ["scan", ".", ...costFlags, ...(tty ? [] : ["--json"])],
+      dependencies({
+        result,
+        costUpdates: [result.cost!],
+      }),
+      { stderr: tty },
+    );
     const showCost = costFlags.length > 0;
     expect(text.includes("COST")).toBe(showCost);
     expect(text).toContain("1,280 total");
     const progress = text.split("REPORT")[0]!;
     expect(progress.includes("$0.00625")).toBe(showCost);
-    if (!tty) expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
+    if (!tty) expect(JSON.parse(stdout)).toEqual(result.toJSON());
   }
 });
 
@@ -54,25 +52,23 @@ test.each(["resume", "rerun"])(
       [["--show-cost"], undefined, true],
       [[], 20, true],
     ] as const) {
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(
-          ["scans", command, "scan-original", ...flags],
-          dependencies({
-            result,
-            costUpdates: [result.cost!],
-            onWorkbench: () => ({
-              ...savedRecipe(),
-              scanDir: "/tmp/scan",
-              recipe: {
-                ...savedRecipe().recipe,
-                ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
-              },
-            }),
+      const { stderr } = await expectCliExit(
+        0,
+        ["scans", command, "scan-original", ...flags],
+        dependencies({
+          result,
+          costUpdates: [result.cost!],
+          onWorkbench: () => ({
+            ...savedRecipe(),
+            scanDir: "/tmp/scan",
+            recipe: {
+              ...savedRecipe().recipe,
+              ...(maxCostUsd === undefined ? {} : { maxCostUsd }),
+            },
           }),
-        ),
-      ).toBe(0);
-      expect(stderr.text().includes("$0.00625")).toBe(showCost);
+        }),
+      );
+      expect(stderr.includes("$0.00625")).toBe(showCost);
     }
   },
 );
@@ -80,15 +76,13 @@ test.each(["resume", "rerun"])(
 test.each([false, true])(
   "missing pricing follows cost visibility: %j",
   async (showCost) => {
-    const stderr = captureCli(main, "stderr");
+    const { stderr } = await expectCliExit(
+      0,
+      ["scan", ...(showCost ? ["--show-cost"] : [])],
+      dependencies(),
+    );
     expect(
-      await stderr.run(
-        ["scan", ...(showCost ? ["--show-cost"] : [])],
-        dependencies(),
-      ),
-    ).toBe(0);
-    expect(
-      stderr.text().includes("unavailable (model pricing or usage missing)"),
+      stderr.includes("unavailable (model pricing or usage missing)"),
     ).toBe(showCost);
   },
 );
@@ -104,31 +98,37 @@ const observedUsage: ScanTokenUsage = {
 };
 
 test.each([
-  { writes: 0, reported: false },
-  { writes: 25, reported: false },
-  { writes: 0, reported: true },
-])(
-  "verbose cost updates show cache writes ($writes, reported: $reported)",
-  async ({ writes, reported }) => {
+  [0, false],
+  [25, false],
+  [0, true],
+  [180, undefined],
+] as const)(
+  "verbose cost updates show cache writes (%i, reported: %p)",
+  async (writes, reported) => {
     const scan = fakeResult([], "complete", {
-      ...observedUsage,
+      input_tokens: 200,
+      cached_input_tokens: 20,
       cache_write_input_tokens: writes,
       cache_write_input_tokens_reported: reported,
+      output_tokens: 0,
     });
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["scan", "--verbose"],
-        dependencies({ result: scan, costUpdates: [scan.cost!] }),
-      ),
-    ).toBe(0);
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["scan", "--verbose", "--json"],
+      dependencies({ result: scan, costUpdates: [scan.cost!] }),
+    );
+    expect(JSON.parse(stdout)).toEqual(scan.toJSON());
     const update = stderr
-      .text()
       .split("\n")
       .find((line) => line.includes("debug: cost.updated "));
-    expect(update).toContain(`cache_write_input_tokens=${writes} `);
-    expect(update).toContain(`cache_write_input_tokens_reported=${reported}`);
-    expect(update).not.toContain("estimated_usd=");
+    expect(update).toContain(
+      `input_tokens=200 cached_input_tokens=20 cache_write_input_tokens=${writes} `,
+    );
+    expect(update).toContain(
+      `cache_write_input_tokens_reported=${reported ?? true}`,
+    );
+    expect(stderr).not.toContain("estimated_usd=");
+    expect(stderr).not.toContain("cost_estimate=");
   },
 );
 
@@ -170,9 +170,20 @@ test("headless scan reports account limits independently of token receipts", asy
       expect(progress).toContain("in-flight");
       expect(progress).toContain("14:02:00 UTC");
       expect(progress).not.toContain("$");
+      // A worker can report zero tokens, changing the measurement but not the total.
+      const receipt = options.onUsageObservation?.({
+        tokensUpdatedAt: "2026-01-01T14:04:00.000Z",
+        accountRateLimits,
+      });
+      options.onMeasurement?.(
+        measurement({ ...observedUsage }, false, "complete"),
+      );
+      await receipt;
+      expect(stderr.text()).toContain("14:04:00 UTC");
       return result;
     });
-  expect(await runCli(["scan", ".", "--headless", "--json"], deps)).toBe(0);
+  const code = await runCli(["scan", ".", "--headless", "--json"], deps);
+  expect(code, stderr.text()).toBe(0);
   expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
 });
 

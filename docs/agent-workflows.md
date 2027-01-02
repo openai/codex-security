@@ -120,6 +120,13 @@ scan directory root. The default is `scans/` under `CODEX_SECURITY_STATE_DIR`,
 which defaults to `$CODEX_HOME/state/plugins/codex-security`. Relative overrides
 resolve from the plugin directory. Existing scans keep their saved paths.
 
+If the workbench refuses to reuse a checkout's history after a macOS volume
+remount, see [how to inspect saved findings and start a separate CLI history](../sdk/typescript/docs/cli.md#rescan-a-checkout-with-unverified-history).
+The plugin also uses `CODEX_SECURITY_STATE_DIR` if its host passes the setting
+when it launches the MCP server. It selects history for every checkout that
+server handles. Changing `CODEX_SECURITY_SCAN_ROOT` alone leaves the same
+history database in use.
+
 For consistent storage across processes, use a stable absolute path outside
 the scan target. On Linux, avoid `/proc/self/cwd` and symlinks through it.
 The MCP server and workbench can have different working directories, so the

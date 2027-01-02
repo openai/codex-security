@@ -1,9 +1,8 @@
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { hash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
-import { main } from "../src/cli.js";
 import type { FindingsDocument, JsonObject } from "../src/index.js";
 import {
   matchScanFindings,
@@ -162,22 +161,20 @@ async function matchHistory() {
         JSON.stringify({ matches: [], uncertain: [] }),
       ]);
     }
-    const { stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        ["scans", "compare", first.scanId, second.scanId, "--json"],
-        dependencies({
-          currentDirectory: repository,
-          environment,
-          onWorkbench: workbench,
-          async onMatch() {
-            await workbench(inline);
-            return { matches: [], uncertain: [] };
-          },
-        }),
-      ),
-    ).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stderr } = await expectCliExit(
+      2,
+      ["scans", "compare", first.scanId, second.scanId, "--json"],
+      dependencies({
+        currentDirectory: repository,
+        environment,
+        onWorkbench: workbench,
+        async onMatch() {
+          await workbench(inline);
+          return { matches: [], uncertain: [] };
+        },
+      }),
+    );
+    expect(stderr).toContain(
       reverseExists ? "saved comparison changed" : "already saved",
     );
   }
@@ -227,22 +224,18 @@ async function matchHistory() {
     },
   };
   const cli = async (...args: string[]) => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    expect(
-      await runCli(
-        [...args, "--json"],
-        dependencies({
-          currentDirectory: repository,
-          environment,
-          onWorkbench: workbench,
-          onMatch: (input, options) =>
-            matchScanFindings(input, { ...options, codex }),
-        }),
-      ),
-      stderr.text(),
-    ).toBe(0);
-    return JSON.parse(stdout.text()) as JsonObject;
+    const { stdout } = await expectCliExit(
+      0,
+      [...args, "--json"],
+      dependencies({
+        currentDirectory: repository,
+        environment,
+        onWorkbench: workbench,
+        onMatch: (input, options) =>
+          matchScanFindings(input, { ...options, codex }),
+      }),
+    );
+    return JSON.parse(stdout) as JsonObject;
   };
 
   const compare = () => cli("scans", "compare", first.scanId, third.scanId);

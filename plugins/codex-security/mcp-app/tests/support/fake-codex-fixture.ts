@@ -64,9 +64,9 @@ export async function createFakeCodexFixture(
       preflightAllowed,
       accountResult,
       preflightMarkerPath,
+      markerPath,
     ),
   );
   await chmod(scriptPath, 0o755);
-  process.env.FAKE_CODEX_MARKER = markerPath;
   return { root, markerPath, preflightMarkerPath, executablePath: scriptPath };
 }

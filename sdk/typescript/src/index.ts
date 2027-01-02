@@ -90,6 +90,8 @@ export type {
   ComponentPlan,
   ComponentPlanningOptions,
 } from "./component-plan.js";
+export { readScanSessions } from "./saved-scan.js";
+export type { ScanSession } from "./scan-logs.js";
 export { estimateScanCost } from "./cost.js";
 export type {
   ScanAccountRateLimit,
@@ -200,9 +202,9 @@ import * as github from "@octokit/core";
 import * as linear from "@linear/sdk";
 import { loadGitHubSdk, loadLinearSdk } from "./integration-clients.js";
 
-// A host can delegate workspace writes to another process before it publishes.
-loadGitHubSdk(github);
-loadLinearSdk(linear);
+// Cache the already imported namespaces before a host delegates workspace writes.
+void loadGitHubSdk(github);
+void loadLinearSdk(linear);
 
 export { checkScanPublication, publishScan } from "./publish.js";
 export { publishScanToCustom } from "./custom-publish.js";
@@ -403,6 +405,7 @@ export {
   readTenzaiFindings,
   type TenzaiCollectionOptions,
 } from "./tenzai-findings.js";
+export { readApiiroFindings } from "./apiiro-findings.js";
 export {
   normalizeOpenGrepFindings,
   readOpenGrepFindings,

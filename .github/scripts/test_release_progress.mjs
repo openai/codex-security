@@ -1,3 +1,4 @@
+import { fixtureGit } from "../../plugins/codex-security/mcp-app/tests/support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "node:child_process";
@@ -13,7 +14,6 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createGitRepository } from "../../sdk/typescript/scripts/release-pr.mjs";
 import {
-  renderProgress,
   updateReleaseProgress,
   watchReleaseProgress,
 } from "./release-progress.mjs";
@@ -209,8 +209,8 @@ test("a new attempt of an older run supersedes a newer cancelled run", async () 
   await f.update(1);
   assert.match(f.body(), /"node-release":1/u);
   assert.match(f.body(), /Protected npm publication \| Passed/u);
-  await f.update(2);
-  assert.match(f.body(), /"node-release":1/u);
+  assert.equal((await f.update(2)).action, "unchanged");
+  assert.equal(f.writes.length, 2);
 });
 
 test("successful verified recovery completes despite a failed npm retry", async () => {
@@ -225,101 +225,85 @@ test("successful verified recovery completes despite a failed npm retry", async 
   assert.match(f.body(), /Release verification \| Failed/u);
 });
 
-test("completed prerequisites do not claim that later checks or Action publication passed", () => {
-  const body = renderProgress(
-    {
-      "node-release": run(2, "node-release"),
-      "node-github-release": run(3, "node-github-release"),
-    },
-    {
-      "node-release": [job("native / bundle")],
-      "node-github-release": [
-        job("verify matching Action"),
-        job("publish matching container / source"),
-        job(
-          "publish matching container / promote-verified-and-attested-release",
-        ),
-      ],
-    },
-    false,
-  );
-  assert.match(body, /Release verification \| Running/u);
-  assert.match(body, /GitHub Action \| Waiting to publish/u);
-  assert.match(body, /Container image \| Running/u);
-});
+test("completed prerequisites leave publication pending and a skipped publisher cannot hide the Action rebuild", async () => {
+  const f = fixture();
+  f.setRun(2, "node-release");
+  f.jobs(2, [job("native / bundle")]);
+  await f.update(2);
+  f.setRun(3, "node-github-release");
+  const prerequisites = [
+    job("verify matching Action"),
+    job("publish matching container / source"),
+    job("publish matching container / promote-verified-and-attested-release"),
+  ];
+  f.jobs(3, prerequisites);
+  await f.update(3);
+  assert.match(f.body(), /Release verification \| Running/u);
+  assert.match(f.body(), /GitHub Action \| Waiting to publish/u);
+  assert.match(f.body(), /Container image \| Running/u);
 
-test("keeps the published container result on a historical failed release", () => {
-  for (const promotion of ["skipped", "success"]) {
-    const body = renderProgress(
-      {
-        "node-github-release": run(3, "node-github-release", {
-          conclusion: "failure",
-        }),
-      },
-      {
-        "node-github-release": [
-          job("publish matching container / source"),
-          job(
-            "publish matching container / promote-verified-and-attested-release",
-            promotion,
-          ),
-          job("verify matching Action", "failure"),
-          job("publish matching Action", "skipped"),
-        ],
-      },
-      false,
-    );
-    assert.match(body, /Container image \| Passed/u);
-    assert.match(body, /GitHub Action \| Failed/u);
+  for (const [conclusion, expected] of [
+    [null, "Running"],
+    ["failure", "Failed"],
+  ]) {
+    f.jobs(3, [
+      ...prerequisites,
+      job("independently rebuild matching Action", conclusion),
+      job("publish matching Action", "skipped"),
+    ]);
+    await f.update(3);
+    assert.match(f.body(), new RegExp(`GitHub Action \\| ${expected}`, "u"));
   }
 });
 
-test("reports an independent Action rebuild failure or running state before a skipped publisher", () => {
-  for (const [conclusion, expected] of [
-    ["failure", "Failed"],
-    [null, "Running"],
+test("interrupted releases retain verified containers, including historical runs without a final check", async () => {
+  const prefix = "publish matching container / ";
+  for (const [promotion, verification, expected] of [
+    ["skipped", null, "Passed"],
+    ["success", null, "Passed"],
+    ["success", "skipped", "Not reached"],
+    ["success", "success", "Passed"],
   ]) {
-    const body = renderProgress(
-      { "node-github-release": run(3, "node-github-release") },
-      {
-        "node-github-release": [
-          job("verify matching Action"),
-          job("independently rebuild matching Action", conclusion),
-          job("publish matching Action", "skipped"),
-        ],
-      },
-      false,
-    );
-    assert.match(body, new RegExp(`GitHub Action \\| ${expected}`, "u"));
+    const f = fixture();
+    const conclusion = verification === "skipped" ? "cancelled" : "failure";
+    f.setRun(3, "node-github-release", { conclusion });
+    const jobs = [
+      job("verify matching Action", "failure"),
+      job("publish matching Action", "skipped"),
+      job(prefix + "source"),
+      job(prefix + "promote-verified-and-attested-release", promotion),
+    ];
+    if (verification)
+      jobs.push(
+        job(prefix + "verify required container publications", verification),
+      );
+    f.jobs(3, jobs);
+    await f.update(3);
+    assert.match(f.body(), new RegExp(`Container image \\| ${expected}`, "u"));
+    assert.match(f.body(), /GitHub Action \| Failed/u);
   }
 });
 
 test("observer follows protected approval through completion without workflow events", async () => {
   const f = fixture();
   f.setRun(2, "node-release").path += "@npm-v99.1.2";
-  let waits = 0;
+  const polls = [];
   await f.watch(2, async (milliseconds) => {
     assert.equal(milliseconds, 30_000);
-    waits += 1;
-    if (waits === 2) f.approval(2, "npm");
-    if (waits === 4) f.complete(2, "success");
+    polls.push(f.writes.length);
+    if (polls.length === 2) f.approval(2, "npm");
+    if (polls.length === 4) f.complete(2, "success");
   });
-  assert.equal(waits, 4);
-  assert.equal(f.writes.length, 3);
-  // An observer starting after completion must dispatch once without polling.
-  await f.watch(2);
-  assert.equal(f.writes.length, 4);
-  for (const request of f.writes) {
-    assert.equal(
-      request.path,
-      "actions/workflows/release-progress.yml/dispatches",
-    );
-    assert.deepEqual(request.body, {
-      ref: "main",
-      inputs: { "run-id": "2" },
-    });
-  }
-  assert.equal(f.comments.length, 0);
+  assert.deepEqual(polls, [1, 1, 2, 2]);
+  const dispatch = {
+    method: "POST",
+    path: "actions/workflows/release-progress.yml/dispatches",
+    body: { ref: "main", inputs: { "run-id": "2" } },
+  };
+  assert.deepEqual(f.writes, [dispatch, dispatch, dispatch]);
+  f.writes.length = 0;
+  await f.watch(2); // A new observer dispatches even if already complete.
+  assert.deepEqual(f.writes, [dispatch]);
 });
 
 test("tracks protected container approval and failed reusable workflow jobs", async () => {
@@ -421,11 +405,8 @@ test("tracks approval and completion of existing npm release verification", asyn
 test("follows a release tagged on a successful fix back to its version-bump PR", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "release-progress-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args) =>
-    execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+  const git = (...args) => fixtureGit(root, args);
   git("init", "--initial-branch=main");
-  git("config", "user.name", "Release Test");
-  git("config", "user.email", "release@example.invalid");
   mkdirSync(join(root, "sdk/typescript"), { recursive: true });
   const commit = (version, description) => {
     writeFileSync(
@@ -474,7 +455,7 @@ test("follows a release tagged on a successful fix back to its version-bump PR",
   assert.equal(f.body(), completed);
 });
 
-test("backfills a saved progress comment after GitHub deletes workflow runs", async () => {
+test("backfills a saved progress comment only when a previously recorded run is missing", async () => {
   const f = fixture();
   f.comments.push({
     id: 101,
@@ -496,28 +477,19 @@ test("backfills a saved progress comment after GitHub deletes workflow runs", as
   delete f.responses["actions/runs/3"];
   assert.equal((await f.update(4)).action, "unchanged");
 
-  f.responses["actions/runs/1"] = missing;
   f.setRun(5, "node-release");
-  await f.update(5);
-  assert.match(f.body(), /Post-merge CI \| Not recorded/u);
-  assert.match(f.body(), /Final release status \| Running/u);
-});
-
-test("surfaces other errors loading saved runs and any missing incoming run", async () => {
-  const f = fixture();
-  f.setRun(1, "node-ci");
-  await f.update(1);
-  f.setRun(2, "node-release");
   for (const status of [403, 500]) {
     const error = Object.assign(new Error("GitHub request failed"), { status });
     f.responses["actions/runs/1"] = error;
-    await assert.rejects(f.update(2), error);
+    await assert.rejects(f.update(5), error);
   }
-  const missing = Object.assign(new Error("deleted"), { status: 404 });
   f.responses["actions/runs/1"] = missing;
   await assert.rejects(f.update(1), missing);
   await assert.rejects(f.watch(1), missing);
   assert.equal(f.writes.length, 1);
+  await f.update(5);
+  assert.match(f.body(), /Post-merge CI \| Not recorded/u);
+  assert.match(f.body(), /Final release status \| Running/u);
 });
 
 test("a workflow outcome remains visible with no jobs or only skipped jobs", async () => {
@@ -614,7 +586,8 @@ test("late events cannot replace a newer run and reruns refresh the latest attem
   f.setRun(1, "node-ci", { conclusion: "failure" });
   f.setRun(2, "node-ci", { conclusion: "success" });
   await f.update(2);
-  await f.update(1);
+  assert.equal((await f.update(1)).action, "unchanged");
+  assert.equal(f.writes.length, 1);
   assert.match(f.body(), /Post-merge CI \| Passed/u);
   assert.match(f.body(), /"node-ci":2/u);
   f.setRun(2, "node-ci");

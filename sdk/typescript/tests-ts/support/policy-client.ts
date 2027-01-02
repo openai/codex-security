@@ -7,14 +7,14 @@ import type {
   TurnOptions,
 } from "@openai/codex-sdk";
 import { mock } from "bun:test";
-import type {
-  CodexSecurityConfig,
-  SecurityPolicyStage,
-  SecurityPolicyOptions,
+import {
+  CodexSecurity,
+  type CodexSecurityConfig,
+  type SecurityPolicyStage,
+  type SecurityPolicyOptions,
 } from "../../src/index.js";
 import { completedTurn, preparedRuntime } from "./api-events.js";
 import { rejecting } from "./errors.js";
-import { InternalSecurity } from "./internal-security.js";
 import { stageResult } from "./security-policy.js";
 import { completedMessage } from "./usage-rollout.js";
 
@@ -28,7 +28,7 @@ export function createPolicyClient(
     onRevision?: () => Promise<void>;
     secureOutput?: (path: string) => Promise<void>;
     surface?: "cli" | "sdk";
-    config?: CodexSecurityConfig | Record<string, unknown>;
+    config?: CodexSecurityConfig;
     environment?: NodeJS.ProcessEnv;
   } = {},
 ) {
@@ -65,7 +65,7 @@ export function createPolicyClient(
     "policy",
   ];
   const prepare = mock(async () => runtime);
-  const security = new InternalSecurity(
+  const security = new CodexSecurity(
     { ...options.config },
     {
       environment: {

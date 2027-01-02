@@ -34,7 +34,7 @@ export const exploitabilityResultSchema = z.strictObject({
   }),
 });
 
-export const exploitabilityFindingSchema =
+const exploitabilityFindingSchema =
   reachability.reviewedDependencyUseSchema.safeExtend({ analyzer });
 
 export const exploitabilityAnalysisSchema = z.strictObject({
@@ -71,7 +71,10 @@ export const exploitabilityAnalysisSchema = z.strictObject({
     })
     .optional(),
 });
-const vulnerabilityFields = {
+// Preserve references to the item schemas across each report variant.
+interface Analyses extends z.ZodArray<typeof exploitabilityAnalysisSchema> {}
+interface Findings extends z.ZodArray<typeof exploitabilityFindingSchema> {}
+const vulnerabilityFields: { analyses: Analyses; findings: Findings } = {
   analyses: z.array(exploitabilityAnalysisSchema),
   findings: z.array(exploitabilityFindingSchema),
 };
@@ -85,7 +88,7 @@ const incomplete = {
   status: z.enum(["blocked", "pending"]),
   result: z.null(),
 };
-export const exploitabilityVulnerabilitySchema = z.union([
+const exploitabilityVulnerabilitySchema = z.union([
   advisory.extend(complete),
   advisory.extend(incomplete),
   hypothesis.extend(complete),

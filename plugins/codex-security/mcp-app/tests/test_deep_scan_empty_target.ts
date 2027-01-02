@@ -1,3 +1,4 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -27,7 +28,7 @@ import {
   temporaryDirectories,
 } from "./deep_scan_coordinator_fixture.ts";
 import { bundledMcpServerUrl, importSource } from "./import-module.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment, saveEnvironment } from "./support/environment.ts";
 
 const server = fileURLToPath(bundledMcpServerUrl);
 const native = process.platform === "linux" && existsSync("/proc/self/fd");
@@ -91,14 +92,13 @@ test(
 
     // A nested dangling link counts as content, but may never be explicitly selected.
     await symlink("missing", Buffer.concat([raw, Buffer.from("/link")]));
-    const previous = process.env.NODE_OPTIONS;
+    const restore = saveEnvironment(["NODE_OPTIONS"]);
     try {
       // Process startup overrides must not load code from the target.
       process.env.NODE_OPTIONS = "--require=./missing-target-preload.js";
       await inspect(run);
     } finally {
-      if (previous === undefined) delete process.env.NODE_OPTIONS;
-      else process.env.NODE_OPTIONS = previous;
+      restore();
     }
     run.includePaths = [".", "\udcff/link"];
     await assert.rejects(inspect(run), /symbolic links/iu);
@@ -219,21 +219,9 @@ test("only registered paths determine whether the target is empty", async () => 
   await mkdir(left, { recursive: true });
   await mkdir(right);
   await writeFile(join(run.targetPath, "outside.py"), "");
-  const git = (...args: string[]) =>
-    execFileSync("git", ["-C", run.targetPath, ...args], { stdio: "pipe" });
-  git("init", "-q");
-  git("add", "outside.py");
-  git(
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.com",
-    "-c",
-    "commit.gpgsign=false",
-    "commit",
-    "-qm",
-    "outside selection",
-  );
+  git(run.targetPath, "init", "-q");
+  git(run.targetPath, "add", "outside.py");
+  git(run.targetPath, "commit", "--no-gpg-sign", "-qm", "outside selection");
   await assert.rejects(
     inspect({ ...run, targetPath: left, includePaths: undefined }),
     /target is empty.*no security audit/iu,
@@ -251,7 +239,7 @@ test("only registered paths determine whether the target is empty", async () => 
     inspect({ ...explicit, excludePaths: ["right"] }),
     /target is empty/iu,
   );
-  git("add", "-f", "--", ignored);
+  git(run.targetPath, "add", "-f", "--", ignored);
   await assert.rejects(
     inspect({ ...run, excludePaths: [ignored] }),
     /target is empty/iu,
@@ -491,7 +479,7 @@ function check(targetPath: string, includePaths = ["."]) {
   return checkSelectedTargets({ targetPath, includePaths, filePaths: [] });
 }
 function git(root: string, ...args: string[]) {
-  execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
+  fixtureGit(root, args);
 }
 
 test("metadata is ignored during discovery but explicit files remain eligible", async () => {
@@ -504,7 +492,18 @@ test("metadata is ignored during discovery but explicit files remain eligible", 
   assert.throws(() => check(targetPath), /target is empty/iu);
   check(targetPath, [file]);
   git(targetPath, "init", "-q");
+  git(targetPath, "config", "core.ignorecase", "true");
   assert.throws(() => check(targetPath), /target is empty/iu);
+  assert.throws(() => check(targetPath, ["nested/.svn"]), /target is empty/iu);
+  if (existsSync(join(targetPath, "nested/.SVN")))
+    assert.throws(
+      () => check(targetPath, ["nested/.SVN"]),
+      // POSIX scope validation can reject the alias before Git discovery.
+      process.platform === "win32"
+        ? /target is empty/iu
+        : /target is empty|scope must be inside repo/iu,
+    );
+  check(targetPath, [file]);
 });
 
 test("a directory replacing an indexed file retains the checkout ignore rules", async () => {
@@ -520,10 +519,190 @@ test("a directory replacing an indexed file retains the checkout ignore rules", 
   await mkdir(file);
   await writeFile(join(targetPath, ".git", "info", "exclude"), "*.ignored\n");
   await writeFile(join(file, "cache.ignored"), "");
-  for (const scope of [".", "item"])
-    assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+  for (const ignoreCase of ["false", "true"]) {
+    git(targetPath, "config", "core.ignorecase", ignoreCase);
+    for (const scope of [".", "item"])
+      assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+  }
   await writeFile(join(file, "source.ts"), "");
   check(targetPath);
+  check(targetPath, ["item"]);
+  assert.throws(
+    () =>
+      checkSelectedTargets({
+        targetPath,
+        includePaths: ["item"],
+        filePaths: [],
+        excludePaths: ["item/source.ts"],
+      }),
+    /target is empty/iu,
+  );
+});
+
+async function gitlinkFixture(name = "nested") {
+  const {
+    run: { targetPath },
+  } = await fixtureRun();
+  const checkout = join(targetPath, name);
+  const source = join(checkout, "src");
+  await mkdir(source, { recursive: true });
+  git(targetPath, "init", "-q");
+  git(targetPath, "config", "core.ignorecase", "true");
+  git(
+    targetPath,
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `160000,${"1".repeat(40)},${name}`,
+  );
+  const file = join(source, "file.ts");
+  await writeFile(file, "old");
+  return { targetPath, checkout, source, file };
+}
+
+test("a case-only rename preserves a deinitialized gitlink even under a parent ignore", async () => {
+  const { targetPath, checkout } = await gitlinkFixture();
+  await rename(checkout, join(targetPath, "temp"));
+  await rename(join(targetPath, "temp"), join(targetPath, "NESTED"));
+  await writeFile(join(targetPath, ".git", "info", "exclude"), "NESTED/\n");
+  for (const scope of ["NESTED", "NESTED/src", "."]) check(targetPath, [scope]);
+});
+
+test("a scoped gitlink survives a Unicode-to-ASCII ancestor rename", async () => {
+  const { targetPath } = await gitlinkFixture("sd\u212a/Équipe");
+  await rename(join(targetPath, "sd\u212a"), join(targetPath, "temp"));
+  await rename(join(targetPath, "temp"), join(targetPath, "sdk"));
+  await writeFile(join(targetPath, ".git", "info", "exclude"), "sdk/\n");
+  check(targetPath, ["sdk/Équipe"]);
+  check(targetPath, ["sdk/Équipe/src"]);
+  const { checkoutSnapshot } = await importSource(
+    "src/workbench/registration-target.ts",
+  );
+  const { inspectTarget } = await importSource(
+    "src/workbench/setup-inspection.ts",
+  );
+  const snapshot = checkoutSnapshot(inspectTarget(join(targetPath, "sdk")));
+  const before = await snapshot.digest();
+  assert.ok(before);
+  await writeFile(join(targetPath, "sdk/Équipe/src/file.ts"), "edited");
+  const after = await snapshot.digest(before);
+  assert.ok(after);
+  assert.notEqual(before, after);
+});
+
+test("an ambiguous gitlink beneath a different scope cannot block snapshots", async (t) => {
+  const { targetPath, checkout } = await gitlinkFixture("Src/Dep");
+  const selected = join(targetPath, "src");
+  if (existsSync(selected)) return t.skip("requires distinct case spellings");
+  await mkdir(selected);
+  await rename(checkout, join(targetPath, "Src/dep"));
+  await mkdir(join(targetPath, "Src/DEP"));
+  const { checkSubmodules } = await importSource(
+    "src/workbench/checkout-digest.ts",
+  );
+  checkSubmodules("git", targetPath, "src");
+  assert.throws(() => checkSubmodules("git", targetPath, "Src"), /ambiguous/iu);
+  await mkdir(join(selected, "dep"));
+  const other = join(targetPath, "Src");
+  await chmod(other, 0);
+  try {
+    checkSubmodules("git", targetPath, "src/dep");
+  } finally {
+    await chmod(other, 0o700);
+  }
+});
+
+test(
+  "case-sensitive listings preserve untracked files below a searchable ancestor",
+  { skip: process.platform === "win32" },
+  async () => {
+    const {
+      run: { targetPath },
+    } = await fixtureRun();
+    await mkdir(targetPath);
+    git(targetPath, "init", "-q");
+    git(targetPath, "config", "core.ignorecase", "false");
+    const parent = join(targetPath, "private");
+    const target = join(parent, "Équipe");
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "file.ts"), "source");
+    const { gitSelection } = await importSource(
+      "src/workbench/checkout-digest.ts",
+    );
+    await chmod(parent, 0o111);
+    try {
+      assert.ok(gitSelection("git", target).names.has("file.ts"));
+    } finally {
+      await chmod(parent, 0o700);
+    }
+  },
+);
+
+test("a symlink at the indexed spelling cannot suspend directory exclusions", async (t) => {
+  const { targetPath, checkout } = await gitlinkFixture("DEP");
+  const path = join(targetPath, "dep");
+  if (existsSync(path)) return t.skip("requires distinct case spellings");
+  await rename(checkout, path);
+  await symlink(path, checkout, "dir");
+  git(targetPath, "config", "core.ignorecase", "false");
+  await writeFile(join(targetPath, ".git", "info", "exclude"), "dep/\n");
+  assert.throws(() => check(targetPath, ["dep"]), /target is empty/iu);
+  git(targetPath, "update-index", "--force-remove", "DEP");
+  git(
+    targetPath,
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    `100644,${"1".repeat(40)},DEP/src/file.ts`,
+  );
+  for (const scope of ["dep", "dep/src"])
+    assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
+});
+
+test("snapshots cover admitted gitlink targets or reject a committed gitlink", async () => {
+  const { targetPath, checkout, source, file } =
+    await gitlinkFixture("deps/nested");
+  const { checkoutSnapshot } = await importSource(
+    "src/workbench/registration-target.ts",
+  );
+  const { inspectTarget } = await importSource(
+    "src/workbench/setup-inspection.ts",
+  );
+  await writeFile(join(targetPath, ".git", "info", "exclude"), "*.ts\n");
+  await writeFile(join(source, "README"), "visible");
+  for (const path of [source, checkout]) {
+    check(path);
+    const snapshot = checkoutSnapshot(inspectTarget(path));
+    assert.equal(snapshot.revision, "unversioned");
+    const before = await snapshot.digest();
+    assert.ok(before);
+    await writeFile(file, "new");
+    const after = await snapshot.digest(before);
+    assert.ok(after);
+    assert.notEqual(after, before);
+    await writeFile(file, "old");
+  }
+  git(targetPath, "commit", "--no-gpg-sign", "-qm", "gitlink");
+  check(source);
+  await assert.rejects(
+    checkoutSnapshot(inspectTarget(source)).digest(),
+    /submodule contents/iu,
+  );
+  await rename(dirname(checkout), join(targetPath, "temp"));
+  const parent = join(targetPath, "DEPS");
+  await rename(join(targetPath, "temp"), parent);
+  const renamed = join(parent, "nested");
+  // A literal query can find other entries yet still miss the gitlink.
+  const sibling = join(parent, "sibling");
+  await mkdir(sibling);
+  await writeFile(join(sibling, "tracked"), "");
+  git(targetPath, "-c", "core.ignorecase=false", "add", "DEPS/sibling/tracked");
+  assert.ok(await checkoutSnapshot(inspectTarget(sibling)).digest());
+  for (const path of [targetPath, parent, renamed, join(renamed, "src")])
+    await assert.rejects(
+      checkoutSnapshot(inspectTarget(path)).digest(),
+      /submodule contents/iu,
+    );
 });
 
 for (const layout of ["single", "untracked", "gitlink"]) {
@@ -540,13 +719,8 @@ for (const layout of ["single", "untracked", "gitlink"]) {
     if (layout === "gitlink") {
       git(
         checkout,
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.com",
-        "-c",
-        "commit.gpgsign=false",
         "commit",
+        "--no-gpg-sign",
         "--allow-empty",
         "-qm",
         "nested",
@@ -580,15 +754,24 @@ for (const layout of ["single", "untracked", "gitlink"]) {
       else await rm(path);
     }
     if (layout === "gitlink") {
-      await rm(join(source, "cache.ignored"));
       await rename(metadata, join(targetPath, ".git", "nested-backup"));
+      // A partially removed checkout can still carry local ignore rules.
+      await mkdir(join(metadata, "info"), { recursive: true });
+      await writeFile(join(metadata, "info", "exclude"), "*.ignored\n");
+      for (const scope of scopes)
+        assert.throws(() => check(targetPath, [scope]), /git/iu);
+      await rm(metadata, { recursive: true });
+      await rm(join(source, "cache.ignored"));
       for (const scope of scopes)
         assert.throws(() => check(targetPath, [scope]), /target is empty/iu);
 
       // Git lists the deinitialized gitlink itself as "./" when selected
       // directly. Its ordinary files must count at every scope.
       await writeFile(join(source, "file.ts"), "");
-      for (const scope of scopes) check(targetPath, [scope]);
+      for (const ignoreCase of ["false", "true"]) {
+        git(targetPath, "config", "core.ignorecase", ignoreCase);
+        for (const scope of scopes) check(targetPath, [scope]);
+      }
       check(checkout);
       assert.throws(
         () =>

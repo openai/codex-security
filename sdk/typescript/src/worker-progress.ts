@@ -1,3 +1,4 @@
+import { phaseSchema as scanPhaseSchema } from "./workbench/progress-phases.js";
 import { isRecord } from "./record.js";
 import { parseJson } from "./value.js";
 import { z } from "zod";
@@ -13,14 +14,7 @@ const workerPhaseSchema = z.enum([
 
 export type ScanWorkerPhase = z.infer<typeof workerPhaseSchema>;
 
-export const scanPhaseSchema = z.enum([
-  "preflight",
-  "threat_model",
-  "discovery",
-  "validation",
-  "attack_path",
-  "reporting",
-]);
+export { scanPhaseSchema };
 export type ScanPhase = z.infer<typeof scanPhaseSchema>;
 
 const count = z.int().nonnegative();
@@ -96,47 +90,35 @@ export type ScanWorkerStatus = {
   kind: "dispatch";
 } & z.infer<typeof dispatchSchema>;
 
-export function workerStatusFromEvent(
+export function scanProgressFromEvent(
   event: Readonly<Record<string, unknown>>,
-): ScanWorkerStatus | null {
-  if (event["type"] !== "item.completed" || !isRecord(event["item"])) {
-    return null;
-  }
-  const item = event["item"];
-  if (item["type"] === "agent_message") return dispatchStatus(item);
-  return null;
-}
-
-export function scanProgressUpdatesFromEvent(
-  event: Readonly<Record<string, unknown>>,
-): ScanProgress[] {
-  if (event["type"] !== "item.completed" || !isRecord(event["item"])) {
-    return [];
-  }
-  const item = event["item"];
-  const output =
-    item["type"] === "agent_message"
-      ? item["text"]
-      : item["type"] === "command_execution"
-        ? item["aggregated_output"]
-        : null;
-  return typeof output === "string" ? scanProgressUpdatesFromText(output) : [];
+): { updates: ScanProgress[]; workerStatus: ScanWorkerStatus | null } {
+  const item = event["type"] === "item.completed" ? event["item"] : null;
+  if (!isRecord(item)) return { updates: [], workerStatus: null };
+  const agent = item["type"] === "agent_message";
+  const output = agent
+    ? item["text"]
+    : item["type"] === "command_execution"
+      ? item["aggregated_output"]
+      : null;
+  return readMarkers(typeof output === "string" ? output : "", agent);
 }
 
 export function scanProgressUpdatesFromText(output: string): ScanProgress[] {
-  const updates: ScanProgress[] = [];
-  for (const payload of markerPayloads(output, SCAN_PROGRESS_PREFIX)) {
-    const parsed = scanProgressSchema.safeParse(parseJson(() => payload));
-    if (parsed.success) updates.push(parsed.data);
-  }
-  return updates;
+  return readMarkers(output, false).updates;
 }
 
-/** Read standalone markers outside Markdown fences. */
-function markerPayloads(text: string, prefix: string): string[] {
-  if (!text.includes(prefix)) return [];
-  const payloads: string[] = [];
-  let fence: { marker: string; length: number } | null = null;
+/** Read standalone markers outside Markdown fences in one pass. */
+function readMarkers(text: string, agent: boolean) {
+  const updates: ScanProgress[] = [];
+  if (
+    !text.includes(SCAN_PROGRESS_PREFIX) &&
+    !(agent && text.includes(WORKER_STATUS_PREFIX))
+  )
+    return { updates, workerStatus: null };
+  // Keep only a unique payload. A second marker makes dispatch ambiguous.
+  let dispatch: string | null | undefined;
+  let fence: string | null = null;
   for (const line of text.split(/\r\n?|\n/u)) {
     const delimiter = /^\s*(`{3,}|~{3,})(.*)$/u.exec(line);
     if (delimiter !== null) {
@@ -144,30 +126,27 @@ function markerPayloads(text: string, prefix: string): string[] {
       if (fence === null) {
         // A backtick fence cannot contain backticks in its info string.
         if (run[0] === "`" && delimiter[2]!.includes("`")) continue;
-        fence = { marker: run[0]!, length: run.length };
-      } else if (
-        run[0] === fence.marker &&
-        run.length >= fence.length &&
-        delimiter[2]!.trim() === ""
-      ) {
+        fence = run;
+      } else if (run.startsWith(fence) && delimiter[2]!.trim() === "") {
         fence = null;
       }
       continue;
     }
-    if (fence === null && line.startsWith(prefix)) {
-      payloads.push(line.slice(prefix.length));
+    if (fence !== null) continue;
+    if (line.startsWith(SCAN_PROGRESS_PREFIX)) {
+      const parsed = scanProgressSchema.safeParse(
+        parseJson(() => line.slice(SCAN_PROGRESS_PREFIX.length)),
+      );
+      if (parsed.success) updates.push(parsed.data);
+    } else if (agent && line.startsWith(WORKER_STATUS_PREFIX)) {
+      dispatch =
+        dispatch === undefined ? line.slice(WORKER_STATUS_PREFIX.length) : null;
     }
   }
-  return payloads;
-}
-
-function dispatchStatus(
-  item: Readonly<Record<string, unknown>>,
-): ScanWorkerStatus | null {
-  if (typeof item["text"] !== "string") return null;
-  const payloads = markerPayloads(item["text"], WORKER_STATUS_PREFIX);
-  const payload = payloads[0];
-  if (payloads.length !== 1 || payload === undefined) return null;
-  const parsed = dispatchSchema.safeParse(parseJson(() => payload));
-  return parsed.success ? { kind: "dispatch", ...parsed.data } : null;
+  const status =
+    dispatch && dispatchSchema.safeParse(parseJson(() => dispatch)).data;
+  return {
+    updates,
+    workerStatus: status ? { kind: "dispatch" as const, ...status } : null,
+  };
 }

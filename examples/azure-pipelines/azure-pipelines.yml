@@ -30,16 +30,17 @@ resources:
 
 variables:
   # Review and test upgrades against a full scan, a committed diff, and SARIF export.
-  codexSecurityVersion: "0.15.1"
+  codexSecurityVersion: "0.17.0"
   awsServiceConnection: codex-security-bedrock
   awsRegion: us-east-1
   bedrockModelId: REPLACE_WITH_APPROVED_MODEL_ID
   aws.rolecredential.maxduration: "3600"
   targetDirectory: $(Pipeline.Workspace)/s/scan-target
-  scanDirectory: $(Agent.TempDirectory)/codex-security/scan
-  reportDirectory: $(Agent.TempDirectory)/codex-security/reports
+  scanDirectory: $(Agent.TempDirectory)/codex-security-scan
+  reportDirectory: $(Agent.TempDirectory)/codex-security-reports
   scanExitCode: not-started
   sarifReady: "false"
+  reportsReady: "false"
 
 jobs:
   - job: scan
@@ -99,19 +100,26 @@ jobs:
           workingDirectory: $(targetDirectory)
           inlineScript: |
             set -euo pipefail
-            mkdir -p "$REPORT_DIRECTORY"
             args=(scan "$TARGET_DIRECTORY" --provider amazon-bedrock
               --model "$BEDROCK_MODEL_ID" --mode standard --effort high
               --codex 'responses_api_metadata.codex_security_integration="azure_pipelines"'
               --output-dir "$SCAN_DIRECTORY" --json)
             if [[ "$SCAN_MODE" == diff ]]; then
+              if [[ -z "${BASE_REVISION:-}" ]]; then
+                echo 'Diff scans require a nonempty base revision without Azure macros.' >&2
+                exit 2
+              fi
               args+=(--diff "$BASE_REVISION")
             fi
             if [[ "$FAIL_ON_SEVERITY" != none ]]; then
               args+=(--fail-on-severity "$FAIL_ON_SEVERITY")
             fi
+            umask 077
+            mkdir "$REPORT_DIRECTORY"
             status=0
-            codex-security "${args[@]}" > "$REPORT_DIRECTORY/result.json" || status=$?
+            # Reserve the task log for commands emitted by the pipeline.
+            codex-security "${args[@]}" > "$REPORT_DIRECTORY/result.json" \
+              2> "$REPORT_DIRECTORY/scan.log" || status=$?
             printf '##vso[task.setvariable variable=scanExitCode]%s\n' "$status"
             exit "$status"
         env:
@@ -120,7 +128,11 @@ jobs:
           REPORT_DIRECTORY: $(reportDirectory)
           BEDROCK_MODEL_ID: $(bedrockModelId)
           SCAN_MODE: ${{ parameters.scanMode }}
-          BASE_REVISION: ${{ parameters.baseRevision }}
+          # Check the queue parameter before Azure expands macros in the task environment.
+          ${{ if and(eq(parameters.scanMode, 'diff'), not(contains(parameters.baseRevision, '$('))) }}:
+            BASE_REVISION: ${{ parameters.baseRevision }}
+          ${{ else }}:
+            BASE_REVISION: ""
           FAIL_ON_SEVERITY: ${{ parameters.failOnSeverity }}
 
       - task: Bash@3
@@ -131,22 +143,15 @@ jobs:
           targetType: inline
           script: |
             set -euo pipefail
+            set -o noclobber
             codex-security export "$SCAN_DIRECTORY" --export-format sarif \
-              --source-root "$TARGET_DIRECTORY" --output "$REPORT_DIRECTORY/results.sarif"
+              --source-root "$TARGET_DIRECTORY" --output "$REPORT_DIRECTORY/results.sarif" \
+              > "$REPORT_DIRECTORY/export.log" 2>&1
             printf '##vso[task.setvariable variable=sarifReady]true\n'
         env:
           TARGET_DIRECTORY: $(targetDirectory)
           SCAN_DIRECTORY: $(scanDirectory)
           REPORT_DIRECTORY: $(reportDirectory)
-
-      - ${{ if parameters.publishToAdvancedSecurity }}:
-          - task: AdvancedSecurity-Publish@1
-            displayName: Publish SARIF to the target repository
-            condition: and(succeededOrFailed(), eq(variables['sarifReady'], 'true'))
-            inputs:
-              SarifsInputDirectory: $(reportDirectory)
-              Category: codex-security/${{ parameters.scanMode }}
-              WaitForProcessing: true
 
       - task: Bash@3
         name: stageReports
@@ -156,18 +161,72 @@ jobs:
           targetType: inline
           script: |
             set -euo pipefail
-            for report in report.md scan-manifest.json findings.json; do
-              if [[ -f "$SCAN_DIRECTORY/$report" ]]; then
-                cp "$SCAN_DIRECTORY/$report" "$REPORT_DIRECTORY/$report"
-              fi
-            done
+            python3 -I - <<'PY'
+            import os
+            import shutil
+            import stat
+            from pathlib import Path
+
+            # Pin each directory component without following links.
+            def open_directory(path):
+                path = Path(path)
+                if not path.is_absolute() or ".." in path.parts:
+                    raise ValueError("Expected an absolute directory path without '..'")
+                flags = os.O_DIRECTORY | os.O_NOFOLLOW
+                fd = os.open(path.anchor, flags)
+                for part in path.parts[1:]:
+                    child = os.open(part, flags, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                return fd
+
+            def regular(info):
+                return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+            reports = open_directory(os.environ["REPORT_DIRECTORY"])
+            # Both publishers read this directory, even after a partial run.
+            for name in os.listdir(reports):
+                if name not in ("result.json", "scan.log", "export.log", "results.sarif"):
+                    raise SystemExit("Unexpected file in the report directory.")
+                if not regular(os.lstat(name, dir_fd=reports)):
+                    raise SystemExit("Expected a regular, unlinked report file.")
+            try:
+                scan = open_directory(os.environ["SCAN_DIRECTORY"])
+            except FileNotFoundError:
+                raise SystemExit(0)  # The scan may have failed before writing reports.
+            for name in ("report.md", "scan-manifest.json", "findings.json"):
+                try:
+                    selected = os.lstat(name, dir_fd=scan)
+                except FileNotFoundError:
+                    continue
+                if not regular(selected):
+                    continue
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=scan)
+                with os.fdopen(fd, "rb") as source:
+                    opened = os.fstat(fd)
+                    if not regular(opened) or not os.path.samestat(selected, opened):
+                        raise SystemExit("Scan report changed while opening it.")
+                    out = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=reports)
+                    with os.fdopen(out, "wb") as dest:
+                        shutil.copyfileobj(source, dest)
+            PY
+            printf '##vso[task.setvariable variable=reportsReady]true\n'
         env:
           SCAN_DIRECTORY: $(scanDirectory)
           REPORT_DIRECTORY: $(reportDirectory)
 
+      - ${{ if parameters.publishToAdvancedSecurity }}:
+          - task: AdvancedSecurity-Publish@1
+            displayName: Publish SARIF to the target repository
+            condition: and(succeededOrFailed(), eq(variables['sarifReady'], 'true'), eq(variables['reportsReady'], 'true'))
+            inputs:
+              SarifsInputDirectory: $(reportDirectory)
+              Category: codex-security/${{ parameters.scanMode }}
+              WaitForProcessing: true
+
       - task: PublishPipelineArtifact@1
         displayName: Retain scan reports
-        condition: and(succeededOrFailed(), ne(variables['scanExitCode'], 'not-started'))
+        condition: and(succeededOrFailed(), eq(variables['reportsReady'], 'true'))
         inputs:
           targetPath: $(reportDirectory)
           artifact: codex-security

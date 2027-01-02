@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
@@ -45,9 +46,10 @@ function configurationPath(scanId: string): string {
 }
 
 /** Called after get-scan authorizes the caller's remediation claim. */
-export async function withAssignedAssessment(
-  context: JsonObject,
-): Promise<JsonObject> {
+export async function withAssignedAssessment({
+  sealManifestDigest,
+  ...context
+}: JsonObject): Promise<JsonObject> {
   const scan = asRecord(context.scan);
   if (!Array.isArray(scan?.findings)) return context;
   // Only a protected host record can supply this field.
@@ -72,6 +74,7 @@ export async function withAssignedAssessment(
       scan.scanId,
       scan.targetPath,
       [finding.occurrenceId],
+      typeof sealManifestDigest === "string" ? sealManifestDigest : undefined,
     );
     const assessments = saved.get(finding.occurrenceId);
     if (assessments?.length) finding.validationAssessments = assessments;
@@ -126,29 +129,37 @@ export async function bindValidationProviderConfiguration(
   await replaceArtifactText(path, JSON.stringify(configuration));
 }
 
-interface SavedValidation {
-  schemaVersion?: number;
-  attemptId?: string;
-  configuration: ValidationProviderConfiguration;
-  repositoryPath: string;
-  records: { items: JsonObject[] };
-  result: JsonObject & { report: string };
-  retry?: unknown[] | null;
-  polls?: JsonObject;
-}
+const providerConfiguration = z.looseObject({ provider: z.string() });
+
+// Older entries may omit fields. The SDK owns the opaque retry and poll shapes.
+const savedValidation = z.object({
+  schemaVersion: z.number().optional(),
+  attemptId: z.string().optional(),
+  sealManifestDigest: z.string().optional(),
+  configuration: z.unknown(),
+  repositoryPath: z.string(),
+  records: z.object({ items: z.array(z.unknown()) }),
+  result: z.looseObject({ report: z.string() }),
+  retry: z.array(z.unknown()).nullish(),
+  polls: z.unknown().optional(),
+});
+type SavedValidation = z.input<typeof savedValidation>;
 
 async function readSavedValidation(
   path: string,
   configuration: ValidationProviderConfiguration,
   repositoryPath: string,
+  sealManifestDigest: unknown,
 ): Promise<SavedValidation | undefined> {
-  let saved: SavedValidation;
+  let saved: unknown;
   try {
     saved = JSON.parse(await readFile(path, "utf8"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
   }
+  if (!savedValidation.validate(saved))
+    throw new Error("Invalid saved validation result.");
   if (
     JSON.stringify(saved.configuration) !== JSON.stringify(configuration) ||
     saved.repositoryPath !== repositoryPath
@@ -157,6 +168,11 @@ async function readSavedValidation(
       "Saved validation does not match this scan's provider configuration.",
     );
   }
+  if (
+    saved.sealManifestDigest !== undefined &&
+    saved.sealManifestDigest !== sealManifestDigest
+  )
+    throw new Error("Saved validation does not match the recorded scan seal.");
   // Legacy terminal conclusions and mixed retry lists may both attribute an
   // issue-wide verdict to one finding. Re-evaluate the whole batch from the
   // separate submission receipts only when completion is explicitly requested.
@@ -202,7 +218,10 @@ async function completedScanValidation(
         provider: "continuum",
         message: sharingConflict,
       };
-    configuration = JSON.parse(await readFile(path, "utf8"));
+    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (!providerConfiguration.validate(value))
+      throw new Error("Invalid saved validation provider configuration.");
+    configuration = value;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     return { status: "failed", message: String(error) };
@@ -214,7 +233,12 @@ async function completedScanValidation(
     const recordsPath = join(scanDir, "validation.json");
     const cachePath = `${configurationPath(scanId)}.result`;
     const readSaved = () =>
-      readSavedValidation(cachePath, configuration, repositoryPath);
+      readSavedValidation(
+        cachePath,
+        configuration,
+        repositoryPath,
+        sealManifestDigest,
+      );
     if (!resolveProvider) {
       const saved = await readSaved();
       if (!saved) return;
@@ -300,7 +324,7 @@ async function completedScanValidation(
             records,
             retry,
             polls,
-          } = await assessPluginFindings(
+          } = (await assessPluginFindings(
             configuration,
             findings,
             {
@@ -310,12 +334,17 @@ async function completedScanValidation(
               resolveHostPaths: protectedHostPathResolver,
             },
             resolveProvider,
-            saved?.retry,
+            saved?.retry ?? undefined,
             saved?.result.status === "outdated"
               ? saved.records.items
               : undefined,
             saved?.polls,
-          );
+          )) satisfies {
+            providerName: string;
+            status: "complete" | "incomplete";
+            summary: string;
+            records: { items: readonly { itemId: string }[] };
+          };
           const result = {
             status,
             provider: providerName,
@@ -329,6 +358,7 @@ async function completedScanValidation(
           saved = {
             schemaVersion: continuumAssessmentVersion,
             attemptId: randomUUID(),
+            sealManifestDigest,
             configuration,
             repositoryPath,
             records,

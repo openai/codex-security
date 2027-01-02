@@ -1,13 +1,30 @@
-import { scanUuid, workbenchArgs } from "./workbench-arguments.js";
+import { scanLookup, workbenchArgs } from "./workbench-arguments.js";
 import { isNonEmptyString } from "./value.js";
 import { lstat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import type { JsonObject } from "./config.js";
 import { CodexSecurityError } from "./errors.js";
 import { isRecord as isJsonObject } from "./record.js";
-import { expandHome } from "./runtime.js";
+import { bundledPluginRoot, expandHome } from "./runtime.js";
+import { scanLogSource, type ScanSession } from "./scan-logs.js";
+import { savedScanWorkbench } from "./saved-scan-bootstrap.js";
 
 export type SavedScan = JsonObject & { scanId: string; scanDir: string };
+
+/** Read the saved thread associations for a scan ID reported by onLifecycle. */
+export async function readScanSessions(
+  scanId: string,
+  options: { environment?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
+): Promise<ScanSession[]> {
+  const workbench = await savedScanWorkbench(scanId, {
+    environment: options.environment ?? process.env,
+    pluginRoot: await bundledPluginRoot(),
+    currentDirectory: process.cwd(),
+    signal: options.signal,
+  });
+  const { scan } = await workbench(workbenchArgs("get-scan", { scanId }));
+  return scanLogSource.parse(scan).rolloutSessions ?? [];
+}
 
 export interface SavedScanDependencies {
   currentDirectory(): string;
@@ -72,12 +89,12 @@ export function requireSelectedScan(
 ) {
   if (requested && requested === returned) return;
   if (allowLookup) {
-    const uuid = scanUuid(requested, "lookup");
+    const lookup = scanLookup(requested);
     if (
-      uuid
-        ? returned === uuid
-        : [...requested].length >= 8 &&
-          returned.startsWith(requested.toLowerCase())
+      lookup &&
+      (lookup.uuid !== undefined
+        ? returned === lookup.uuid
+        : returned.startsWith(lookup.prefix))
     )
       return;
   }

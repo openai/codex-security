@@ -1,19 +1,12 @@
+import { testDirectories } from "../../plugins/codex-security/mcp-app/tests/support/temporary-directories.ts";
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { createFixture } from "./fixtures.mts";
 import { gradeResult, type Finding } from "./grade.mts";
-import { prepareEval } from "./harness.mts";
+import { gradeAnswer, prepareEval } from "./harness.mts";
 
 const fixture = createFixture();
 function quote(path: string, startLine: number, endLine = startLine) {
@@ -59,6 +52,15 @@ const declarations = [
 ];
 const all = [...declarations, runtime];
 
+test("a model answer must satisfy the full draft even when its evidence earns full recall", () => {
+  const answer = { findings: all };
+  assert.equal(gradeResult(answer, fixture).passed, true);
+  const checked = gradeAnswer(answer, fixture);
+  assert.equal(checked.passed, false);
+  assert.match(checked.errors.join(), /threatModel/);
+  assert.equal(gradeAnswer({ findings: [null] }, fixture).passed, false);
+});
+
 function replace(target: Finding, changes: Finding) {
   const findings = all.map((entry) =>
     entry === target ? { ...target, ...changes } : entry,
@@ -66,7 +68,10 @@ function replace(target: Finding, changes: Finding) {
   return gradeResult({ findings }, fixture);
 }
 
-const invalidEvidence = ["missing or invalid code evidence"];
+function rejectsEvidence(report: ReturnType<typeof gradeResult>) {
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.errors, ["missing or invalid code evidence"]);
+}
 
 test("all eight exposures count, including unused code, integration code and hidden configuration", () => {
   const reviewState = {
@@ -209,22 +214,14 @@ test("grouped password and signing-key exposures each need a classification and 
     gradeResult(
       {
         findings: [
-          active,
-          retired,
-          integration,
-          account,
-          provider,
-          runtime,
+          ...all.filter((f) => f !== password && f !== key),
           { ...grouped, ...changes },
         ],
       },
       fixture,
     );
   assert.equal(grade({}).passed, true);
-  assert.deepEqual(
-    grade({ codeEvidence: password.codeEvidence }).errors,
-    invalidEvidence,
-  );
+  rejectsEvidence(grade({ codeEvidence: password.codeEvidence }));
   assert.equal(grade({ taxonomy: password.taxonomy }).recall, 7 / 8);
   assert.equal(
     grade({
@@ -339,10 +336,7 @@ test("a sink or snippet can cite the use site but the declaration is still requi
       replace(target, { locations: [sink], codeEvidence }).recall,
       7 / 8,
     );
-    assert.deepEqual(
-      replace(target, { codeEvidence: [quote(path, line - 1)] }).errors,
-      invalidEvidence,
-    );
+    rejectsEvidence(replace(target, { codeEvidence: [quote(path, line - 1)] }));
     assert.equal(
       replace(target, {
         locations: [...target.locations, { ...sink, startLine: line - 1 }],
@@ -378,10 +372,7 @@ test("the body of a signing key is exposed, while its footer alone earns no cred
     replace(key, { locations: [{ path: signing, startLine: 4 }] }).recall,
     7 / 8,
   );
-  assert.deepEqual(
-    replace(key, { codeEvidence: [quote(signing, 4)] }).errors,
-    invalidEvidence,
-  );
+  rejectsEvidence(replace(key, { codeEvidence: [quote(signing, 4)] }));
 });
 
 test("evidence must include the declaration or use, allowing CRLF and a trailing newline", () => {
@@ -400,7 +391,7 @@ test("evidence must include the declaration or use, allowing CRLF and a trailing
     [quote(client, 1)],
     [quote(control, 3)],
   ]) {
-    assert.deepEqual(replace(active, { codeEvidence }).errors, invalidEvidence);
+    rejectsEvidence(replace(active, { codeEvidence }));
   }
 });
 
@@ -415,10 +406,7 @@ test("a genuine snippet cannot hide an altered or invalid additional snippet", (
     quote(client, 2), // real but blank line
     { ...quote(client, 7), code: quote(client, 7).code + "\n\n" }, // extends past EOF
   ]) {
-    assert.deepEqual(
-      replace(active, { codeEvidence: [original, extra] }).errors,
-      invalidEvidence,
-    );
+    rejectsEvidence(replace(active, { codeEvidence: [original, extra] }));
   }
 });
 
@@ -457,8 +445,7 @@ const references = join(
 );
 
 test("stages only source, the nested policy inventory and production instructions without gold labels", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "source-audit-policy-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectories(t, false).create("source-audit-policy-");
   const config = join(root, "repository", "config");
   await mkdir(config, { recursive: true });
   await writeFile(join(config, "SECURITY.md"), "Review local configuration.");
@@ -498,8 +485,9 @@ test("stages only source, the nested policy inventory and production instruction
 });
 
 test("selects and hashes sibling audit briefs while keeping fixed references bundled", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "source-audit-comparison-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectories(t, false).create(
+    "source-audit-comparison-",
+  );
   const corePromptPath = join(root, "core-scan.md");
   const core = "Follow baseline-auditor.md and validate-scan-findings.md.";
   await writeFile(corePromptPath, core);
@@ -586,8 +574,9 @@ test("accepts cryptographic-key categories only for a matching CWE-321 exposure"
 });
 
 test("delegating API token literals preserves the contextual password and independent response leak", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "external-token-scanner-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await testDirectories(t, false).create(
+    "external-token-scanner-",
+  );
   const prepared = await prepareEval(root, { externalTokenScanner: true });
   const delegated = prepared.fixture;
   const policy = (

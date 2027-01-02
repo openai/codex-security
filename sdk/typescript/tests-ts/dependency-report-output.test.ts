@@ -1,9 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   assembleExploitabilityReport,
   completedVulnerability,
+  incompleteVulnerability,
   runPreparedAnalyzers,
   withDependencyCheckOutput,
   writeDependencyReportFile,
@@ -13,16 +15,14 @@ import { synthesizeVulnerabilityResult } from "../src/validation/report/synthesi
 import { renderDependencyReport } from "../src/validation/report/renderer.js";
 import {
   renderDependencyReportMarkdown,
-  summarizeDependencyReport,
+  renderDependencyReportSummary,
 } from "../src/validation/report/text.js";
-import { prepareDependencyReport } from "../src/validation/report/model.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   partialSearch,
   repositoryReport,
   repositoryBatch,
   reviewedBatch,
-  terminalSummary,
   reviewed,
   report,
   unresolved,
@@ -138,8 +138,7 @@ test("failed synthesis retains completed searches and its reason when another an
       },
     },
   );
-  const model = prepareDependencyReport(output);
-  expect(summarizeDependencyReport(model)).toContain(
+  expect(renderDependencyReportSummary(output)).toContain(
     "Investigation blocked · " + reason,
   );
   await using dir = await scopedTemporaryDirectory("blocked-search-");
@@ -150,6 +149,50 @@ test("failed synthesis retains completed searches and its reason when another an
     expect(saved).toContain(reason);
     expect(saved).toContain(searchDetail);
     expect(saved).toContain("receipt:lookup");
+  }
+});
+
+test("only the blocked advisory shows its escaped scope and evidence", () => {
+  const block = {
+    status: "blocked" as const,
+    code: "INVESTIGATION_BLOCKED" as const,
+    reason: "Lookup unavailable.",
+    affectedScope: "<worker>",
+    evidenceReferences: ["<receipt>", "record-2"],
+  };
+  const raw = reviewedBatch("npm:fixture-parser", {
+    status: "blocked",
+    reason: block.reason,
+    vulnerabilities: [
+      incompleteVulnerability(
+        { kind: "advisory", id: "issue-a" },
+        "repository",
+        { block },
+      ),
+      incompleteVulnerability(
+        { kind: "advisory", id: "issue-b" },
+        "repository",
+        { pending: "Not started." },
+      ),
+    ],
+  });
+  const html = renderDependencyReport(raw).split(/<section class="advisory" /u);
+  const markdown = renderDependencyReportMarkdown(raw).split(/^## /mu);
+  for (const [sections, scope, receipt] of [
+    [html, "&lt;worker&gt;", "&lt;receipt&gt;"],
+    [markdown, "\\<worker\\>", "\\<receipt\\>"],
+  ] as const) {
+    expect(sections).toHaveLength(3);
+    for (const value of [
+      "Affected scope",
+      scope,
+      "Evidence references",
+      receipt,
+      "record-2",
+    ]) {
+      expect(sections[1]).toContain(value);
+      expect(sections[2]).not.toContain(value);
+    }
   }
 });
 
@@ -412,6 +455,22 @@ test("canceling a report save before publication leaves the name available", asy
   expect(JSON.parse(await readFile(path, "utf8"))).toEqual(data);
 });
 
+test("saving without hard links still preserves the first report", async () => {
+  await using dir = await scopedTemporaryDirectory("report-links-");
+  const path = join(dir.path, "output.json");
+  const data = repositoryReport(report([]));
+  using link = spyOn(fs, "link").mockRejectedValue({ code: "ENOTSUP" });
+  await writeDependencyReportFile(path, data, signal);
+  expect(link).toHaveBeenCalled();
+  await expect(
+    writeDependencyReportFile(path, "other", signal),
+  ).rejects.toMatchObject({ code: "EEXIST" });
+  expect(JSON.parse(await readFile(path, "utf8"))).toEqual(data);
+  if (process.platform !== "win32")
+    expect((await stat(path)).mode & 0o077).toBe(0);
+  expect(await readdir(dir.path)).toEqual(["output.json"]);
+});
+
 test("failed rendering and concurrent saves do not replace another report", async () => {
   await using dir = await scopedTemporaryDirectory("report-files-");
   const path = join(dir.path, "report.html");
@@ -489,7 +548,7 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
   );
   const batch = repositoryBatch({ ...input, limitations: [gap] });
   const original = structuredClone(input.searches);
-  const first = terminalSummary(reviewedBatch(input.cve, batch));
+  const first = renderDependencyReportSummary(reviewedBatch(input.cve, batch));
   expect(first).toContain(gap);
   expect(first.split("builds · unavailable at startup")).toHaveLength(2);
   expect(first).not.toContain("Earlier startup failure.");
@@ -528,7 +587,7 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
         },
       },
     );
-    const blocked = terminalSummary(raw);
+    const blocked = renderDependencyReportSummary(raw);
     expect(blocked).toContain("Investigation blocked · Synthesis unavailable");
     expect(blocked).not.toContain("builds");
     expect(blocked).toContain("deployments · skipped · No lookup.");
@@ -536,7 +595,7 @@ test("the terminal clears a missed MCP source after a successful lookup", async 
       original,
     );
     raw.vulnerabilities[0]!.analyses.reverse();
-    expect(terminalSummary(raw)).toEqual(blocked);
+    expect(renderDependencyReportSummary(raw)).toEqual(blocked);
   }
 });
 
@@ -569,6 +628,8 @@ test("an unrelated or failed receipt cannot clear an unavailable evidence source
         }),
       ],
     });
-    expect(terminalSummary(raw)).toContain("builds · unavailable at startup");
+    expect(renderDependencyReportSummary(raw)).toContain(
+      "builds · unavailable at startup",
+    );
   }
 });

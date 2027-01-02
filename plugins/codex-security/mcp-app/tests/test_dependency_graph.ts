@@ -241,16 +241,17 @@ test("text leads stay out of automatic lookup and explicit questions distinguish
   graph.requestServices([file, lead]);
   assert.equal(detailFor(graph, lead).service_lookup, "pending");
   const miss = { path: file, services: [], source: "catalog#miss" };
-  const unresolved = {
-    path: lead,
-    reason: "unavailable",
-    source: "catalog#error",
-  };
-  graph.resolveServices([miss, { ...unresolved, status: "unresolved" }]);
+  const unresolved = { path: lead, source: "catalog#error" };
+  graph.resolveServices([
+    miss,
+    { ...unresolved, services: [], complete: false },
+  ]);
   const queue = graph.serviceResolution();
   graph.resolveServices([miss]);
   assert.deepEqual(graph.serviceResolution(), queue);
-  assert.deepEqual(queue.unresolved_paths, [unresolved]);
+  assert.deepEqual(queue.unresolved_paths, [
+    { ...unresolved, reason: "Catalog coverage is incomplete." },
+  ]);
   assert.equal(queue.pending, 0);
   assert.equal(queue.checked, 1);
   const checked = detailFor(graph, file);
@@ -262,46 +263,44 @@ test("text leads stay out of automatic lookup and explicit questions distinguish
   assert.equal(detailFor(graph, lead).service_lookup, "unresolved");
   assert.deepEqual(detailFor(graph, lead).evidence, []);
 });
-test("cited directory answers cover past and future files while retaining overlapping applications", () => {
+
+test("project lookups link each scoped service only to its verified file", () => {
   const graph = new EvidenceGraph();
-  const paths = ["src/a.js", "src/nested/b.js", "src2/c.js"];
-  graph.addTrace(trace(...paths.map(callIn)));
-  const first = {
-    path: paths[0],
-    directory: "src",
-    services: [{ name: "worker", scope: "one" }],
-    source: "catalog#one",
-  };
-  const second = {
-    path: paths[1],
-    directory: "src/nested",
-    services: [{ name: "worker", scope: "two" }],
-    source: "catalog#two",
-  };
-  graph.resolveServices([first, second]);
-  graph.requestServices(["src/nested/new.js"]);
-  assert.deepEqual(graph.serviceResolution().paths, ["src2/c.js"]);
-  assert.equal(graph.serviceResolution().checked, 3);
+  const project = "src";
+  const files = [file, "src/nested/main.ts"];
+  const earlier = "src/other.ts";
+  const later = "src/nested/new.ts";
+  graph.addTrace(trace(...[...files, earlier].map(callIn)));
+  graph.requestServices([...files, earlier], project);
+  const answers = files.map((path, index) => ({
+    path,
+    project,
+    services: [{ name: "worker", scope: String(index) }],
+    source: "catalog#" + index,
+  }));
+  graph.resolveServices(answers);
+  graph.addTrace(trace(callIn(later)));
+  graph.requestServices([later], project);
+  const resolved = graph.serviceResolution();
+  assert.equal(resolved.checked, 2);
+  assert.deepEqual(resolved.paths, [earlier, later]);
+  for (const sibling of resolved.paths)
+    assert.deepEqual(detailFor(graph, sibling).evidence, []);
   assert.deepEqual(
-    detailFor(graph, "src/nested/new.js").evidence.map((f) => [
-      f.source,
-      f.to?.name,
+    matchesFor(graph, "worker").map(({ id, scope }) => [
+      scope,
+      sources(graph, id),
     ]),
     [
-      ["catalog#one", "src"],
-      ["catalog#two", "src/nested"],
+      ["0", [file]],
+      ["1", ["src/nested/main.ts"]],
     ],
   );
-  const workers = matchesFor(graph, "worker");
-  assert.deepEqual(
-    workers.map((n) => n.scope),
-    ["one", "two"],
-  );
-  assert.deepEqual(sources(graph, workers[0]!.id), paths.slice(0, 2));
-  assert.deepEqual(sources(graph, workers[1]!.id), [paths[1]]);
-  const revision = graph.serviceResolution().revision;
-  graph.resolveServices([first, second]);
-  assert.equal(graph.serviceResolution().revision, revision);
+  graph.resolveServices(answers);
+  assert.deepEqual(graph.serviceResolution(), resolved);
+  graph.requestServices([file], "another-project");
+  graph.resolveServices(answers);
+  assert.equal(detailFor(graph, file).service_lookup, "pending");
 });
 
 test("invalid answers leave the whole batch pending and a truncated graph reports incomplete coverage", () => {
@@ -313,18 +312,29 @@ test("invalid answers leave the whole batch pending and a truncated graph report
     () => graph.resolveServices([miss, { ...miss, path: "not-queued.ts" }]),
     /No service question/,
   );
+  const directory = {
+    path: "src/other.ts",
+    directory: "src",
+    services: [{ name: "reader" }],
+  };
+  for (const answer of [
+    directory,
+    { ...directory, services: [] },
+    { ...directory, directory: "sr" },
+  ])
+    assert.throws(() => graph.resolveServices([miss, answer]), /directory/u);
+  const invalid = {
+    path: "src/other.ts",
+    services: [],
+    status: "unresolved",
+    reason: " ",
+  };
   assert.throws(
-    () => graph.resolveServices([{ ...miss, directory: "src" }]),
-    /directory mapping/,
-  );
-  assert.throws(
-    () =>
-      graph.resolveServices([
-        { ...miss, directory: "sr", services: [{ name: "reader" }] },
-      ]),
-    /directory mapping/,
+    () => graph.resolveServices([miss, invalid]),
+    /Invalid catalog answer/u,
   );
   assert.deepEqual(graph.serviceResolution(), initial);
+  assert.deepEqual(detailFor(graph, file).evidence, []);
   const tiny = new EvidenceGraph(900);
   tiny.requestServices([file]);
   tiny.resolveServices([{ ...miss, source: "x".repeat(2048) }]);

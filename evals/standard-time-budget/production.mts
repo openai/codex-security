@@ -1,13 +1,11 @@
 import { hash, randomUUID } from "node:crypto";
 import { cp, mkdir, readFile, rm } from "node:fs/promises";
 import { join, relative } from "node:path";
-import * as sdk from "../../sdk/typescript/dist/api.js";
 import { deepScanOptions } from "../../sdk/typescript/dist/deep-config.js";
 import {
   codexExecutableReadPaths,
   resolveCodexCommand,
 } from "../../sdk/typescript/dist/runtime.js";
-import type { CodexSecurity as Client } from "../../sdk/typescript/src/api.js";
 import type { PreparedStandardEval } from "./fixtures.mts";
 import { gradeResult, type Result } from "./grade.mts";
 import {
@@ -15,9 +13,10 @@ import {
   type RunReport,
   type Variant,
 } from "./experiment.mts";
+import { loadApi } from "../../sdk/typescript/scripts/eval-sdk.mjs";
 
 const { CodexSecurity, DEFAULT_DEPENDENCIES, scanAuthentication } =
-  sdk as unknown as typeof import("../../sdk/typescript/src/api.js");
+  await loadApi();
 type Dependencies = NonNullable<ConstructorParameters<typeof CodexSecurity>[1]>;
 
 export async function snapshotCodexExecutable(environment: NodeJS.ProcessEnv) {
@@ -99,7 +98,7 @@ export function createStandardRunner({
   createClient?: (
     config: ConstructorParameters<typeof CodexSecurity>[0],
     dependencies: Dependencies,
-  ) => Pick<Client, "run" | "close">;
+  ) => Pick<InstanceType<typeof CodexSecurity>, "run" | "close">;
   createCodex?: Dependencies["createCodex"];
 }): StandardRunner {
   return async (prepared, options) => {

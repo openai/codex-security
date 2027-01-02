@@ -1,7 +1,7 @@
 # Multi-pass patching
 
-Run these commands from the root of a clean Git checkout. They apply the
-best qualifying patch.
+Run these commands from the root of a clean Git checkout. The CLI applies
+the best reviewed patch.
 
 ```bash
 cs patch finding.md --mode multi-pass
@@ -23,8 +23,13 @@ nested submodules. Extra files, even ignored ones, can affect the review.
 Keep them outside the submodule or omit `--create-pr` for a local patch.
 
 Three read-only reviewers check completeness, behavior and maintainability.
-The judge scores each patch. **7/10** qualifies and **9/10** or higher ends
-the search early. The default limit is three rounds per finding.
+The [scoring rubric](../plugins/codex-security/multi-pass/prompt/scoring/latest.txt)
+rates a fix as missing or incorrect (0–3), substantially flawed or uncertain
+(4–6), plausible with unresolved risk (7–8), or complete based on the
+available evidence (9–10).
+
+The judge selects a patch for the round at **7/10** or higher. A score of
+**9/10** or higher ends the search early. The default limit is three rounds.
 
 - **Serial** (default) refines one patch even after rejection. After multiple
   rounds the judge reassesses earlier patches.
@@ -57,12 +62,15 @@ materials the coordinator provides for that role. Reviewers get one patch
 each. The judge compares all candidates and reviews. Later solvers get
 completed round results without agent transcripts.
 
-You get the reviewed diff, PR description and remaining risks. The skill
-leaves your checkout unchanged and has no automatic checkpoint or resume.
+The skill returns the best reviewed diff, PR description, score and remaining
+risks. It leaves your checkout unchanged and has no automatic checkpoint or
+resume.
 
 ## Review and resume
 
-In the CLI, use `--json` for scores, checks and limitations. Progress goes to stderr.
+The CLI shows the score and the judge’s full feedback in the terminal and
+any draft PR or merge request.
+Use `--json` for each patch’s `score`, `feedback`, checks and limitations.
 Repeat the command with the same checkout and options to resume. A missing
 tree check resumes at the judge, reusing completed reviews. Submodule edits
 start a new checkpoint. Keep checkpoints private because they contain source

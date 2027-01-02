@@ -14,12 +14,9 @@ import {
 } from "../analyzers/repository/review-queue.js";
 import {
   checkReportSchema,
-  type CheckReport,
   type ExploitabilityAnalysis,
   type ExploitabilityResult,
-  type FirstPartyReport,
 } from "./schema.js";
-import type { DependencyTarget } from "../source-identity.js";
 import { compareTimestamps } from "../../timestamps.js";
 import { canonicalJson, isRecord } from "../../record.js";
 import { dependencyRecordHash } from "../record-hash.js";
@@ -90,7 +87,6 @@ function capturedObservations(analysis: ExploitabilityAnalysis) {
 }
 export type { ExploitabilityAnalysis };
 export type Advisory = FrozenDependencyAdvisory & { overview?: string };
-export type Blocked = { reason: string };
 type Source = DependencyUse["evidence"][number];
 export type Excerpt = Source & { text: string; citationIndex: number };
 export type Citation = Excerpt | (Source & { text?: never });
@@ -129,27 +125,9 @@ export type Finding = Entry &
       }
     | { kind: "coverage"; item: WithExcerpts<DependencyCoverageDisposition> }
   );
-export type Section = {
-  title: string;
-  firstParty?: FirstPartyReport["vulnerabilities"][number];
-  result?: ExploitabilityResult | null;
-  resultFindingIds?: string[];
-  analyses: ExploitabilityAnalysis[];
-  observations: ReportObservation[];
-  target?: DependencyTarget;
-  blocked?: Blocked;
-  pending?: boolean;
-  prepared?: PreparedCheck;
-};
-export type Report = {
-  status: "complete" | "blocked";
-  reason?: string;
-  target?: DependencyTarget;
-  title: string;
-  subjectKind: CheckReport["subject"]["kind"];
-  description?: string;
-  sections: Section[];
-};
+export type Report = ReturnType<typeof prepareDependencyReport>;
+export type Section = Report["sections"][number];
+
 export const conditionLabels = {
   met: "Met",
   unknown: "Unknown",
@@ -173,7 +151,7 @@ export const verdictOrder: DependencyVerdict[] = findingOrder.filter(
   (state) => state !== "unresolved",
 );
 
-export function prepareDependencyReport(value: unknown): Report {
+export function prepareDependencyReport(value: unknown) {
   const report = checkReportSchema.parse(value);
   const reason = "reason" in report ? report.reason : undefined;
   const title =
@@ -182,96 +160,95 @@ export function prepareDependencyReport(value: unknown): Report {
       : report.subject.kind === "package"
         ? `${report.subject.ecosystem}:${report.subject.name}`
         : "First-party findings";
-  const sections = report.vulnerabilities.map(
-    (vulnerability, index): Section => {
-      if (vulnerability.kind === "finding")
-        return {
-          title: `${vulnerability.id} · ${vulnerability.title}`,
-          firstParty: vulnerability,
-          result: vulnerability.result,
-          analyses: [],
-          observations: [],
-        };
-      const { analyses, findings } = vulnerability;
-      const ids = findings.map((_, i) => "use-" + (index + 1) + "-" + (i + 1));
-      const prepared: PreparedCheck = { findings: [], dismissed: [] };
-      const observations: ReportObservation[] = [];
-      let dispositionIndex = 0;
-      for (const analysis of analyses) {
-        const { analyzer, coverage, audit } = analysis;
-        const captures = capturedObservations(analysis);
-        observations.push(...captures.values());
-        const reviews = new Map(
-          audit?.reviews?.map((r) => [r.assessmentId, r.reason]),
-        );
-        const rows: Finding[] = [];
-        for (const [i, item] of findings.entries()) {
-          if (item.analyzer === analyzer)
-            rows.push({
-              ...prepareEntry(item, item.proof),
-              id: ids[i]!,
-              kind: "use",
-              analyzer,
-              item,
-            });
-        }
-        for (const item of coverage?.dispositions ?? []) {
+  const sections = report.vulnerabilities.map((vulnerability, index) => {
+    const result: ExploitabilityResult | null = vulnerability.result;
+    if (vulnerability.kind === "finding")
+      return {
+        title: `${vulnerability.id} · ${vulnerability.title}`,
+        firstParty: vulnerability,
+        result,
+        analyses: [],
+        observations: [],
+      };
+    const { analyses, findings } = vulnerability;
+    const ids = findings.map((_, i) => "use-" + (index + 1) + "-" + (i + 1));
+    const prepared: PreparedCheck = { findings: [], dismissed: [] };
+    const observations: ReportObservation[] = [];
+    let dispositionIndex = 0;
+    for (const analysis of analyses) {
+      const { analyzer, coverage, audit } = analysis;
+      const captures = capturedObservations(analysis);
+      observations.push(...captures.values());
+      const reviews = new Map(
+        audit?.reviews?.map((r) => [r.assessmentId, r.reason]),
+      );
+      const rows: Finding[] = [];
+      for (const [i, item] of findings.entries()) {
+        if (item.analyzer === analyzer)
           rows.push({
-            ...prepareEntry(item),
-            id: "coverage-" + (index + 1) + "-" + ++dispositionIndex,
-            kind: "coverage",
+            ...prepareEntry(item, item.proof),
+            id: ids[i]!,
+            kind: "use",
             analyzer,
             item,
           });
-        }
-        prepareEvidence(analysis, rows);
-        for (const finding of rows) {
-          const id = finding.item.conclusionClaim?.id;
-          if (id) finding.reviewReason = reviews.get(id);
-          if (finding.item.observationId)
-            finding.capture = captures.get(finding.item.observationId);
-          if (finding.kind === "coverage" && finding.item.kind === "dismissed")
-            prepared.dismissed.push(finding);
-          else prepared.findings.push(finding);
-        }
       }
-      // Stable sorting keeps findings with the same verdict in input order.
-      const rank = (f: Finding) => findingOrder.indexOf(findingState(f));
-      prepared.findings.sort((a, b) => rank(a) - rank(b));
-      // Synthesis can remain pending after an analyzer has already finished.
-      const status =
-        vulnerability.status === "pending" &&
-        analyses.some((a) => a.status === "complete")
-          ? "blocked"
-          : vulnerability.status;
-      const section: Section = {
-        title:
-          vulnerability.kind === "advisory"
-            ? vulnerability.id
-            : "Supplied advisory",
-        result: vulnerability.result,
-        analyses,
-        observations,
-        target: report.target,
-        resultFindingIds: vulnerability.result?.findingRefs
-          .map((ref) => ids[ref])
-          .filter((id): id is string => !!id),
-        prepared,
-        pending: status === "pending",
-        blocked:
-          status !== "complete"
-            ? {
-                reason:
-                  analyses.find((a) => a.status === status && a.reason)
-                    ?.reason ??
-                  reason ??
-                  "Investigation did not complete.",
-              }
-            : undefined,
-      };
-      return section;
-    },
-  );
+      for (const item of coverage?.dispositions ?? []) {
+        rows.push({
+          ...prepareEntry(item),
+          id: "coverage-" + (index + 1) + "-" + ++dispositionIndex,
+          kind: "coverage",
+          analyzer,
+          item,
+        });
+      }
+      prepareEvidence(analysis, rows);
+      for (const finding of rows) {
+        const id = finding.item.conclusionClaim?.id;
+        if (id) finding.reviewReason = reviews.get(id);
+        if (finding.item.observationId)
+          finding.capture = captures.get(finding.item.observationId);
+        if (finding.kind === "coverage" && finding.item.kind === "dismissed")
+          prepared.dismissed.push(finding);
+        else prepared.findings.push(finding);
+      }
+    }
+    // Stable sorting keeps findings with the same verdict in input order.
+    const rank = (f: Finding) => findingOrder.indexOf(findingState(f));
+    prepared.findings.sort((a, b) => rank(a) - rank(b));
+    // Synthesis can remain pending after an analyzer has already finished.
+    const status =
+      vulnerability.status === "pending" &&
+      analyses.some((a) => a.status === "complete")
+        ? "blocked"
+        : vulnerability.status;
+    return {
+      title:
+        vulnerability.kind === "advisory"
+          ? vulnerability.id
+          : "Supplied advisory",
+      result,
+      analyses,
+      observations,
+      target: report.target,
+      resultFindingIds: vulnerability.result?.findingRefs
+        .map((ref) => ids[ref])
+        .filter((id): id is string => !!id),
+      prepared,
+      incomplete:
+        status !== "complete"
+          ? {
+              status,
+              heading:
+                status === "pending" ? "Not started" : "Investigation blocked",
+              reason:
+                analyses.find((a) => a.status === status && a.reason)?.reason ??
+                reason ??
+                "Investigation did not complete.",
+            }
+          : undefined,
+    };
+  });
   return {
     status: report.status,
     reason,
@@ -381,6 +358,26 @@ export function captureFields(
       query?.window && query.window.start + " to " + query.window.end,
     ],
   ];
+}
+
+export function blockMetadata(
+  analysis: ExploitabilityAnalysis,
+): [string, string][] {
+  const block = analysis.audit?.block;
+  if (analysis.status !== "blocked" || !block) return [];
+  // Older reports can contain just the reason. Other block fields are optional.
+  const { affectedScope, evidenceReferences } = block;
+  const fields: [string, string][] = [];
+  if (typeof affectedScope === "string" && affectedScope)
+    fields.push(["Affected scope", affectedScope]);
+  if (Array.isArray(evidenceReferences)) {
+    const references = evidenceReferences.filter(
+      (id) => typeof id === "string",
+    );
+    if (references.length)
+      fields.push(["Evidence references", references.join(" · ")]);
+  }
+  return fields;
 }
 
 export function searchMetadata(s: DependencySearch): [string, string | null][] {

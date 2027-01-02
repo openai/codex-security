@@ -1,18 +1,18 @@
+import { fixtureGit } from "./support/git-fixture.mjs";
 import { available, nativeRules } from "./support/native-trace-rules.ts";
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
 import fs, { mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test, { after, type TestContext } from "node:test";
-import { promisify } from "node:util";
 
 import { localProvider as createProvider } from "../src/dependency-trace/provider.ts";
 import { importSource, syncBuiltinMocks } from "./import-module.ts";
 import { traceResponse } from "../src/dependency-trace/response.ts";
 import { createDependencyTracer } from "../src/dependency-trace/trace.ts";
 import type { TraceScope } from "../src/dependency-trace/types.ts";
-import { traceDirectories, writeSources } from "./support/dependency-trace.ts";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { writeSources } from "./support/dependency-trace.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 
 function localProvider(root: string) {
   const provider = createProvider(root);
@@ -34,9 +34,33 @@ const file: TraceScope = {
 };
 const search: TraceScope = { ...file, kind: "search", path: "." };
 
+test("malformed native diagnostics cannot certify a complete trace", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX fixture");
+  const dirs = testDirectories(t);
+  const root = await dirs.create("native-source-");
+  const bin = await dirs.create("native-tool-");
+  await writeFile(join(root, "example.py"), "print(1)");
+  const reply = {
+    results: [],
+    errors: { diagnostic: "incomplete" },
+    paths: { scanned: ["input-0.py"] },
+  };
+  await writeFile(
+    join(bin, "opengrep"),
+    `#!/bin/sh
+if [ "$1" = --version ]; then echo fixture; else echo '${JSON.stringify(reply)}'; fi
+`,
+    { mode: 0o700 },
+  );
+  t.after(replaceEnvironment({ PATH: bin }));
+  const result = await localProvider(root).run(file, signal);
+  assert.equal(result.complete, false);
+  assert.match(result.reason ?? "", /Invalid OpenGrep result/);
+});
+
 test("project references cite launch and CI records without assigning ownership", async (t) => {
   if (!rg) return t.skip("rg required");
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("project-references-");
   const { findProjectReferences } = localProvider(root);
 
@@ -77,7 +101,7 @@ test("project references cite launch and CI records without assigning ownership"
 });
 
 test("trace scopes stay inside the checkout and avoid large files", async (t) => {
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-provider-");
   const external = await dirs.create("outside-trace-");
   await writeFile(join(root, "example.py"), Buffer.alloc(1024 * 1024 + 1));
@@ -105,7 +129,7 @@ function rawPath(dir: string, name: string) {
 
 test("a checkout alias cannot resolve to another directory through UTF-8 replacement", async (t) => {
   if (process.platform !== "linux") return t.skip("requires raw POSIX names");
-  const root = await traceDirectories(t).create("trace-raw-root-");
+  const root = await testDirectories(t).create("trace-raw-root-");
   const raw = rawPath(root, "\xff");
   const alias = join(root, "checkout");
   await mkdir(raw);
@@ -118,7 +142,7 @@ test("a checkout alias cannot resolve to another directory through UTF-8 replace
 
 test("literal discovery recurses in scope and observes dirty and added files", async (t) => {
   if (!rg) return t.skip("rg required");
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-discovery-");
   const provider = localProvider(root);
   await mkdir(join(root, "sub", "deep"), { recursive: true });
@@ -156,7 +180,7 @@ test("literal discovery recurses in scope and observes dirty and added files", a
 
 test("source discovery treats dollar signs in JavaScript calls literally", async (t) => {
   if (!rg) return t.skip("rg required");
-  const root = await traceDirectories(t).create("trace-symbol-");
+  const root = await testDirectories(t).create("trace-symbol-");
   const symbol = "$fs$rename$";
   await writeSources(root, {
     "consumer.js": `import api from 'image_lib';\napi.${symbol}();`,
@@ -182,7 +206,7 @@ test("source discovery treats dollar signs in JavaScript calls literally", async
 });
 
 test("manifest fingerprints and declarations need no external tool", async (t) => {
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-manifest-");
   const provider = localProvider(root);
   t.after(replaceEnvironment({ PATH: "" }));
@@ -229,7 +253,7 @@ test(
   "native Python and TypeScript aliases report the actual caller without scheduling a ruleless scan",
   native,
   async (t) => {
-    const root = await traceDirectories(t).create("trace-alias-");
+    const root = await testDirectories(t).create("trace-alias-");
     const provider = localProvider(root);
     for (const [path, lang, source] of [
       [
@@ -268,7 +292,7 @@ test(
   "Go source batches find bare and package-qualified calls",
   both,
   async (t) => {
-    const dirs = traceDirectories(t);
+    const dirs = testDirectories(t);
     const root = await dirs.create("trace-go-calls-");
     await writeFile(
       join(root, "consumer.go"),
@@ -320,7 +344,7 @@ test(
   "dense native results preserve late locations and their callers",
   native,
   async (t) => {
-    const root = await traceDirectories(t).create("trace-dense-");
+    const root = await testDirectories(t).create("trace-dense-");
     const functions = Array.from(
       { length: 96 },
       (_, i) => "def wrapper_" + i + "(data):\n    decode(data)\n",
@@ -341,7 +365,7 @@ test(
   "source batches return inline Python worker operations as original-line text leads",
   both,
   async (t) => {
-    const dirs = traceDirectories(t);
+    const dirs = testDirectories(t);
     const root = await dirs.create("trace-inline-worker-");
     await writeFile(
       join(root, "example.py"),
@@ -404,7 +428,7 @@ test(
   "optional intrafile taint follows a helper argument and excludes a constant control",
   native,
   async (t) => {
-    const dirs = traceDirectories(t);
+    const dirs = testDirectories(t);
     const root = await dirs.create("trace-flow-");
     const provider = localProvider(root);
     const query: TraceScope = {
@@ -437,35 +461,73 @@ test(
     assert.deepEqual(flow.next, []);
   },
 );
-test("source and manifest discovery exclude matching documentation", async (t) => {
+test("discovery distinguishes text leads from files with structural analyzers", async (t) => {
   if (!rg) return t.skip("rg required");
-  const root = await traceDirectories(t).create("trace-discovery-");
+  const root = await testDirectories(t).create("trace-discovery-");
+  const recipe = "FROM debian:stable\nRUN apt-get install -y ffmpeg\n";
+  const containers = {
+    Dockerfile: recipe,
+    "ci.Containerfile": recipe,
+    "deploy/Containerfile.ci": recipe,
+    "deploy/Dockerfile.prod": recipe,
+    "prod.Dockerfile": recipe,
+  };
+  const manifests = [
+    "dart/pubspec.lock",
+    "dart/pubspec.yaml",
+    "dotnet/App.csproj",
+    "dotnet/Directory.Build.props",
+    "dotnet/Directory.Packages.props",
+    "dotnet/Lib.fsproj",
+    "dotnet/Old.vbproj",
+    "dotnet/packages.config",
+    "dotnet/packages.lock.json",
+    "elixir/mix.exs",
+    "elixir/mix.lock",
+    "gradle/libs.versions.toml",
+    "php/composer.json",
+    "php/composer.lock",
+    "python/pdm.lock",
+    "python/pylock.toml",
+    "ruby/example.gemspec",
+    "swift/Package.resolved",
+    "swift/Package.swift",
+  ];
   await writeSources(root, {
-    "docs/guide.md": "image_lib decode\n",
+    ...containers,
+    ...Object.fromEntries(manifests.map((file) => [file, '"ffmpeg"\n'])),
+    "dotnet/App.csproj.user": "ffmpeg\n",
+    "docs/guide.md": "image_lib decode ffmpeg\n",
     "batch/consumer.js": "decoder.decode(input);\n",
     "preview/consumer.js": "decoder.decode(input);\n",
     "batch/package.json": '{"dependencies":{"image_lib":"1"}}\n',
     "preview/package.json": '{"dependencies":{"image_lib":"1"}}\n',
   });
   const provider = localProvider(root);
-  for (const [scope, filename] of [
-    [search, "consumer.js"],
-    [{ ...search, symbol: undefined }, "package.json"],
-  ] as const) {
+  async function check(scope: TraceScope, next: string[], matches = next) {
     const result = await provider.run(scope, signal);
-    const expected = [`batch/${filename}`, `preview/${filename}`];
     assert.equal(result.complete, true, result.reason ?? "incomplete search");
-    assert.deepEqual(result.next.map(({ path }) => path).sort(), expected);
+    assert.deepEqual(result.next.map(({ path }) => path).sort(), next);
     assert.deepEqual(
       result.textMatches?.map(({ source }) => source).sort(),
-      expected,
+      matches,
     );
   }
+  await check(search, ["batch/consumer.js", "preview/consumer.js"]);
+  await check({ ...search, symbol: undefined }, [
+    "batch/package.json",
+    "preview/package.json",
+  ]);
+  await check(
+    { kind: "manifests", package: "ffmpeg", path: "." },
+    ["Dockerfile"],
+    [...Object.keys(containers), ...manifests].sort(),
+  );
 });
 
 test("an unsupported symbol returns source leads and incomplete call coverage", async (t) => {
   if (!rg) return t.skip("rg required");
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-symbol-");
   await writeFile(join(root, "consumer.js"), "fs$rename();\n");
   const result = await localProvider(root).run(
@@ -482,12 +544,10 @@ test("an unsupported symbol returns source leads and incomplete call coverage", 
 
 test("Git discovery includes the worktree copy of force-tracked ignored files", async (t) => {
   if (!rg || !(await available("git"))) return t.skip("rg and git required");
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-git-");
   const external = await dirs.create("outside-git-");
-  const git = (...args: string[]) =>
-    promisify(execFile)("git", ["-C", root, ...args]);
-  await git("init", "-q");
+  fixtureGit(root, ["init", "-q"]);
 
   await writeSources(root, {
     ".gitignore": "vendor/\n",
@@ -495,7 +555,7 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
     "vendor/package.json": "before",
     "vendor/old/untrusted.py": "before",
   });
-  await git("add", "-f", "vendor");
+  fixtureGit(root, ["add", "-f", "vendor"]);
   await writeSources(root, {
     "vendor/lib.py": "image_lib",
     "vendor/package.json": "image_lib",
@@ -528,7 +588,7 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
   assert.deepEqual(await lookup(".", "search"), [file]);
   assert.deepEqual(await lookup("vendor", "search"), [file]);
   assert.deepEqual(await lookup("vendor", "manifests"), [file]);
-  await git("add", "-f", "vendor/catalog-info.yaml");
+  fixtureGit(root, ["add", "-f", "vendor/catalog-info.yaml"]);
   assert.deepEqual(await lookup("vendor", "manifests"), [
     ["catalog", "vendor/catalog-info.yaml"],
     file,
@@ -538,8 +598,8 @@ test("Git discovery includes the worktree copy of force-tracked ignored files", 
 test("discovery preserves valid matches when Git lists a non-UTF-8 path", async (t) => {
   if (process.platform === "win32" || !rg || !(await available("git")))
     return t.skip("requires POSIX Git and ripgrep");
-  const root = await traceDirectories(t).create("trace-non-utf8-");
-  const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args]);
+  const root = await testDirectories(t).create("trace-non-utf8-");
+  const git = (...args: string[]) => fixtureGit(root, args);
   git("init", "-q");
   await writeSources(root, {
     ".gitignore": "vendor/\n",
@@ -550,11 +610,13 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
   git("add", "-f", "vendor/keep.js");
   // Git can store this name in its index even on macOS, where the
   // filesystem cannot represent it. Its UTF-8 replacement is untracked.
-  const oid = git("rev-parse", ":vendor/keep.js").toString().trim();
+  const oid = git("rev-parse", ":vendor/keep.js");
   const invalidName = "\xff.js";
-  execFileSync("git", ["-C", root, "update-index", "-z", "--index-info"], {
-    input: Buffer.from(`100644 ${oid}\tvendor/${invalidName}\0`, "latin1"),
-  });
+  fixtureGit(
+    root,
+    ["update-index", "-z", "--index-info"],
+    Buffer.from(`100644 ${oid}\tvendor/${invalidName}\0`, "latin1"),
+  );
   if (process.platform !== "darwin")
     for (const dir of [root, join(root, "vendor")])
       await writeFile(rawPath(dir, invalidName), "image_lib");
@@ -572,7 +634,7 @@ test("discovery preserves valid matches when Git lists a non-UTF-8 path", async 
 
 test("scoped traces return a nearby declared Backstage component and system", async (t) => {
   if (!rg) return t.skip("rg required");
-  const dirs = traceDirectories(t);
+  const dirs = testDirectories(t);
   const root = await dirs.create("trace-catalog-");
   const catalog = [
     "apiVersion: backstage.io/v1alpha1",
@@ -669,7 +731,7 @@ test("scoped traces return a nearby declared Backstage component and system", as
 });
 
 async function checkoutPair(t: TestContext) {
-  const base = await traceDirectories(t).create("trace-checkout-");
+  const base = await testDirectories(t).create("trace-checkout-");
   const root = join(base, "checkout");
   const other = join(base, "other");
   for (const [dir, name] of [
@@ -693,7 +755,6 @@ test("a replaced checkout cannot supply graph evidence, cached results, or servi
     "src/dependency-trace/session.ts",
   );
   const session = await createDependencyGraphSession(root, false, {
-    fullTraceReply: true,
     productionDiscovery: true,
   });
   t.after(session.close);
@@ -746,8 +807,8 @@ for (const [kind, path, replacement] of [
       if (!(await available("git"))) return t.skip("git required");
       await writeFile(join(root, ".gitignore"), "app/\n");
       await writeFile(join(other, target), "codec");
-      execFileSync("git", ["-C", root, "init", "-q"]);
-      execFileSync("git", ["-C", root, "add", "-f", target]);
+      fixtureGit(root, ["init", "-q"]);
+      fixtureGit(root, ["add", "-f", target]);
     }
     const provider = localProvider(root);
     const run = () => provider.run({ kind, path, package: "codec" }, signal);

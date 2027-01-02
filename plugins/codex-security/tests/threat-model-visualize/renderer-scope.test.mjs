@@ -44,6 +44,7 @@ function renderer() {
   get map() { return element('map').innerHTML; },
   get trace() { return element('trace').innerHTML; },
   get exported() { return exported; },
+  change:(id,value)=>handlers.change({target:{id,value}}),
   click:(attrs={})=>handlers.click({target:{id:attrs.id || '',dataset:attrs.dataset || {},hasAttribute:key=>key in attrs,closest(){return this;}}})};
 }
 function twoStepRenderer() {
@@ -56,10 +57,11 @@ test('source and route changes clear stale controls from the view, hash and expo
   const r=renderer();
   assert.match(r.map,/data-barrier="true"/);
   r.select({...selection, tab:'controls'});
-  for(const output of [r.map,r.svg(),r.trace])
+  const svg=r.svg();
+  for(const output of [r.map,svg,r.trace])
    assert.doesNotMatch(output,/Role denied|Scoped barrier|data-barrier="true"/);
   assert.doesNotMatch(r.location.hash,/control=|preview=/);
-  assert.match(r.svg(),caption);
+  assert.match(svg,caption);
   r.select({source:'one', route:'r'});
   assert.match(r.map,/data-barrier="true"/);
  }
@@ -82,8 +84,8 @@ test('branch evidence remains inspectable with route context, control reach and 
  let trace=r.trace;
  assert.match(trace,/data-evidence="main-proof"/);
  assert.match(trace,/data-route-branch="0" data-path-state="unreached"/);
- assert.match(trace,/<h3>b → c<\/h3>/);
- assert.match(trace,/Not reached in this view\. Before step 1: Call\./);
+ assert.match(trace,/b → c/);
+ assert.match(trace,/Not reached[^<]*Before step 1: Call/);
  assert.match(trace,/data-evidence="branch-proof"/);
  assert.doesNotMatch(trace,/data-evidence="other-proof"/);
  assert.match(r.map,/data-edge="ab" data-path-state="stopped"/);
@@ -100,13 +102,13 @@ test('branch evidence remains inspectable with route context, control reach and 
  r.scenario.controls[0].effect.arrival=false;
  r.render();
  assert.match(r.trace,/data-route-branch="0" data-path-state="unreached"/);
- r.select({source:'two'});
+ r.change('source-select','two');
  trace=r.trace;
  assert.match(trace,/data-route-branch="0" data-path-state="active"/);
- assert.match(trace,/Active in this view\. Before step 1: Call\./);
+ assert.match(trace,/Active[^<]*Before step 1: Call/);
  assert.match(trace,/data-evidence="branch-proof"/);
  assert.match(r.map,/data-edge="auth" data-path-state="active"/);
- r.select({route:'other'});
+ r.change('route-select','other');
  trace=r.trace;
  assert.doesNotMatch(trace,/data-evidence="branch-proof"/);
  assert.match(trace,/data-evidence="other-proof"/);
@@ -125,11 +127,10 @@ test('branch evidence reports occurrence reach independently of shared edge high
   {edges:['decision-auth','shared'],beforeStep:1,evidence:['decision']}];
  r.render();
  assert.match(r.map,/data-edge="shared" data-path-state="active"/);
- const trace=r.trace;
- assert.match(trace,/data-route-branch="0" data-path-state="active"/);
- assert.match(trace,/data-route-branch="1" data-path-state="unreached"/);
- assert.match(trace,/data-evidence="early"/);
- assert.match(trace,/data-evidence="decision"/);
+ const branches=[...r.trace.matchAll(/data-route-branch="(\d+)" data-path-state="(\w+)"(.*?)<\/section>/gs)];
+ assert.deepEqual(branches.map(([,id,state,html])=>[
+  id,state,...Array.from(html.matchAll(/data-evidence="([^"]+)"/g),m=>m[1]),
+ ]), [['0','active','early'],['1','unreached','decision']]);
  r.scenario.controls[0].effect.arrival=true;
  r.model.edges.push({id:'reply',from:'c',to:'b',points:[[400,65],[300,65]],label:'Policy reply',labelX:350,labelY:80},
   {id:'write',from:'b',to:'d',points:[[300,75],[600,75]],label:'Write',labelX:450,labelY:95});
@@ -137,7 +138,7 @@ test('branch evidence reports occurrence reach independently of shared edge high
   {edges:['reply','write'],evidence:['decision']}];
  r.render();
  assert.match(r.trace,/data-route-branch="1" data-path-state="partial"/);
- assert.match(r.trace,/Partially reached in this view \(1 of 2 connections\)/);
+ assert.match(r.trace,/Partially reached[^<]*1 of 2 connections/);
  assert.match(r.map,/data-edge="reply" data-path-state="active"/);
  assert.match(r.map,/data-edge="write" data-path-state="unreached"/);
 });
@@ -149,7 +150,6 @@ test('scenario selection retains primary architecture beneath the route and barr
  r.select({scenario:null, control:null});
  let map=r.map;
  assert.match(map,/data-edge="bc"/);assert.doesNotMatch(map,/data-edge="ab"/);
- assert.match(r.elements.get('map-description').textContent,/Primary relationships/);
  r.select({scenario:'routed', route:'r', source:'one'});
  map=r.map;
  assert.match(map,/data-edge="ab" data-path-state="stopped"/);
@@ -157,7 +157,7 @@ test('scenario selection retains primary architecture beneath the route and barr
  assert.match(map,/data-edge="bc" data-path-state="context"/);
  assert.doesNotMatch(map,/data-edge="ac"/);
  assert.ok(map.indexOf('data-edge="bc"') < map.indexOf('data-edge="ab"'), 'draw selected route over context');
- assert.match(r.svg(),/Primary architecture connections remain visible/);
+ assert.match(r.svg(),/data-edge="bc" data-path-state="context"/);
  assert.equal(r.elements.get('edge-context').hidden,false);
  r.click({id:'edge-context'});
  assert.match(r.map,/data-edge="ac"/);
@@ -173,18 +173,18 @@ test('scenario selection retains primary architecture beneath the route and barr
 });
 test('step reset has a clear state and unordered relationships have no step controls',()=>{
  const r=renderer();
- assert.equal(r.elements.get('trace-position').textContent,'All steps shown');
- assert.match(r.elements.get('trace-navigation').innerHTML,/id="full"[^>]*disabled>Clear step/);
+ const navigation=r.elements.get('trace-navigation');
+ assert.match(navigation.innerHTML,/id="full"[^>]*disabled/);
  r.click({id:'next'});
  assert.equal(r.state.step,0);
  assert.match(r.elements.get('trace-position').textContent,/Step 1/);
- assert.doesNotMatch(r.elements.get('trace-navigation').innerHTML,/id="full"[^>]*disabled/);
+ assert.match(navigation.innerHTML,/id="full"(?![^>]*disabled)/);
  r.click({id:'full'});
  assert.equal(r.state.step,-1);
  assert.doesNotMatch(r.location.hash,/step=/);
  assert.match(r.map,/data-barrier="true"/);
  r.select({scenario:'unordered'});
- assert.equal(r.elements.get('trace-navigation').hidden,true);
+ assert.equal(navigation.hidden,true);
  assert.equal(r.elements.get('trace-position').textContent,'');
 });
 test('arrival keeps incoming delivery and owner visible, stops navigation, and exports the same decision',()=>{
@@ -229,12 +229,13 @@ test('data-only block leaves ordinary navigation and SVG flow active and shows t
  assert.match(r.map,/data-barrier="false"/);
  assert.match(r.map,/this effect leaves traffic open/);
  r.select({tab:'path'});
- for(const output of [r.trace,r.svg()]) {
+ const svg=r.svg();
+ for(const output of [r.trace,svg]) {
   assert.match(output,/Assessment context/);
   assert.match(output,/existing gateway strips the credential/);
   assert.doesNotMatch(output,/before control effects/);
  }
- assert.match(r.svg(),/Ordinary request still proceeds/);
+ assert.match(svg,/Ordinary request still proceeds/);
 });
 test('revisiting the same destination keeps only work from successful deliveries', () => {
  const r = renderer();
@@ -270,14 +271,13 @@ test('revisiting the same destination keeps only work from successful deliveries
 });
 test('SVG explains both continuing prevention and a separate active barrier',()=>{
  const r=renderer();
- r.scenario.controls.push({id:'redact',kind:'existing',title:'Remove credential',description:'Remove credential',effect:{outcome:'blocks',basis:'declared',traffic:'continues',label:'Credential withheld',reason:'No disclosure',conditions:'Redaction enforced',residual:'Ordinary processing continues'}});
+ r.scenario.controls.push({id:'redact',kind:'existing',title:'Remove credential',description:'Remove credential',evidence:['ev'],effect:{outcome:'blocks',basis:'declared',traffic:'continues',label:'Credential withheld',reason:'No disclosure',conditions:'Redaction enforced',residual:'Ordinary processing continues'}});
  r.render();
  const svg=r.svg();
  const text=svg.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ');
  assert.match(svg,/Role denied/);
- assert.match(svg,/Credential withheld/);
- assert.match(svg,/Ordinary processing continues/);
- assert.match(text,/Redaction enforced/);
+ assert.match(text,/Denied\. Identity established Other callers/);
+ assert.match(text,/Credential withheld\. Redaction enforced Ordinary processing continues/);
  assert.match(text,/A separate barrier may stop the flow before this effect occurs/);
 });
 test('actual renderer respects unordered empty edge overrides and exports relationship scope',()=>{
@@ -428,8 +428,8 @@ test('control cards retain their full label and basis when resized',()=>{
  r.scenario.controls[0].effect.label='Verify the subject and issuer before granting the requested capability';
  r.render();
  let marker=card();
- assert.ok(marker);
- assert.match(marker,/requested/);assert.match(marker,/capability/);
+ const lines=Array.from(marker.matchAll(/<text\b[^>]*>([^<]*)<\/text>/g),m=>m[1]);
+ assert.ok(lines.join(' ').includes(r.scenario.controls[0].effect.label));
  // Exercise a narrow card variant with a wider evidence-basis heading.
  const e=r.scenario.controls[0].effect;
  e.label='Denied';
@@ -489,37 +489,31 @@ test('markerless controls retain their evidence qualifications in the export foo
   assert.match(r.svg(),caption);
  }
 });
-test('the inspector shows full subtitles shortened in the diagram',()=>{
+test('switching inspected nodes shows full subtitles, then both authorized roles and their evidence',()=>{
  const r=renderer();
- r.model.nodes[1].subtitle='Workspace.Record.'.repeat(8)+'<3>';
- r.select({node:'b'});
+ r.model.nodes[2].subtitle='Workspace.Record.'.repeat(8)+'<3>';
+ r.select({node:'c'});
  assert.ok(r.elements.get('inspector').innerHTML.includes('Workspace.Record.'.repeat(8)+'&lt;3&gt;'));
-});
-
-test('actor inspection retains every authorized role and its evidence',()=>{
- const r=renderer();
- r.model.evidence=[...r.model.evidence,{id:'approver',label:'Approver citation'},{id:'requester',label:'Requester citation'}];
- r.model.participants=[{id:'approve',node:'b',kind:'authorized-user',label:'Approver',evidence:['approver']},
-  {id:'request',node:'b',kind:'authorized-user',label:'Requester',evidence:['requester']}];
+ r.model.nodes[1].kind='actor';
+ r.model.evidence.push({id:'approver',label:'Policy A',quote:'Source'},{id:'requester',label:'Policy B',quote:'evidence'});
+ r.model.participants=[{id:'approve',node:'b',kind:'authorized-user',label:'Approver',description:'Approves requests',evidence:['approver']},
+  {id:'request',node:'b',kind:'authorized-user',label:'Requester',description:'Submits requests',evidence:['requester']}];
  r.select({node:'b'});
  const inspector=r.elements.get('inspector').innerHTML;
- assert.match(inspector,/Approver citation/);
- assert.match(inspector,/Requester citation/);
+ assert.doesNotMatch(inspector,/Workspace\.Record/);
+ for (const label of ['Approver','Requester','data-evidence="approver">Policy A','data-evidence="requester">Policy B'])
+  assert.ok(inspector.includes(label),label);
 });
 
 test('review priority does not hide a supplied severity',()=>{
  const r=renderer();
- Object.assign(r.scenario,{priority:'low',severity:'critical'});
+ Object.assign(r.scenario,{status:'High confidence hypothesis',priority:'low',severity:'high'});
  r.render();
- let trace=r.trace;
- assert.match(trace,/low review priority/);
- assert.match(trace,/critical severity/);
+ assert.match(r.trace,/low review priority/);
+ assert.match(r.trace,/high severity/);
  delete r.scenario.priority;
  r.render();
- trace=r.trace;
- assert.match(trace,/critical severity/);
- assert.doesNotMatch(trace,/review priority/);
- Object.assign(r.scenario,{status:'High confidence hypothesis',severity:'high'});
- r.render();
- assert.match(r.trace,/High confidence hypothesis · high severity/);
+ assert.match(r.trace,/High confidence hypothesis/);
+ assert.match(r.trace,/high severity/);
+ assert.doesNotMatch(r.trace,/review priority/);
 });

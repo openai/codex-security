@@ -8,7 +8,7 @@ import {
   assessmentLines,
   evidenceCatalog,
 } from "./report-evidence";
-import { attackChains } from "./report-leads";
+import { linkedCveRows } from "./report-leads";
 import {
   blockText,
   bulletSection,
@@ -70,7 +70,7 @@ function sourceWorker({ provenance }: Finding) {
   const ids = provenance?.sourceFindingIds;
   const sources =
     Array.isArray(ids) && ids.length ? ids : provenance?.sourceFindings;
-  const first = Array.isArray(sources) ? sources[0] : undefined;
+  const first: unknown = Array.isArray(sources) ? sources[0] : undefined;
   const source = isRecord(first) ? first.id : first;
   const worker =
     typeof source === "string"
@@ -234,10 +234,7 @@ export function findingSection(
     `| Confidence rationale | ${cell(confidence.rationale)} |`,
     `| Category | ${cell(taxonomy.category)} |`,
     `| CWE | ${cell(taxonomy.cwe.join(", "))} |`,
-    ...attackChains([f]).map(
-      ({ cves }) =>
-        `| Linked CVEs | ${cves || "None"} · [How they link](#attack-chains) |`,
-    ),
+    ...linkedCveRows(f),
     `| Affected lines | ${paths.replaceAll("|", "\\|")} |`,
   ];
   function section(label: string, content: string) {
@@ -295,6 +292,11 @@ export function findingSection(
     asSection,
   );
   const flow = (key: string) => flows.map((row) => row[key]).find(nonblank);
+  const reach = asSection(attack.reachability);
+  const reproduction = blockText(attack.summary);
+  const reachability = blockText(reach.summary) || reproduction;
+  if (reproduction && reproduction !== reachability)
+    section("Reproduction summary", reproduction);
   section(
     "Dataflow",
     blockText(flow("summary")) ||
@@ -315,14 +317,10 @@ export function findingSection(
   );
   appendEvidence(lines, citations(attack, ...flows));
 
-  const reach = asSection(attack.reachability);
   section(
     "Reachability",
-    blockText(reach.summary) ||
-      blockText(
-        attack.summary,
-        "Reachability was not recorded beyond the canonical finding summary and affected locations.",
-      ),
+    reachability ||
+      "Reachability was not recorded beyond the canonical finding summary and affected locations.",
   );
   field("Attacker", reach.attacker);
   field("Entry point", reach.entrypoint);
