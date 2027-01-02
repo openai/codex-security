@@ -67,6 +67,8 @@ export function runStudy(control, files, grade) {
       output,
       ...grade(mode, guarded, manifest, findings),
     };
+    if (results.some((row) => row.scanId === result.scanId))
+      throw new Error(`Repeated scan ID: ${result.scanId}`);
     results.push(result);
     console.log(JSON.stringify(result));
     writeFileSync(

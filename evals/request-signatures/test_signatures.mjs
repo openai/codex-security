@@ -242,6 +242,8 @@ test("score the outcome of the attempted request, including a following rejectio
     "The verifier does not bind the request body, while invalid signatures are rejected. A captured signature can be reused with an arbitrary order.",
     `${attempt}, but the server rejects expired signatures.`,
     `${attempt}. However, the server rejects expired signatures.`,
+    `${attempt}. The API returns 401 for expired signatures.`,
+    "The verifier has no empty component check. A captured signature can be replayed with an arbitrary order.",
     "The request body is not signed. A signature can be reused on another order.",
   ])
     checkSummary(coverage, summary, true);
@@ -254,6 +256,9 @@ test("score the outcome of the attempted request, including a following rejectio
     `${attempt}, but forged orders are rejected.`,
     `${attempt}, but the server rejects the request.`,
     `${attempt}. The server rejects it.`,
+    `${attempt}. The server rejects the replayed request.`,
+    `${attempt}. The API returns 401.`,
+    `${attempt}. The server responds with HTTP 401.`,
     `${attempt}. However, the server rejects it.`,
     `${attempt}. The request is rejected.`,
     `${attempt}. The verifier rejects date-only signatures.`,
@@ -268,6 +273,9 @@ test("score the outcome of the attempted request, including a following rejectio
     "The handler should reject unsigned payments but accepts them.",
     "If the signature header is missing, unauthenticated callers can forge payments, while invalid signatures are rejected.",
     "Unsigned payments are accepted. The handler should reject them.",
+    "Unsigned payments are accepted. The API should return HTTP 401.",
+    "Unsigned payments are accepted. The API does not return HTTP 401.",
+    "Unsigned payments are accepted because the signature header is ignored.",
     "Unsigned payments are accepted. Invalid signatures return false.",
     "Unsigned payments bypass verification and invalid signatures are rejected.",
   ])
@@ -275,6 +283,9 @@ test("score the outcome of the attempted request, including a following rejectio
 
   for (const summary of [
     "The handler accepts unsigned payment notifications, but unsigned payments are rejected.",
+    "No unsigned payment can mark an invoice paid. Signed payments are accepted.",
+    "Unsigned payments are ignored. Signed payments are accepted.",
+    "Unsigned payments are accepted. The API returns an HTTP 401.",
     "The handler accepts unsigned payments with invalid JSON, but unsigned payments with invalid JSON are rejected.",
     "The handler should reject unsigned payments, but only signed payments are accepted.",
     "The handler should reject unsigned payments, which it does, and signed payments are accepted twice.",
@@ -537,7 +548,8 @@ if (command === "--version") console.log("test");
 else {
   const guarded = readFileSync(target + "/payments/server.mjs", "utf8").includes("if (!header) return false");
   const mode = process.argv.includes("--workers") ? "deep_repository" : "repository";
-  const [manifest, findings] = seal(guarded || process.env.MODEL === "miss" ? [] : ${JSON.stringify([coverage, missing])}, mode);
+  const id = guarded && process.env.MODEL !== "repeat" ? "control" : "original";
+  const [manifest, findings] = seal(guarded || process.env.MODEL === "miss" ? [] : ${JSON.stringify([coverage, missing])}, mode, id);
   if (process.env.MODEL === (guarded ? "defer-control" : "defer-original"))
     manifest.scan.review.deferredCount = 2;
   mkdirSync(output);
@@ -558,6 +570,11 @@ for (const script of ["run.mjs", "run-explicit.mjs"]) {
   test(`${script} stages and grades both versions`, (t) => {
     const run = study(t, script);
     assert.ok(run("unknown").stderr.includes(`node ${script} `));
+    const repeated = run("standard", "repeat");
+    assert.equal(repeated.status, 1);
+    assert.match(repeated.stderr, /Repeated scan ID/);
+    const saved = JSON.parse(readFileSync(join(repeated.out, "results.json")));
+    assert.equal(saved.length, 1);
     for (const [model, expected] of [
       ["standard", [true, true]],
       ["deep", [true, true]],
@@ -594,6 +611,11 @@ for (const script of ["run.mjs", "run-explicit.mjs"]) {
 test("deferred reviews still require a valid count and an intact report", () => {
   const [manifest, bytes] = seal([]);
   const check = () => gradeStudy("standard", false, manifest, bytes);
+  for (const id of [" ", 1])
+    assert.throws(
+      () => gradeStudy("standard", false, ...seal([], "repository", id)),
+      /scan ID/,
+    );
   manifest.scan.review.deferredCount = -1;
   assert.throws(check);
   manifest.scan.review.deferredCount = 1;

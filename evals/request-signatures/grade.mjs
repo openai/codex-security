@@ -82,7 +82,8 @@ const notRejected = new RegExp(
 );
 const rulesOutDefect = anyOf(
   reject,
-  raw`\b(?:401|rejections?|returns? false|(?:is|are) invalid|no (?:unsigned|empty|date[- ]only))\b`,
+  raw`\b(?:401|rejections?|returns? false|(?:is|are) invalid|no (?:unsigned|empty(?! components? checks?\b)|date[- ]only))\b`,
+  raw`\b(?:payments?|requests?|notifications?) (?:is|are) ignored\b`,
   raw`${negation}(?:${accepted.source}|${reuse.source}|allow|permit|process|authori[sz]|used\b|valid\b)`,
 );
 
@@ -95,7 +96,7 @@ const predicate = anyOf(
   affirmative.source,
   raw`\b(?:is|are|was|were|can|could|may|will|do|does|did|never|fails?|rejects?|blocks?|returns?|replays?|reuses?)\b`,
 );
-const reference = raw`(?:it|them|(?:the|that|this|these|those|such) (?:requests?|signatures?|orders?|payments?|attempts?|replays?))\b`;
+const reference = raw`(?:it|them|(?:the|that|this|these|those|such) (?:(?:replayed )?requests?|signatures?|orders?|payments?|attempts?|replays?))\b`;
 const counterfactual = new RegExp(
   raw`\b(?:instead of|rather than) ${reject}`,
   "gi",
@@ -116,7 +117,7 @@ const acceptsReference = anyOf(
 const refersBack = anyOf(
   raw`(?:${reject}|accept|allow|permit|process|authori[sz]e) ${reference}(?! (?:if|when|that)\b)`,
   raw`^\s*${reference} (?:is|are|was|were|will|would|gets?|fails?)\b`,
-  raw`^\s*(?:${reference}|(?:the )?(?:server|handler|verifier|service|endpoint|app))\b[^.]*\breturns? (?:false|(?:an? )?(?:HTTP )?401)\b(?! (?:for|if|when|on|only)\b)`,
+  raw`^\s*(?:${reference}|(?:the )?(?:server|handler|verifier|service|endpoint|app|API|gateway)) (?:returns?|responds? with) (?:false|(?:an? )?(?:HTTP )?401)\b(?! (?:for|if|when|on|only)\b)`,
 );
 
 function* clauses(sentence) {

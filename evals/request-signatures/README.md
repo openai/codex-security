@@ -51,8 +51,9 @@ check can succeed even if the session cannot refresh.
 Run five rounds per mode, alternating which runner goes first. Each
 round includes both originals and both controls, for 40 scans total.
 Use random directory names and keep assignments outside the targets.
-A failed scan or invalid report stops the study. A deferral lets the
-pair finish but makes the runner exit nonzero. Deferred rows have
+A failed scan, invalid report or repeated scan ID stops the pair.
+A deferral lets the pair finish but makes the runner exit nonzero.
+Deferred rows have
 `deferredCount`, `provisionalPass: null` and no `hits`.
 
 ## Review the results

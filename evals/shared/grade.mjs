@@ -92,7 +92,8 @@ export function reviewCases(mode, manifest, bytes, cases) {
     assert.ok(!ids.has(id), `Duplicate findingId ${id} for ${scan.id}`);
     ids.add(id);
   }
-  assert.ok(scan.id && doc.scanId === scan.id);
+  assert.match(scan.id, /\S/, "Expected a nonblank scan ID");
+  assert.equal(doc.scanId, scan.id);
   assert.equal(scan.findingsRef, "findings.json");
   const digest = hash("sha256", bytes);
   assert.deepEqual(
