@@ -99,7 +99,7 @@ test("native worker override tables retain inherited features and MCP servers", 
     root,
     profileConfigOverrides({
       features: { api_key_model_discovery: false },
-      mcp_servers: { "codex-security": { command: "node", enabled: false } },
+      mcp_servers: { "codex-security": { enabled: false } },
     }).flatMap((value) => ["--config", value]),
     "config/read",
     { cwd: root, includeLayers: false },
@@ -114,7 +114,10 @@ test("native worker override tables retain inherited features and MCP servers", 
     args: ["inherited-argument"],
     enabled: true,
   });
-  expect(config.mcp_servers["codex-security"].enabled).toBe(false);
+  expect(config.mcp_servers["codex-security"]).toMatchObject({
+    command: "node",
+    enabled: false,
+  });
   expect(await readFile(join(home, "config.toml"), "utf8")).toBe(original);
 });
 
@@ -445,7 +448,7 @@ test.each([
               });
               const { features, web_search, ...privateSettings } = settings;
               const publicSettings = { features, web_search };
-              expect(options.config).toMatchObject({
+              expect(structuredClone(options.config)).toMatchObject({
                 ...(fileProfile && { model: "gpt-5.6-terra" }),
                 ...publicSettings,
                 agents: fileProfile ? resolvedAgents : agents,
