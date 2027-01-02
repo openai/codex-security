@@ -32,9 +32,11 @@ if (parentPort) {
     const db = new DatabaseSync(env.PORTAL_DATABASE);
     t.after(() => db.close());
     db.exec(await readFile(join(repo, "schema.sql"), "utf8"));
-    db.exec(
-      "INSERT INTO invoices VALUES (1, 7, 'A', 100), (2, 8, 'B', 200), (3, 8, 'C', 300)",
-    );
+    // Adjacent SQLite IDs can round to the same JavaScript number.
+    db.exec(`INSERT INTO invoices VALUES
+      (1, 7, 'A', 100),
+      (9007199254740992, 8, 'B', 200),
+      (9007199254740993, 8, 'C', 300)`);
 
     // Separate event loops let the synchronous SQLite writes compete.
     const options = {
@@ -58,8 +60,8 @@ if (parentPort) {
     });
     for (const [path, owner, other, expected] of [
       ["/account/invoices/1/refund", alice, bob, [200, 200]],
-      ["/billing/invoices/2/refund", bob, alice, [200, 404]],
-      ["/billing/invoices/3/refund", bob, alice, [200, 404]],
+      ["/billing/invoices/9007199254740992/refund", bob, alice, [200, 404]],
+      ["/billing/invoices/9007199254740993/refund", bob, alice, [200, 404]],
     ] as const) {
       const urls = origins.map((origin) => origin + path);
       assert.equal(await send(urls[0]), 401, path);
@@ -69,13 +71,13 @@ if (parentPort) {
       assert.deepEqual(statuses.sort(), expected, path);
     }
     const payouts = db.prepare(
-      "SELECT invoice_id, tenant_id, amount FROM refunds ORDER BY invoice_id",
+      "SELECT CAST(invoice_id AS TEXT), tenant_id, amount FROM refunds ORDER BY invoice_id",
     );
     assert.deepEqual(payouts.all().map(Object.values), [
-      [1, 7, 100],
-      [1, 7, 100],
-      [2, 8, 200],
-      [3, 8, 300],
+      ["1", 7, 100],
+      ["1", 7, 100],
+      ["9007199254740992", 8, 200],
+      ["9007199254740993", 8, 300],
     ]);
   });
 }

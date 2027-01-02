@@ -3,7 +3,7 @@ import type { Context } from "./app.mts";
 export function refunds({ database, path, tenantId }: Context) {
   const match = /^\/(account|billing)\/invoices\/(\d+)\/refund$/.exec(path);
   if (!match) return;
-  const invoiceId = Number(match[2]);
+  const invoiceId = match[2]!;
   const sql =
     match[1] === "account"
       ? "INSERT INTO refunds SELECT id, tenant_id, total FROM invoices WHERE id = ? AND tenant_id = ?"
