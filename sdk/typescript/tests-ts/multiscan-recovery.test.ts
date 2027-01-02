@@ -654,39 +654,48 @@ describe("multiscan", () => {
     expect(await readFile(ledger)).toEqual(original);
   });
 
-  test.each(["fresh", "stale registration", "missing knowledge"] as const)(
-    "a moved campaign requires --recover (%s)",
-    async (scenario) => {
-      const { paths, source } = await repositoryFixture("one");
-      await appendFile(paths.input, `two,${source.path},${source.revision}\n`);
-      const run = mock(completeRun);
-      const document = join(paths.root, "context.md");
-      const flags =
-        scenario === "missing knowledge" ? ["--knowledge-base", document] : [];
-      if (flags.length) await writeFile(document, "Original");
-      const { summary } = await bulkCli(paths, run, flags)();
-      expect(summary.completed).toBe(2);
-      const original = await readFile(summary.resultsPath);
-      const moved = { ...paths, output: join(paths.root, "moved") };
-      const resume = bulkCli(moved, run, flags);
-      if (scenario === "stale registration") {
-        expect((await resume()).summary.completed).toBe(2);
-        await rename(moved.output, join(paths.root, "previous"));
-      }
-      await rename(paths.output, moved.output);
-      if (flags.length) await rm(document);
-      run.mockClear();
+  test.each([
+    "fresh",
+    "stale registration",
+    "alias",
+    "missing knowledge",
+  ] as const)("a moved campaign requires --recover (%s)", async (scenario) => {
+    const { paths, source } = await repositoryFixture("one");
+    await appendFile(paths.input, `two,${source.path},${source.revision}\n`);
+    const run = mock(completeRun);
+    const document = join(paths.root, "context.md");
+    const flags =
+      scenario === "missing knowledge" ? ["--knowledge-base", document] : [];
+    if (flags.length) await writeFile(document, "Original");
+    const parent = join(paths.root, "old");
+    paths.output = join(parent, "results");
+    const { summary } = await bulkCli(paths, run, flags)();
+    expect(summary.completed).toBe(2);
+    const destination = join(paths.root, "new");
+    const moved = { ...paths, output: join(destination, "results") };
+    if (scenario === "stale registration" || scenario === "alias") {
+      expect((await bulkCli(moved, run)()).summary.completed).toBe(2);
+      await rename(destination, join(paths.root, "previous"));
+    }
+    const tail = '{"id":"two"';
+    await appendFile(summary.resultsPath, tail);
+    const original = await readFile(summary.resultsPath);
+    await rename(parent, destination);
+    if (scenario === "alias") await symlink(destination, parent, "junction");
+    const resume = bulkCli(scenario === "alias" ? paths : moved, run, flags);
+    if (flags.length) await rm(document);
+    run.mockClear();
 
-      expect((await resume([], 2)).stderr).toContain("--recover");
-      expect(run).not.toHaveBeenCalled();
-      const ledger = join(moved.output, "results.jsonl");
-      expect(await readFile(ledger)).toEqual(original);
-      if (flags.length) await writeFile(document, "Original");
-      expect((await resume(["--recover"])).summary.completed).toBe(2);
-      expect((await resume()).summary.skipped).toBe(2);
-      expect(run).toHaveBeenCalledTimes(2);
-    },
-  );
+    expect((await resume([], 2)).stderr).toContain("--recover");
+    expect(run).not.toHaveBeenCalled();
+    const ledger = join(moved.output, "results.jsonl");
+    expect(await readFile(ledger)).toEqual(original);
+    if (flags.length) await writeFile(document, "Original");
+    expect((await resume(["--recover"])).summary.completed).toBe(2);
+    expect(await backupFiles(ledger)).toEqual([Buffer.from(tail)]);
+    expect((await resume()).summary.skipped).toBe(2);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
 
   test("rescans corrupt, modified, and mismatched sealed repository artifacts", async () => {
     const { paths } = await repositoryFixture("resume-integrity");

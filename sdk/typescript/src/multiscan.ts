@@ -516,9 +516,12 @@ async function runCampaign(
     options,
     knowledgeByMode,
   );
-  const receipts = await readReceipts(ledger, existing, tasks, options);
-  // A corrupt receipt must not bind newly available knowledge to the campaign.
-  await bindKnowledge?.();
+  const { receipts, repairTail } = await readReceipts(
+    ledger,
+    existing,
+    tasks,
+    options,
+  );
   const selectAttempt = (
     task: MultiscanTask,
     scanDir: string,
@@ -537,7 +540,7 @@ async function runCampaign(
     ),
     knowledgeBaseSnapshot: knowledgeByMode[task.mode]?.snapshot,
   });
-  const pending: { task: MultiscanTask; rejectedAttempt?: number }[] = [];
+  const pending: MultiscanTask[] = [];
   let completed = 0;
   let policyFailed = false;
   const warnings: NonNullable<MultiscanResult["warnings"]> = [];
@@ -570,39 +573,39 @@ async function runCampaign(
       }
     }
     const receipt = history?.scan;
-    if (!receipt) {
-      pending.push({ task });
+    if (!receipt?.completed) {
+      pending.push(task);
       continue;
     }
     const { attempt } = receipt;
     const name = `attempt-${attempt}`;
     const artifactOutput = join(await ensureOutputDirectory(root), name);
-    // A registration at the new location may belong to another campaign.
-    const moved =
-      receipt.completed &&
-      receipt.outputDir !== artifactOutput &&
-      receipt.outputDir !== join(options.outputDir, "artifacts", task.id, name);
-    if (moved && !options.recoverScan)
-      throw new Error(
-        `The output directory for completed bulk scan ${task.id} has moved. Move it back to reuse the result or use --recover to authorize a new scan that may incur charges.`,
-      );
-    const rejected = moved || !receipt.matches;
-    if (rejected || !receipt.completed || knowledgeByMode[task.mode]?.failure) {
-      pending.push({ task, rejectedAttempt: rejected ? attempt : undefined });
-      continue;
-    }
+    const relocated = receipt.outputDir !== artifactOutput;
     const emitWarnings = (messages: string[]) => {
       warnings.push({ repository: task.id, warnings: messages });
       for (const warning of messages)
         progress(task.id, attempt, "completed", { warning });
     };
-    const saved = await loadResumableScan(
-      selectAttempt(task, artifactOutput, receipt),
-      resumePluginRoot,
-      (warning) => emitWarnings([warning]),
-    );
+    // Older receipts can use a parent alias. Accept it only when the
+    // registration and sealed result at the current location still match.
+    const saved =
+      receipt.matches &&
+      !knowledgeByMode[task.mode]?.failure &&
+      (!relocated ||
+        receipt.outputDir ===
+          join(options.outputDir, "artifacts", task.id, name))
+        ? await loadResumableScan(
+            selectAttempt(task, artifactOutput, receipt),
+            resumePluginRoot,
+            (warning) => emitWarnings([warning]),
+          )
+        : undefined;
     if (!saved?.review) {
-      pending.push({ task, rejectedAttempt: attempt });
+      if (relocated && !options.recoverScan)
+        throw new Error(
+          `The output directory for completed bulk scan ${task.id} has moved. Move it back to reuse the result or use --recover to authorize a new scan that may incur charges.`,
+        );
+      pending.push(task);
       continue;
     }
     if (receipt.warnings.length) emitWarnings(receipt.warnings);
@@ -617,6 +620,9 @@ async function runCampaign(
       progress(task.id, attempt, "completed", { deferredCount });
     completed += 1;
   }
+  // A refused campaign must preserve the interrupted line for --recover.
+  await repairTail?.();
+  await bindKnowledge?.();
   const skipped = completed + untouched;
   let deferred = 0;
   const summarize = (): MultiscanResult => ({
@@ -668,9 +674,8 @@ async function runCampaign(
   ): Promise<void> => {
     for (;;) {
       options.signal?.throwIfAborted();
-      const row = pending[next++];
-      if (!row) return;
-      const { task } = row;
+      const task = pending[next++];
+      if (task === undefined) return;
       const knowledge = knowledgeByMode[task.mode];
       const scanSettings = options.scanOptionsByMode?.[task.mode];
       const scoped = isScoped(task, options);
@@ -679,7 +684,8 @@ async function runCampaign(
         maxCostUsd: options.maxCostUsd ?? scanSettings?.maxCostUsd,
       });
       const history = receipts.get(task.id);
-      let operationId = history?.scan?.operationId;
+      const prior = history?.scan;
+      let operationId = prior?.operationId;
       let maxAttempt = history?.maxAttempt ?? 0;
       const nextAttempt = () => {
         if (maxAttempt === Number.MAX_SAFE_INTEGER)
@@ -688,7 +694,7 @@ async function runCampaign(
           );
         return ++maxAttempt;
       };
-      let recoveryAttempt = history?.scan?.attempt ?? 0;
+      let recoveryAttempt = prior?.attempt ?? 0;
       const artifactRoot = join(output, "artifacts", task.id);
       const attemptPath = (n: number) => join(artifactRoot, `attempt-${n}`);
       if (options.recoverScan !== undefined) {
@@ -711,7 +717,10 @@ async function runCampaign(
             if (retry === 0 && recoveryAttempt > 0) {
               resumeDir = attemptPath(recoveryAttempt);
               if (
-                row.rejectedAttempt === recoveryAttempt ||
+                // A pending completion already failed verification. Only a
+                // matching failed scan or a newer attempt can be resumed.
+                (prior?.attempt === recoveryAttempt &&
+                  (prior.completed || !prior.matches)) ||
                 !(await lstat(resumeDir).catch(nullIfMissingFile))
               )
                 resumeDir = undefined;
@@ -786,8 +795,7 @@ async function runCampaign(
           const recover = async (): Promise<BulkAttemptResult | undefined> => {
             if (!options.recoverScan) return;
             requireKnowledge();
-            const recorded =
-              history?.scan?.attempt === attempt ? history.scan : undefined;
+            const recorded = prior?.attempt === attempt ? prior : undefined;
             const selected = selectAttempt(task, scanDir, recorded);
             const registered = await readCampaignScan(
               selected,
@@ -1667,7 +1675,7 @@ async function readReceipts(
   options: MultiscanOptions,
 ) {
   const receipts = new Map<string, MultiscanHistory>();
-  if (!selected) return receipts;
+  if (!selected) return { receipts };
   const campaign = new Map(tasks.map((task) => [task.id.toLowerCase(), task]));
   const contents = await withLedger(
     path,
@@ -1704,7 +1712,8 @@ async function readReceipts(
       );
     }
   }
-  if (end < contents.length) {
+  if (end === contents.length) return { receipts };
+  const repairTail = async () => {
     const partial = contents.subarray(end);
     if (options.recoverScan) {
       await writeFile(`${path}.interrupted-${randomUUID()}`, partial, {
@@ -1718,8 +1727,8 @@ async function readReceipts(
       (file) => file.truncate(end),
       selected,
     );
-  }
-  return receipts;
+  };
+  return { receipts, repairTail };
 }
 
 function isScoped(task: MultiscanTask, options: MultiscanOptions): boolean {
