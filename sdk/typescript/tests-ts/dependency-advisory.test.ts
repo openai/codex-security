@@ -804,41 +804,6 @@ test("Maven orders the dotted numbers that follow a qualifier", () => {
     expect(affected("2023" + suffix)).toBeUndefined();
 });
 
-test("Maven build numbers sort after the release they rebuild", () => {
-  const affected = (version: string, fixed: string) =>
-    affectedByOsvEntry(
-      "Maven",
-      version,
-      ecosystemRange([{ introduced: "0" }, { fixed }]),
-    );
-  expect(affected("4.7.0-3", "4.7.0-4")).toBe(true);
-  expect(affected("4.7.0-4", "4.7.0-4")).toBe(false);
-  expect(affected("4.7.0-10", "4.7.0-9")).toBe(false);
-  expect(affected("4.7.0-009", "4.7.0-10")).toBe(true);
-  expect(affected("1-9007199254740992", "1-9007199254740993")).toBe(true);
-  expect(affected("4.7.0", "4.7.0-1")).toBe(true);
-  expect(affected("4.7.0-1", "4.7.0")).toBe(false);
-  expect(affected("4.7.0-0", "4.7.0")).toBe(false);
-  expect(affected("4.7-1", "4.7.0-1")).toBe(false);
-  expect(affected("4.7.0-3", "4.7.0.1")).toBe(true);
-  expect(affected("4.7.0-sp9", "4.7.0-1")).toBe(true);
-  expect(affected("4.7.0-vendor9", "4.7.0-1")).toBe(true);
-  expect(affected("7.2.10.fp1-1", "7.2.10.fp10")).toBe(true);
-  expect(affected("7.2.10.fp10-1", "7.2.10.fp10")).toBe(false);
-  expect(affected("7.2.10.fp1-1", "7.2.10.fp1-2")).toBe(true);
-  expect(affected("7.2.10.fp9", "7.2.10-1")).toBe(true);
-  expect(affected("2023.Q3.4.0-9", "2023.Q3.4-10")).toBe(true);
-  expect(affected("2023.Q3.10-1", "2023.Q3.5-2")).toBe(false);
-  expect(affected("1.0-rc1-1", "1.0-rc-1-1")).toBe(false);
-  expect(affected("1.0-rc1-9", "1.0-rc.1")).toBe(true);
-  // A published advisory lists 7.4.2-1 as affected before the 7.4.2-ga3 fix.
-  expect(affected("7.4.2-1", "7.4.2-ga3")).toBeUndefined();
-  expect(affected("7.4.2-ga3", "7.4.2-1")).toBeUndefined();
-  expect(affected("1.0.Final1-1", "1.0.Final2")).toBeUndefined();
-  expect(affected("1.0-rc.0-1", "1.0-rc1")).toBeUndefined();
-  expect(affected("1.0-1-2", "1.0-3")).toBeUndefined();
-});
-
 test("Maven's leading numbers order releases with unsupported qualifiers", () => {
   type Event = { introduced: string } | { fixed: string };
   function affected(version: string, ...events: Event[]) {
@@ -884,6 +849,11 @@ test("Maven ranges order only the latest reached group of releases", () => {
     expect(affectedByOsvEntry("Maven", "1185", entry)).toBe(true);
     expect(affectedByOsvEntry("Maven", "1190", entry)).toBe(false);
   }
+  const reopened: Event[] = [
+    { introduced: "0" },
+    { fixed: "7.4.2-ga3" },
+    { introduced: "7.4.2-1" },
+  ];
   const cases: [Event[], boolean | undefined][] = [
     [
       [
@@ -912,19 +882,8 @@ test("Maven ranges order only the latest reached group of releases", () => {
       false,
     ],
     [[{ introduced: "1184.v1a" }, { fixed: "1184.v1a" }], undefined],
-    [
-      [{ introduced: "0" }, { fixed: "7.4.2-ga3" }, { introduced: "7.4.2-1" }],
-      undefined,
-    ],
-    [
-      [
-        { introduced: "0" },
-        { fixed: "7.4.2-ga3" },
-        { introduced: "7.4.2-1" },
-        { fixed: "7.4.2-2" },
-      ],
-      undefined,
-    ],
+    [reopened, undefined],
+    [[...reopened, { fixed: "7.4.2-2" }], undefined],
   ];
   for (const [events, expected] of cases)
     for (const order of [events, events.toReversed()])
@@ -934,6 +893,32 @@ test("Maven ranges order only the latest reached group of releases", () => {
 });
 
 test.each([
+  ["Maven", "4.7.0-3", "4.7.0-4", true],
+  ["Maven", "4.7.0-4", "4.7.0-4", false],
+  ["Maven", "4.7.0-10", "4.7.0-9", false],
+  ["Maven", "4.7.0-009", "4.7.0-10", true],
+  ["Maven", "1-9007199254740992", "1-9007199254740993", true],
+  ["Maven", "4.7.0", "4.7.0-1", true],
+  ["Maven", "4.7.0-1", "4.7.0", false],
+  ["Maven", "4.7.0-0", "4.7.0", false],
+  ["Maven", "4.7-1", "4.7.0-1", false],
+  ["Maven", "4.7.0-3", "4.7.0.1", true],
+  ["Maven", "4.7.0-sp9", "4.7.0-1", true],
+  ["Maven", "4.7.0-vendor9", "4.7.0-1", true],
+  ["Maven", "7.2.10.fp1-1", "7.2.10.fp10", true],
+  ["Maven", "7.2.10.fp10-1", "7.2.10.fp10", false],
+  ["Maven", "7.2.10.fp1-1", "7.2.10.fp1-2", true],
+  ["Maven", "7.2.10.fp9", "7.2.10-1", true],
+  ["Maven", "2023.Q3.4.0-9", "2023.Q3.4-10", true],
+  ["Maven", "2023.Q3.10-1", "2023.Q3.5-2", false],
+  ["Maven", "1.0-rc1-1", "1.0-rc-1-1", false],
+  ["Maven", "1.0-rc1-9", "1.0-rc.1", true],
+  // A published advisory lists 7.4.2-1 as affected before the 7.4.2-ga3 fix.
+  ["Maven", "7.4.2-1", "7.4.2-ga3", undefined],
+  ["Maven", "7.4.2-ga3", "7.4.2-1", undefined],
+  ["Maven", "1.0.Final1-1", "1.0.Final2", undefined],
+  ["Maven", "1.0-rc.0-1", "1.0-rc1", undefined],
+  ["Maven", "1.0-1-2", "1.0-3", undefined],
   ["NuGet", "12.0.3", "13.0.1", true],
   ["NuGet", "13.0.3", "13.0.1", false],
   ["NuGet", "4.7.0.0", "4.7", false],

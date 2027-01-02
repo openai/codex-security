@@ -696,24 +696,22 @@ function inRange(
     inclusive && pyRange && !right.includes("+")
       ? compare(left.split("+", 1)[0]!, right)
       : compare(left, right);
-  // Maven builds and numbered release aliases can each compare to the query
-  // without being comparable to one another.
-  let ambiguousOrder = false;
-  function later(current: string | undefined, next: string, inclusive = false) {
+  // No endpoint reached yet (undefined), or no unique latest endpoint (null)
+  // when Maven builds and numbered release aliases cannot be ordered.
+  type Boundary = string | null | undefined;
+  function later(current: Boundary, next: string, inclusive = false) {
     if (current === undefined) return next;
+    if (current === null) return null;
     // Between inclusive ends, a public endpoint outranks a local one.
     if (inclusive && pyRange && !next.includes("+"))
       return compareBound(current, next, inclusive)! <= 0 ? next : current;
     const order = compareBound(next, current, inclusive);
-    if (order === undefined) {
-      ambiguousOrder = true;
-      return current;
-    }
+    if (order === undefined) return null;
     return order > 0 ? next : current;
   }
   const kinds = new Set<string>();
-  let start: string | undefined;
-  let end: string | undefined;
+  let start: Boundary;
+  let end: Boundary;
   let latestNumbers: string | undefined;
   const unranked =
     ecosystem === "Maven" && !semver
@@ -750,7 +748,6 @@ function inRange(
       if (numericOrder > 0) {
         latestNumbers = numeric;
         start = end = undefined;
-        ambiguousOrder = false;
         unranked.clear();
       }
       // Distinct unsupported qualifiers cannot be ordered within this group.
@@ -777,7 +774,7 @@ function inRange(
     affected = start !== undefined || affectedFromBeginning;
   else if (start === undefined) affected = false;
   else {
-    if (ambiguousOrder) return;
+    if (start === null || end === null) return;
     const order = compareBound(start, end, kinds.has("last_affected"));
     if (order === undefined) return;
     // OSV doesn't define the order of a fix and introduction at the same release.

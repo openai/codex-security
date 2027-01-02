@@ -41,12 +41,9 @@ function parseQualifier(text: string) {
   const build = digits(buildDigits);
   let rank = qualifiers.indexOf(qualifier);
   if (rank < 0) rank = qualifiers.length;
-  // In Final1 the alias disappears, leaving a number. Maven sorts that
-  // after all named qualifiers. A trailing zero disappears as well.
-  if (!qualifier && nonzero) rank = qualifiers.length + 1;
-  // Keep numeric builds separate from numbered release aliases. Published
-  // ranges can place 7.4.2-1 before 7.4.2-ga3 despite Maven's ordering.
-  if (!label && build !== "0") rank = qualifiers.length + 2;
+  // Numbered aliases like Final1 and plain builds both sort after named
+  // qualifiers. A trailing zero disappears.
+  if (!qualifier && (nonzero || build !== "0")) rank = qualifiers.length + 1;
   // A zero serial disappears, so 1.0-rc.0 is the same release as 1.0-rc.
   const dotted = separator === "." && nonzero;
   return { qualifier, serial: serial || "0", build, rank, dotted };
@@ -80,11 +77,10 @@ export function compareMavenVersions(left: string, right: string) {
   const a = parseQualifier(left.slice(x.length));
   const b = parseQualifier(right.slice(y.length));
   if (!a || !b) return;
-  if (a.rank !== b.rank) {
-    if (Math.min(a.rank, b.rank) > qualifiers.length) return;
-    return a.rank - b.rank;
-  }
+  if (a.rank !== b.rank) return a.rank - b.rank;
   if (a.qualifier !== b.qualifier) return a.qualifier < b.qualifier ? -1 : 1;
+  // A published range puts build 7.4.2-1 before alias 7.4.2-ga3, unlike Maven.
+  if (!a.qualifier && (a.build === "0") !== (b.build === "0")) return;
   // Maven orders -rc-9 like -rc9, but -rc.1 sorts after both.
   if (a.dotted !== b.dotted) return a.dotted ? 1 : -1;
   // Zero-padded like the numeric core, so Q1.0 is Q1 and Q3 precedes Q3.5.
