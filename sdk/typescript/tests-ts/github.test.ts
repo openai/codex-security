@@ -171,6 +171,8 @@ test("checks the listed instance and detail against the selected GitHub alert be
 
 test.each([
   ["github.com", "https://api.github.com"],
+  ["github.com:443", "https://api.github.com:443"],
+  ["example.ghe.com:443", "https://api.example.ghe.com:443"],
   ["git.example.test:443", "https://git.example.test:443/api/v3"],
 ] as const)(
   "checks the GitHub REST URL when combining alerts from %s",
@@ -200,6 +202,10 @@ test.each([
     await expect(select(correct, other)).rejects.toThrow(
       "GitHub alert API URL",
     );
+    if (githubHost.endsWith(":443"))
+      await expect(
+        select(correct.replace(":443", ""), correct),
+      ).rejects.toThrow("GitHub alert API URL");
     expect(await select(correct, correct)).toHaveLength(1);
   },
 );
@@ -342,6 +348,7 @@ test("rejects a blank explicit GitHub token", async () => {
 
 test.each([
   ["GitHub.Com", "https://api.github.com", "/graphql"],
+  ["GitHub.Com:443", "https://api.github.com:443", "/graphql"],
   ["Example.GHE.COM", "https://api.example.ghe.com", "/graphql"],
   [
     "GitHub.Example.Com:8443",
@@ -362,7 +369,9 @@ test.each([
     await client.graphql("query { viewer { login } }", {
       request: {
         fetch: async (url: string | URL | Request) => {
-          expect(String(url)).toBe(new URL(baseUrl).origin + graphqlPath);
+          expect(String(url)).toBe(
+            baseUrl.replace(/\/api\/v3$/u, "") + graphqlPath,
+          );
           return Response.json({ data: { viewer: { login: "synthetic" } } });
         },
       },

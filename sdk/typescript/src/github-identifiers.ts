@@ -21,7 +21,7 @@ export function githubRepositoryParts(
 
 export function githubApiBase(host: string) {
   host = host.toLowerCase();
-  return isGitHubCloudHost(host)
+  return isGitHubCloudHost(host.replace(/:\d+$/u, ""))
     ? `https://api.${host}`
     : `https://${host}/api/v3`;
 }

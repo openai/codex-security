@@ -651,13 +651,12 @@ function checkFindingProvider(
         "Use the semgrep provider for Guardian findings.",
       );
   }
-  for (const finding of input.findings)
-    checkGitHubCodeScanningProvider(provider, finding);
   checkFormat(input.report?.["format"]);
-  for (const { source_finding_id, evidence } of input.findings) {
-    if (guardianFindingId.test(source_finding_id))
+  for (const finding of input.findings) {
+    checkGitHubCodeScanningProvider(provider, finding);
+    if (guardianFindingId.test(finding.source_finding_id))
       checkFormat(guardianSelectionFormat);
-    checkFormat(evidence.source_data?.["format"]);
+    checkFormat(finding.evidence.source_data?.["format"]);
   }
 }
 

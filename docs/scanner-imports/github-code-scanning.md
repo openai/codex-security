@@ -22,6 +22,11 @@ The alert URL must match that host, including any explicit port. You can still
 import older records without `githubHost` locally. To publish those alerts to
 Cloud, collect them again from GitHub.
 
+If a private Cloud import was interrupted before the upgrade, check the
+original job's status in Cloud before resubmitting. A saved request without
+`githubHost` cannot resume, even if it has a job ID. Recollecting changes the
+evidence, so publishing the new report can start a second job.
+
 ### Export from GitHub
 
 Sign in to the selected host with `gh auth login`.
