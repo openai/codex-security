@@ -1,3 +1,5 @@
+import { SaxesParser } from "saxes";
+
 // Match Java String.trim(): in XML this keeps spaces such as U+00A0.
 export function trimPom(text: string) {
   let start = 0;
@@ -36,7 +38,11 @@ asymp=≈ ne=≠ equiv=≡ le=≤ ge=≥ sub=⊂ sup=⊃ nsub=⊄ sube=⊆ supe=
 otimes=⊗ perp=⊥ sdot=⋅ lceil=⌈ rceil=⌉ lfloor=⌊ rfloor=⌋ lang=〈 rang=〉 loz=◊
 spades=♠ clubs=♣ hearts=♥ diams=♦`;
 
+// Extend Saxes' built-ins once. Its lookup table excludes Object.prototype.
+const entities = new SaxesParser().ENTITIES;
 // Split only at ASCII whitespace: some replacement values are spaces.
-export const mavenEntities: Record<string, string> = Object.fromEntries(
-  replacements.split(/[ \n]+/u).map((pair) => pair.split("=")),
-);
+for (const pair of replacements.split(/[ \n]+/u)) {
+  const [name, value] = pair.split("=");
+  entities[name!] = value!;
+}
+export const mavenEntities = Object.freeze(entities);

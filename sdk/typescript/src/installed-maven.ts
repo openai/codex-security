@@ -50,7 +50,7 @@ export function isMavenPom(path: string) {
 
 function pomXml(pathname: string, bytes: Buffer) {
   const parser = new SaxesParser({ xmlns: true });
-  Object.assign(parser.ENTITIES, mavenEntities);
+  parser.ENTITIES = mavenEntities;
   const path: string[] = [];
   const fields = new Map<string, string>();
   let value: string | undefined;

@@ -591,7 +591,7 @@ test("decodes Maven entities when locating a parent POM", async () => {
 });
 
 test("an unknown entity invalidates project and vendored POMs", async () => {
-  const bad = "<name>&bogusEntity;</name>";
+  const bad = "<name>&constructor;</name>";
   const { pins, warnings } = await inventory({
     "pom.xml": pom("app", bad + dependencies(dependency("codec", "1.0"))),
     "vendor/lib/pom.xml": pom("lib", bad),

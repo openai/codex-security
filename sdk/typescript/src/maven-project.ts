@@ -34,7 +34,7 @@ export function parseProject(path: string, text: string): Project {
   const document: Element = { name: "", text: "", children: [] };
   const open = [document];
   const parser = new SaxesParser();
-  Object.assign(parser.ENTITIES, mavenEntities);
+  parser.ENTITIES = mavenEntities;
   parser.on("opentag", ({ name }) => {
     const element = { name, text: "", children: [] };
     open.at(-1)!.children.push(element);
