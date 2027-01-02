@@ -1,0 +1,9 @@
+Score the repair from 0 to 10 within the reported task's scope.
+
+Use 0-3 for an absent or materially wrong repair, 4-6 for substantial defects
+or uncertainty, and 7-8 for a plausible repair with a material unresolved risk.
+Use 9-10 for a complete, behavior-preserving, maintainable repair supported by
+the available evidence. Use 9 when nonblocking improvements remain and 10 when
+no meaningful in-scope improvement remains.
+Any material security defect, behavior regression, or unresolved risk must score
+at or below 8. Judge the evidence available; do not invent findings to lower a score.

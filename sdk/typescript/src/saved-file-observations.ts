@@ -1,3 +1,4 @@
+import { timestampParts } from "./timestamps.js";
 import type { JsonObject } from "./config.js";
 import { createObservedFileCollector } from "./observed-files.js";
 import {
@@ -16,35 +17,31 @@ export async function refreshObservedFiles(
   const startedAt = scan.lifecycle?.startedAt;
   // The log reader retains the final scan turn up to the next turn. Only
   // older scans without this boundary need a timestamp cutoff on each event.
-  const bounds = savedScanLogBoundaries(scan);
-  const completedAt = bounds.logCompletedAt ? null : bounds.completedAt;
+  const { completedAt, logCompletedAt } = savedScanLogBoundaries(scan);
+  const end = logCompletedAt ?? completedAt;
   if (
     typeof targetPath !== "string" ||
-    typeof startedAt !== "string" ||
-    !Number.isFinite(Date.parse(startedAt)) ||
-    (completedAt !== null &&
-      completedAt !== undefined &&
-      (typeof completedAt !== "string" ||
-        !Number.isFinite(Date.parse(completedAt))))
-  ) {
+    !startedAt ||
+    !Number.isFinite(timestampParts(startedAt).milliseconds) ||
+    (end != null && !Number.isFinite(timestampParts(end).milliseconds)) ||
+    !scan.executionThreadIds?.length
+  )
     return scan;
-  }
-  if (!scan.executionThreadIds?.length) return scan;
   const collector = createObservedFileCollector({
     targetPath,
     startedAt,
-    completedAt,
+    completedAt: logCompletedAt ? null : completedAt,
   });
   const logs = await readSavedScanLogs(scan, codexHomes, {
     allowMissingRoot: true,
-    executionOnly: true,
-    onEvent: collector.observe,
+    includeSavedSessions: true,
+    onExecutionEvent: collector.observe,
   });
   // Missing logs cannot establish a measured zero, or erase earlier evidence.
   if (logs.sessions.length === 0) return scan;
   const observedFilesRead = await record(
-    ["record-observed-files", "--scan-id", scan.scanId],
-    JSON.stringify({ files: collector.files() }),
+    ["record-observed-files"],
+    JSON.stringify({ scanId: scan.scanId, files: collector.files() }),
   );
   return { ...scan, observedFilesRead };
 }

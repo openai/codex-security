@@ -1,42 +1,39 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { CodexSecurity } from "../src/api.js";
+import { TestClient } from "./support/api-client.js";
+import { throwing } from "./support/errors.js";
 import * as targets from "../src/targets.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "operation-registration-",
 );
-afterEach(cleanup);
+
+const invalid = { repositoryPath: "/synthetic-never-read", finding: "" };
+const invalidFinding = "A finding must be nonempty text or a JSON object";
+const busy = "operation is already in progress";
 
 async function client() {
-  const forbidden = () => {
-    throw new Error("Unexpected runtime or model boundary");
-  };
-  return new CodexSecurity(
-    {},
-    {
-      environment: { CODEX_SECURITY_STATE_DIR: await temporaryDirectory() },
-      createCodex: forbidden,
-      prepareRuntime: forbidden,
-    },
-    { surface: "sdk" },
-  );
+  return TestClient.withDependencies({
+    environment: { CODEX_SECURITY_STATE_DIR: await temporaryDirectory() },
+    createOperationTelemetry: undefined,
+    prepareRuntime: throwing("Unexpected runtime or model boundary"),
+  });
 }
 
 test.each(["validate", "patch"] as const)(
   "%s reserves its operation before serializing a finding",
   async (method) => {
-    const security = await client();
+    await using security = await client();
     const gate = Promise.withResolvers<void>();
-    const signals: AbortSignal[] = [];
-    const normalize = spyOn(targets, "normalizeRepository").mockImplementation(
-      async (_path, signal) => {
-        signals.push(signal!);
+    let signal: AbortSignal | undefined;
+    using normalize = spyOn(targets, "normalizeRepository").mockImplementation(
+      async (_path, requestSignal) => {
+        signal = requestSignal;
         await gate.promise;
         throw new Error("Synthetic repository boundary");
       },
     );
-    let serialized = false;
     let nested: Promise<unknown> | undefined;
     let pending: Promise<unknown> | undefined;
     try {
@@ -44,33 +41,30 @@ test.each(["validate", "patch"] as const)(
         repositoryPath: "/synthetic-outer-never-read",
         finding: {
           toJSON() {
-            serialized = true;
             nested = security[method === "validate" ? "patch" : "validate"]({
               repositoryPath: "/synthetic-inner-never-read",
               finding: "Synthetic finding",
-            }).catch((error: Error) => error.message);
+            });
             return { title: "Synthetic outer finding" };
           },
         },
-      }).catch((error: Error) => error.message);
-      expect(serialized).toBe(true);
-      expect(signals).toHaveLength(1);
-      expect(await nested).toContain("operation is already in progress");
+      });
+      expect(nested).toBeDefined();
+      expect(normalize).toHaveBeenCalledTimes(1);
+      await expect(nested!).rejects.toThrow(busy);
       let closed = false;
       const closing = security.close().then(() => {
         closed = true;
       });
       await Promise.resolve();
       expect(closed).toBe(false);
-      expect(signals[0]!.aborted).toBe(true);
+      expect(signal?.aborted).toBe(true);
       gate.resolve();
-      expect(await pending).toContain("CodexSecurity is closed");
+      await expect(pending).rejects.toThrow("CodexSecurity is closed");
       await closing;
     } finally {
       gate.resolve();
       await Promise.allSettled([pending, nested]);
-      await security.close();
-      normalize.mockRestore();
     }
   },
 );
@@ -78,54 +72,49 @@ test.each(["validate", "patch"] as const)(
 test("a synchronous operation callback failure permits same-turn retry", async () => {
   await using security = await client();
   const failure = new Error("Synthetic option getter");
-  const pending = security
-    .run("/synthetic-never-read", {
-      get workflowId(): string {
-        throw failure;
-      },
-    })
-    .catch((error: Error) => error);
-  const immediateRetry = security
-    .validate({
-      repositoryPath: "/synthetic-never-read",
-      finding: "",
-    })
-    .catch((error: Error) => error.message);
-  const concurrentRetry = security
-    .validate({
-      repositoryPath: "/synthetic-never-read",
-      finding: "",
-    })
-    .catch((error: Error) => error.message);
-  expect(await pending).toBe(failure);
-  expect(await immediateRetry).toContain(
-    "A finding must be nonempty text or a JSON object",
-  );
-  expect(await concurrentRetry).toContain("operation is already in progress");
+  const beforeRegistration = security.run(invalid.repositoryPath, {
+    get workflowId(): string {
+      throw failure;
+    },
+  });
+  let nested: Promise<unknown> | undefined;
+  const pending = security.validate({
+    ...invalid,
+    get signal(): AbortSignal {
+      nested = security.validate(invalid);
+      throw failure;
+    },
+  });
+  const immediate = security.validate(invalid);
+  const concurrent = security.validate(invalid);
+  await Promise.allSettled([
+    beforeRegistration,
+    nested,
+    pending,
+    immediate,
+    concurrent,
+  ]);
+  await expect(beforeRegistration).rejects.toBe(failure);
+  await expect(nested!).rejects.toThrow(busy);
+  await expect(pending).rejects.toBe(failure);
+  await expect(immediate).rejects.toThrow(invalidFinding);
+  await expect(concurrent).rejects.toThrow(busy);
 });
 
 test("an asynchronously rejected operation owns its slot until settlement", async () => {
   await using security = await client();
   const failure = new Error("Synthetic finding serialization");
-  const pending = security
-    .validate({
-      repositoryPath: "/synthetic-never-read",
-      finding: {
-        toJSON() {
-          throw failure;
-        },
+  const pending = security.validate({
+    ...invalid,
+    finding: {
+      toJSON() {
+        throw failure;
       },
-    })
-    .catch((error: Error) => error);
-  const concurrent = security
-    .validate({
-      repositoryPath: "/synthetic-never-read",
-      finding: "",
-    })
-    .catch((error: Error) => error.message);
-  expect(await pending).toBe(failure);
-  expect(await concurrent).toContain("operation is already in progress");
-  await expect(
-    security.validate({ repositoryPath: "/synthetic-never-read", finding: "" }),
-  ).rejects.toThrow("A finding must be nonempty text or a JSON object");
+    },
+  });
+  const concurrent = security.validate(invalid);
+  await Promise.allSettled([pending, concurrent]);
+  await expect(pending).rejects.toBe(failure);
+  await expect(concurrent).rejects.toThrow(busy);
+  await expect(security.validate(invalid)).rejects.toThrow(invalidFinding);
 });

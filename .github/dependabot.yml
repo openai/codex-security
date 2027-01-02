@@ -3,9 +3,11 @@ updates:
   - package-ecosystem: npm
     labels: [dependencies]
     directories:
+      - /
       - /github-action
       - /sdk/typescript
       - /sdk/mutation
+      - /sdk/reports
       - /plugins/codex-security/mcp-app
       - /evals/triage-finding
     schedule:
@@ -34,6 +36,7 @@ updates:
         patterns:
           - "*"
         exclude-patterns:
+          - incur
           - promptfoo
         update-types:
           - minor
@@ -43,15 +46,15 @@ updates:
       include: scope
 
   - package-ecosystem: pip
+    directory: /sdk/reports
     labels: [dependencies]
-    directory: /plugins/codex-security
     schedule:
-      interval: cron
-      cronjob: "0 9 * * *"
+      interval: weekly
     cooldown:
       default-days: 7
-      exclude:
-        - openai
+    groups:
+      diff-cover:
+        patterns: ["*"]
     commit-message:
       prefix: chore
       include: scope
@@ -61,6 +64,8 @@ updates:
     directories:
       - /
       - "/.github/actions/*"
+      - /examples/github-actions
+      - /github-action/examples
     schedule:
       interval: cron
       cronjob: "0 9 * * *"
@@ -69,28 +74,20 @@ updates:
       exclude:
         - "openai/*"
     groups:
-      install-action:
-        group-by: dependency-name
-        patterns:
-          - taiki-e/install-action
+      setup-node:
+        patterns: [actions/setup-node]
+      action-setup:
+        patterns: [pnpm/action-setup]
+      upload-sarif:
+        patterns: [github/codeql-action/upload-sarif]
+      configure-aws-credentials:
+        patterns: [aws-actions/configure-aws-credentials]
     commit-message:
       prefix: ci
 
   - package-ecosystem: docker
     labels: [dependencies]
     directory: /
-    schedule:
-      interval: cron
-      cronjob: "0 9 * * *"
-    cooldown:
-      default-days: 7
-    commit-message:
-      prefix: chore
-      include: scope
-
-  - package-ecosystem: cargo
-    labels: [dependencies]
-    directory: /plugins/codex-security/native
     schedule:
       interval: cron
       cronjob: "0 9 * * *"

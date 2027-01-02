@@ -1,4 +1,5 @@
 import { workbenchArgs } from "./workbench-arguments.js";
+import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { sha256Text as digest } from "./contract.js";
@@ -6,8 +7,6 @@ import { constants } from "node:fs";
 import {
   lstat,
   open,
-  readdir,
-  readFile,
   readlink,
   realpath,
   rename,
@@ -23,7 +22,7 @@ import {
   resolve,
   sep,
 } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { z } from "zod";
 import type { ScanAuthentication, ScanOptions } from "./api.js";
 import { jsonForPrompt } from "./codex-prompt.js";
@@ -32,6 +31,7 @@ import type { ScanCost } from "./cost.js";
 import type { ThreatModel } from "./models.js";
 import { writeThreatModel } from "./artifact-export.js";
 import { CodexSecurityError, InvalidTargetError } from "./errors.js";
+import { asRecord } from "./record.js";
 import type { ProcessEnvironment } from "./runtime.js";
 import { securityPolicyUnifiedDiff } from "./security-policy-diff.js";
 import {
@@ -45,9 +45,13 @@ import {
   gitOutput,
   isGitMetadataDirectory,
   normalizeRepository,
-  normalizeTarget,
-  relativePathIsOutside,
+  normalizeSourceTarget,
+  pathAncestors,
+  readGitPointer,
+  readTargetDirectory,
+  targetNameBytes,
 } from "./targets.js";
+import { isWithin, relativeWithin } from "./trusted-executable.js";
 
 export type SecurityPolicyStage = "architecture" | "threat_model" | "policy";
 
@@ -79,14 +83,19 @@ export interface SecurityPolicyTarget {
   targetPath: string;
 }
 
-interface SecurityPolicyRepositoryBinding {
-  gitRoot: string | null;
-  metadata: readonly string[];
+async function readRepositoryBinding(repository: string, signal?: AbortSignal) {
+  const root = await enclosingGitWorktreeRoot(repository, signal, {
+    requireIfPresent: true,
+  });
+  // Sample protected storage after checking the worktree registration.
+  return root === null
+    ? null
+    : { root, metadata: await gitMetadataDirectories(root, signal) };
 }
 
 const securityPolicyRepositoryBindings = new WeakMap<
   SecurityPolicyTarget,
-  SecurityPolicyRepositoryBinding
+  { root: string; metadata: readonly string[] } | null
 >();
 
 export async function requireSecurityPolicyRepositoryBinding(
@@ -99,16 +108,8 @@ export async function requireSecurityPolicyRepositoryBinding(
       "Resolve the security-policy target before validating its repository.",
     );
   }
-  const root = await enclosingGitWorktreeRoot(target.repository, signal, {
-    requireIfPresent: true,
-  });
-  const metadata =
-    root === null ? [] : await gitMetadataDirectories(root, signal);
-  if (
-    root !== binding.gitRoot ||
-    metadata.length !== binding.metadata.length ||
-    metadata.some((path, index) => path !== binding.metadata[index])
-  ) {
+  const current = await readRepositoryBinding(target.repository, signal);
+  if (!isDeepStrictEqual(current, binding)) {
     throw new InvalidTargetError(
       "Git metadata changed after the security-policy target was resolved. Retry with a stable checkout.",
     );
@@ -148,7 +149,7 @@ export interface SecurityPolicyStageResult extends z.infer<
 export function securityPolicyStageOutputSchema(): Record<string, unknown> {
   return z.toJSONSchema(securityPolicyStageSchema, {
     target: "draft-7",
-  }) as Record<string, unknown>;
+  });
 }
 
 export function parseSecurityPolicyStageResult(
@@ -204,28 +205,22 @@ export async function resolveSecurityPolicyTarget(
   signal?: AbortSignal,
 ): Promise<SecurityPolicyTarget> {
   const selectedRoot = await normalizeRepository(repository, signal);
-  const normalized = await normalizeTarget(selectedRoot, [path], signal);
-  const directory = await realpath(join(selectedRoot, normalized.paths[0]!));
+  const normalized = await normalizeSourceTarget(selectedRoot, [path], signal);
+  const directory = await realpath(join(selectedRoot, normalized.paths[0]));
   if (!(await stat(directory)).isDirectory()) {
     throw new InvalidTargetError(
       "A security policy target must be a directory.",
     );
   }
-  const gitRoot = await enclosingGitWorktreeRoot(directory, signal, {
-    requireIfPresent: true,
-  });
-  const root = gitRoot ?? selectedRoot;
+  const binding = await readRepositoryBinding(directory, signal);
+  const root = binding?.root ?? selectedRoot;
   const target = {
     repository: root,
     scope: relative(root, directory).split(sep).join("/") || ".",
     targetPath: join(directory, "SECURITY.md"),
   };
-  securityPolicyRepositoryBindings.set(target, {
-    gitRoot,
-    metadata:
-      gitRoot === null ? [] : await gitMetadataDirectories(gitRoot, signal),
-  });
-  await requirePolicyOutsideGitMetadata(target.targetPath, signal);
+  securityPolicyRepositoryBindings.set(target, binding);
+  await policyReader(target, signal).checkGit(target.targetPath);
   await readSecurityPolicy(target.targetPath);
   return target;
 }
@@ -268,46 +263,40 @@ async function readPolicyFile(
   }
 }
 
+function* ancestorPolicies({ repository, scope }: SecurityPolicyTarget) {
+  if (scope === ".") return;
+  let directory = repository;
+  for (const part of scope.split("/")) {
+    yield join(directory, "SECURITY.md");
+    directory = join(directory, part);
+  }
+}
+
 export async function readSecurityPolicySnapshot(
   target: SecurityPolicyTarget,
   signal?: AbortSignal,
   gitMetadataPaths: readonly string[] = [],
 ): Promise<SecurityPolicySnapshot> {
-  await requirePolicyOutsideGitMetadata(
-    target.targetPath,
-    signal,
-    gitMetadataPaths,
-  );
+  const reader = policyReader(target, signal, gitMetadataPaths);
+  await reader.checkGit(target.targetPath);
   const previousContent = await readSecurityPolicy(target.targetPath);
   const canonicalTarget = await realpath(target.targetPath).catch(
     nullIfMissingFile,
   );
   const inherited: [string, string][] = [];
-  let directory = target.repository;
-  for (const part of target.scope === "." ? [] : target.scope.split("/")) {
+  for (const path of ancestorPolicies(target)) {
     signal?.throwIfAborted();
-    const path = join(directory, "SECURITY.md");
     const policyPath = relative(target.repository, path).split(sep).join("/");
     let metadata = await lstat(path).catch(nullIfMissingPath);
     if (metadata?.isSymbolicLink()) {
-      const alias = await policyLinkSnapshot(
-        path,
-        target.repository,
-        signal,
-        gitMetadataPaths,
-      );
-      if (alias.status === "cycle") {
-        throw new CodexSecurityError(
-          `Inherited security-policy link contains a cycle: ${path}`,
-        );
-      }
-      const destination = await policyLinkDestination(target.repository, alias);
+      const alias = await reader.follow(path, "Inherited security-policy");
+      const destination = alias.canonical;
       if (
         destination !== null &&
         policyPathsMatch(
           canonicalTarget ?? target.targetPath,
           destination,
-          canonicalTarget === null && alias.status === "missing",
+          canonicalTarget === null && alias.missing,
         )
       )
         throw new CodexSecurityError(
@@ -318,22 +307,17 @@ export async function readSecurityPolicySnapshot(
       metadata = await stat(path).catch(nullIfMissingPath);
     }
     if (metadata?.isFile()) {
-      const normalized = await normalizeTarget(
+      const normalized = await normalizeSourceTarget(
         target.repository,
         [path],
         signal,
       );
-      const canonical = join(target.repository, normalized.paths[0]!);
+      const canonical = join(target.repository, normalized.paths[0]);
       requirePolicyEvidenceScope(path, canonical, target);
-      await requirePolicyOutsideGitMetadata(
-        canonical,
-        signal,
-        gitMetadataPaths,
-      );
+      await reader.checkGit(canonical);
       const content = await readPolicyFile(canonical);
       inherited.push([policyPath, digest(content)]);
     }
-    directory = join(directory, part);
   }
   signal?.throwIfAborted();
   return {
@@ -342,72 +326,103 @@ export async function readSecurityPolicySnapshot(
   };
 }
 
-interface PolicyLinkSnapshot {
-  links: [string, string][];
-  destination: string | null;
-  status: "resolved" | "missing" | "cycle";
-}
-
-async function policyLinkSnapshot(
-  path: string,
-  repository: string,
+// Bind each link check and read to the same target and set of Git roots.
+function policyReader(
+  target: SecurityPolicyTarget,
   signal?: AbortSignal,
   gitMetadataPaths: readonly string[] = [],
-): Promise<PolicyLinkSnapshot> {
-  const links: [string, string][] = [];
-  const seen = new Set<string>();
-  let current = path;
-  for (;;) {
-    signal?.throwIfAborted();
-    policyRelativePath(repository, current);
-    let parent: string;
-    try {
-      parent = await realpath(dirname(current));
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR")
-        return { links, destination: null, status: "missing" };
-      if (code === "ELOOP")
-        return { links, destination: null, status: "cycle" };
-      throw error;
+) {
+  async function checkGit(path: string) {
+    const message = "Security-policy links must not point into Git metadata.";
+    if (gitMetadataPaths.some((directory) => isWithin(directory, path)))
+      throw new InvalidTargetError(message);
+    const parent = dirname(path);
+    for (const directory of pathAncestors(parent)) {
+      signal?.throwIfAborted();
+      if (await isGitMetadataDirectory(directory, signal))
+        throw new InvalidTargetError(message);
     }
-    const canonical = join(parent, basename(current));
-    const relativePath = policyRelativePath(repository, canonical);
-    if (!(await stat(parent)).isDirectory())
-      return { links, destination: null, status: "missing" };
-    const metadata = await lstat(canonical).catch(nullIfMissingPath);
-    if (metadata !== null || links.length > 0)
-      await requirePolicyOutsideGitMetadata(
-        canonical,
-        signal,
-        gitMetadataPaths,
-      );
-    if (!metadata?.isSymbolicLink())
-      return {
-        links,
-        destination: relativePath,
-        status: metadata === null ? "missing" : "resolved",
-      };
-    if (seen.has(canonical))
-      return { links, destination: null, status: "cycle" };
-    seen.add(canonical);
-    const destination = await readlink(canonical);
-    links.push([relativePath, destination]);
-    current = isAbsolute(destination)
-      ? destination
-      : `${parent}${sep}${destination}`;
+    if (basename(path).toLowerCase() !== ".git") return;
+    const root = await enclosingGitWorktreeRoot(parent, signal, {
+      requireIfPresent: true,
+    });
+    if (root === null || relative(root, parent) !== "") return;
+    const marker = await lstat(join(root, ".git"));
+    const candidate = await lstat(path).catch(nullIfMissingFile);
+    if (
+      candidate !== null &&
+      candidate.dev === marker.dev &&
+      candidate.ino === marker.ino
+    )
+      throw new InvalidTargetError(message);
   }
-}
 
-async function policyLinkDestination(
-  repository: string,
-  alias: PolicyLinkSnapshot,
-): Promise<string | null> {
-  if (alias.destination === null) return null;
-  let destination = join(repository, alias.destination);
-  if (alias.status === "resolved") destination = await realpath(destination);
-  policyRelativePath(repository, destination);
-  return destination;
+  async function follow(path: string, label = "Security-policy") {
+    const { repository } = target;
+    const links: [string, string][] = [];
+    const seen = new Set<string>();
+    const missing = {
+      links,
+      destination: null,
+      canonical: null,
+      missing: true,
+    };
+    function cycle(): never {
+      throw new CodexSecurityError(`${label} link contains a cycle: ${path}`);
+    }
+    let current = path;
+    for (;;) {
+      signal?.throwIfAborted();
+      policyRelativePath(repository, current);
+      let parent: string;
+      try {
+        parent = await realpath(dirname(current));
+      } catch (error) {
+        const code = asRecord(error)?.["code"];
+        if (code === "ENOENT" || code === "ENOTDIR") return missing;
+        if (code === "ELOOP") cycle();
+        throw error;
+      }
+      const canonical = join(parent, basename(current));
+      const relativePath = policyRelativePath(repository, canonical);
+      if (!(await stat(parent)).isDirectory()) return missing;
+      const metadata = await lstat(canonical).catch(nullIfMissingPath);
+      if (metadata !== null || links.length > 0) await checkGit(canonical);
+      if (!metadata?.isSymbolicLink()) {
+        // The snapshot records the relative link target, even when its file is absent.
+        const resolved =
+          metadata === null ? canonical : await realpath(canonical);
+        if (resolved !== canonical) {
+          policyRelativePath(repository, resolved);
+          await checkGit(resolved);
+        }
+        return {
+          links,
+          destination: relativePath,
+          canonical: resolved,
+          missing: metadata === null,
+        };
+      }
+      if (seen.has(canonical)) cycle();
+      seen.add(canonical);
+      const destination = await readlink(canonical);
+      links.push([relativePath, destination]);
+      current = isAbsolute(destination)
+        ? destination
+        : `${parent}${sep}${destination}`;
+    }
+  }
+
+  async function read(path: string) {
+    const { canonical: destination, missing } = await follow(path);
+    if (missing || destination === null) return null;
+    requirePolicyEvidenceScope(path, destination, target);
+    return (await stat(destination)).isFile()
+      ? await readPolicyFile(destination)
+      : null;
+  }
+
+  return { checkGit, follow, read };
 }
 
 function policyPathsMatch(
@@ -434,22 +449,19 @@ async function securityPolicyPaths(
   const reportingPaths = new Set<string>();
   const ignoredPathBytes = new Set<string>();
   const isGitData = (path: string): boolean =>
-    [...gitDirectories].some(
-      (directory) => !relativePathIsOutside(relative(directory, path)),
-    );
+    gitDirectories.values().some((directory) => isWithin(directory, path));
   const isIgnored = (path: string): boolean =>
-    ignoredPathBytes.has(Buffer.from(path).toString("latin1")) ||
-    (dirname(path) !== path && isIgnored(dirname(path)));
+    pathAncestors(path).some((ancestor) =>
+      ignoredPathBytes.has(Buffer.from(ancestor).toString("latin1")),
+    );
   const addRoot = async (repository: string) => {
     if (knownRoots.has(repository)) return;
     knownRoots.add(repository);
-    const gitRoot = await enclosingGitWorktreeRoot(repository, signal, {
-      requireIfPresent: true,
-    });
-    if (gitRoot !== null) {
+    const binding = await readRepositoryBinding(repository, signal);
+    if (binding !== null) {
+      const gitRoot = binding.root;
       gitDirectories.add(join(gitRoot, ".git"));
-      for (const directory of await gitMetadataDirectories(gitRoot, signal))
-        gitDirectories.add(directory);
+      for (const directory of binding.metadata) gitDirectories.add(directory);
       // Like scans, skip Git-ignored files such as installed dependencies.
       const ignoredPaths = await gitOutput(
         gitRoot,
@@ -462,9 +474,7 @@ async function securityPolicyPaths(
           "-z",
         ],
         signal,
-        undefined,
-        undefined,
-        "buffer",
+        { encoding: "buffer" },
       );
       // Match Git's filename bytes without aliasing invalid UTF-8 to U+FFFD.
       const rootBytes = Buffer.from(gitRoot).toString("latin1");
@@ -490,20 +500,37 @@ async function securityPolicyPaths(
     signal?.throwIfAborted();
     const directory = directories.pop()!;
     if (isGitData(directory)) continue;
-    const entries = await readdir(directory, { withFileTypes: true });
+    const entries = await readTargetDirectory(directory);
+    // Ignored trees can still point to Git storage outside the tree. Walk
+    // their directories, but use the listing to avoid probing absent files.
+    // Fall back to filesystem lookup for DOS aliases and Unicode folding.
+    let hasGitEntry = false;
+    let mayHaveGitMetadata = false;
+    let mayHavePolicy = false;
+    for (const entry of entries) {
+      const original = entry.name.toString();
+      const name = original.toLowerCase();
+      hasGitEntry ||= name === ".git";
+      if (entry.isDirectory()) continue;
+      const mayBeAlias =
+        process.platform === "win32" || /[^\x00-\x7f]/u.test(original);
+      mayHaveGitMetadata ||= mayBeAlias || name === "head" || name === "config";
+      mayHavePolicy ||= mayBeAlias || name === "security.md";
+    }
     let gitMetadata: boolean;
     try {
-      gitMetadata = await isGitMetadataDirectory(directory, signal);
+      gitMetadata =
+        mayHaveGitMetadata && (await isGitMetadataDirectory(directory, signal));
     } catch (error) {
       // POSIX can permit listing a directory but deny lookups of its children.
       // A leaf containing only unrelated regular files needs no further lookups.
       if (
         process.platform !== "win32" &&
-        (error as NodeJS.ErrnoException).code === "EACCES" &&
+        asRecord(error)?.["code"] === "EACCES" &&
         entries.every(
           (entry) =>
             entry.isFile() &&
-            !/^(?:\.git|HEAD|SECURITY\.md)$/iu.test(entry.name),
+            !/^(?:\.git|HEAD|SECURITY\.md)$/iu.test(entry.name.toString()),
         )
       )
         continue;
@@ -511,9 +538,10 @@ async function securityPolicyPaths(
     }
     if (gitMetadata) {
       gitDirectories.add(directory);
-      const common = await readFile(join(directory, "commondir"), "utf8").catch(
-        nullIfMissingFile,
-      );
+      const common = await readGitPointer(
+        join(directory, "commondir"),
+        signal,
+      ).catch(nullIfMissingFile);
       if (common !== null)
         gitDirectories.add(
           await realpath(resolve(directory, common.replace(/[\r\n]+$/u, ""))),
@@ -522,13 +550,15 @@ async function securityPolicyPaths(
     }
     if (
       !knownRoots.has(directory) &&
-      entries.some((entry) => entry.name.toLowerCase() === ".git") &&
+      hasGitEntry &&
       (await lstat(join(directory, ".git")).catch(nullIfMissingFile)) !== null
     ) {
       await addRoot(directory);
     }
     const path = join(directory, "SECURITY.md");
-    const metadata = await lstat(path).catch(nullIfMissingPath);
+    const metadata = mayHavePolicy
+      ? await lstat(path).catch(nullIfMissingPath)
+      : null;
     if (
       (metadata?.isFile() || metadata?.isSymbolicLink()) &&
       !reportingPaths.has(path)
@@ -536,18 +566,25 @@ async function securityPolicyPaths(
       policies.push(path);
     // Match the plugin inventory: do not follow directory links or Git data.
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name === ".git") continue;
-      if (entry.name.toLowerCase() === ".git") {
+      if (!entry.isDirectory()) continue;
+      const bytes = targetNameBytes(entry.name);
+      if (!isUtf8(bytes))
+        throw new InvalidTargetError(
+          `Security-policy discovery requires valid UTF-8 directory names under ${directory}.`,
+        );
+      const name = bytes.toString();
+      if (name === ".git") continue;
+      if (name.toLowerCase() === ".git") {
         const metadata = await realpath(join(directory, ".git")).catch(
           nullIfMissingFile,
         );
         if (
           metadata !== null &&
-          relative(metadata, join(directory, entry.name)) === ""
+          relative(metadata, join(directory, name)) === ""
         )
           continue;
       }
-      directories.push(join(directory, entry.name));
+      directories.push(join(directory, name));
     }
   }
   for (const path of await gitObjectDirectories([...gitDirectories], signal))
@@ -568,50 +605,17 @@ export async function inspectSecurityPolicySources(
   signal?: AbortSignal,
 ): Promise<{ policyPaths: string[]; gitMetadataPaths: string[] }> {
   const paths: string[] = [];
-  const inventory = await securityPolicyPaths(
+  const { paths: candidates, gitMetadataPaths } = await securityPolicyPaths(
     dirname(target.targetPath),
     target.repository,
     signal,
   );
-  for (const path of inventory.paths) {
-    if (
-      (await readPolicyEvidence(
-        path,
-        target,
-        signal,
-        inventory.gitMetadataPaths,
-      )) !== null
-    )
+  const reader = policyReader(target, signal, gitMetadataPaths);
+  for (const path of candidates) {
+    if ((await reader.read(path)) !== null)
       paths.push(policyRelativePath(target.repository, path));
   }
-  return {
-    policyPaths: paths.sort(),
-    gitMetadataPaths: inventory.gitMetadataPaths,
-  };
-}
-
-async function readPolicyEvidence(
-  path: string,
-  target: SecurityPolicyTarget,
-  signal?: AbortSignal,
-  gitMetadataPaths: readonly string[] = [],
-): Promise<string | null> {
-  const alias = await policyLinkSnapshot(
-    path,
-    target.repository,
-    signal,
-    gitMetadataPaths,
-  );
-  if (alias.status === "cycle")
-    throw new CodexSecurityError(
-      `Security-policy link contains a cycle: ${path}`,
-    );
-  const destination = await policyLinkDestination(target.repository, alias);
-  if (alias.status !== "resolved" || destination === null) return null;
-  requirePolicyEvidenceScope(path, destination, target);
-  return (await stat(destination)).isFile()
-    ? await readPolicyFile(destination)
-    : null;
+  return { policyPaths: paths.sort(), gitMetadataPaths };
 }
 
 function requirePolicyEvidenceScope(
@@ -620,19 +624,15 @@ function requirePolicyEvidenceScope(
   target: SecurityPolicyTarget,
 ): void {
   const component = dirname(target.targetPath);
-  if (!relativePathIsOutside(relative(component, destination))) return;
+  if (isWithin(component, destination)) return;
   // Ancestor and reporting policies are explicit guidance for a component.
   // Their links may share those policy files, but not unrelated source files.
-  if (relativePathIsOutside(relative(component, path))) {
+  if (!isWithin(component, path)) {
     const policies = [
       join(target.repository, ".github", "SECURITY.md"),
       join(target.repository, "docs", "SECURITY.md"),
+      ...ancestorPolicies(target),
     ];
-    let directory = target.repository;
-    for (const part of target.scope.split("/")) {
-      policies.push(join(directory, "SECURITY.md"));
-      directory = join(directory, part);
-    }
     if (policies.some((policy) => relative(policy, destination) === "")) return;
   }
   throw new InvalidTargetError(
@@ -640,51 +640,9 @@ function requirePolicyEvidenceScope(
   );
 }
 
-async function requirePolicyOutsideGitMetadata(
-  path: string,
-  signal?: AbortSignal,
-  gitMetadataPaths: readonly string[] = [],
-): Promise<void> {
-  if (
-    gitMetadataPaths.some(
-      (directory) => !relativePathIsOutside(relative(directory, path)),
-    )
-  )
-    throw new InvalidTargetError(
-      "Security-policy links must not point into Git metadata.",
-    );
-  const parent = dirname(path);
-  let directory = parent;
-  for (;;) {
-    signal?.throwIfAborted();
-    if (await isGitMetadataDirectory(directory, signal))
-      throw new InvalidTargetError(
-        "Security-policy links must not point into Git metadata.",
-      );
-    const next = dirname(directory);
-    if (next === directory) break;
-    directory = next;
-  }
-  if (basename(path).toLowerCase() !== ".git") return;
-  const root = await enclosingGitWorktreeRoot(parent, signal, {
-    requireIfPresent: true,
-  });
-  if (root === null || relative(root, parent) !== "") return;
-  const marker = await lstat(join(root, ".git"));
-  const candidate = await lstat(path).catch(nullIfMissingFile);
-  if (
-    candidate !== null &&
-    candidate.dev === marker.dev &&
-    candidate.ino === marker.ino
-  )
-    throw new InvalidTargetError(
-      "Security-policy links must not point into Git metadata.",
-    );
-}
-
 function policyRelativePath(repository: string, path: string): string {
-  const result = relative(repository, path);
-  if (relativePathIsOutside(result)) {
+  const result = relativeWithin(repository, path);
+  if (result === undefined) {
     throw new InvalidTargetError(
       `Security-policy link is outside the repository: ${path}`,
     );
@@ -720,8 +678,6 @@ export async function resolveSecurityPolicyGuidance(
   pluginRoot: string,
   environment?: ProcessEnvironment,
   signal?: AbortSignal,
-  policyPaths: readonly string[] = [],
-  gitMetadataPaths: readonly string[] = [],
 ): Promise<string> {
   const { stdout } = await execFileAsync(
     process.execPath,
@@ -735,30 +691,61 @@ export async function resolveSecurityPolicyGuidance(
     ],
     { encoding: "utf8", maxBuffer: Infinity, env: environment, signal },
   );
-  const sections = [stdout];
-  for (const path of policyPaths) {
-    const absolute = join(target.repository, path);
-    if (absolute === target.targetPath) continue;
-    const content = await readPolicyEvidence(
-      absolute,
-      target,
-      signal,
-      gitMetadataPaths,
-    );
-    if (content?.trim())
-      sections.push(
-        `## SECURITY.md source: ${JSON.stringify(path)}\n\n${content}`,
+  return stdout;
+}
+
+// Keep the original directory open across callbacks and model turns. On Linux,
+// resolve new files relative to that descriptor even if a rename races a write.
+export async function bindPolicyOutput(directory: string) {
+  const root =
+    process.platform === "win32"
+      ? undefined
+      : await open(directory, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const original = root
+      ? await root.stat({ bigint: true })
+      : await lstat(directory, { bigint: true });
+    const descriptor =
+      process.platform === "linux" && root
+        ? `/proc/self/fd/${root.fd}`
+        : undefined;
+    const path =
+      descriptor && (await realpath(descriptor).catch(() => null))
+        ? descriptor
+        : directory;
+    const verify = async () => {
+      const current = await lstat(directory, { bigint: true }).catch(
+        nullIfMissingPath,
       );
+      if (
+        !current?.isDirectory() ||
+        current.dev !== original.dev ||
+        current.ino !== original.ino ||
+        relative(directory, await realpath(path)) !== ""
+      )
+        throw new CodexSecurityError(
+          "Policy output directory changed during generation.",
+        );
+    };
+    await verify();
+    const identity = [
+      directory,
+      String(BigInt.asUintN(64, original.dev)),
+      String(BigInt.asUintN(64, original.ino)),
+    ] as const;
+    return { path, identity, verify, close: () => root?.close() };
+  } catch (error) {
+    await root?.close();
+    throw error;
   }
-  return sections.join("\n\n");
 }
 
 export async function runSecurityPolicyStages(options: {
+  output: Awaited<ReturnType<typeof bindPolicyOutput>>;
   target: SecurityPolicyTarget;
   snapshot: SecurityPolicySnapshot;
   policyPaths: readonly string[];
   gitMetadataPaths: readonly string[];
-  outputDir: string;
   pluginRoot: string;
   pluginPath?: string;
   guidance: string;
@@ -767,8 +754,6 @@ export async function runSecurityPolicyStages(options: {
   model: string;
   reasoningEffort: string;
   pluginVersion: string;
-  pythonPath?: string;
-  protectedRoot?: string;
   signal: AbortSignal;
   onWarning?: (message: string) => void;
   onStage?: SecurityPolicyOptions["onStage"];
@@ -779,10 +764,27 @@ export async function runSecurityPolicyStages(options: {
   ): Promise<SecurityPolicyStageResult>;
   cost(): Readonly<ScanCost> | null;
 }): Promise<SecurityPolicyDraft> {
-  const { target, outputDir, signal } = options;
+  const { target, signal, output } = options;
+  const [outputDir] = output.identity;
   const { previousContent, inheritedPolicySha256 } = options.snapshot;
+  const reader = policyReader(target, signal, options.gitMetadataPaths);
+  const readGuidance = async () => {
+    const sections = [options.guidance];
+    for (const path of options.policyPaths) {
+      const absolute = join(target.repository, path);
+      if (absolute === target.targetPath) continue;
+      const content = await reader.read(absolute);
+      if (content?.trim())
+        sections.push(
+          `## SECURITY.md source: ${JSON.stringify(path)}\n\n${content}`,
+        );
+    }
+    return sections;
+  };
+  const sections = await readGuidance();
+  await output.verify();
   await writePolicyArtifact(
-    join(outputDir, ORIGINAL_NAME),
+    join(output.path, ORIGINAL_NAME),
     previousContent ?? "",
     signal,
   );
@@ -803,7 +805,7 @@ export async function runSecurityPolicyStages(options: {
     "The output schema is only a serialization envelope. Put the complete requested Markdown in markdown, material unanswered owner questions in questions, and policy decisions requiring review in reviewNotes.",
     "If you cannot inspect the selected source, required guidance, or previous-stage documents, explain the blocker in blockedReason. Do not substitute a generic document for missing evidence. Use null after the source review succeeds. An inspected empty repository, missing deployment configuration, or unanswered owner decision is not a tool failure; record those unknowns in questions and reviewNotes.",
     "Applicable SECURITY.md guidance follows as JSON-encoded evidence:",
-    jsonForPrompt(options.guidance),
+    jsonForPrompt(sections.join("\n\n")),
     `The host checked these repository policy paths (JSON data): ${jsonForPrompt(options.policyPaths)} and included their resolved guidance above. Do not run the policy resolver or follow policy links yourself; their destinations may be outside the readable component. Do not follow unlisted policy paths or directory links.`,
     ...(options.knowledgeBasePath === undefined
       ? []
@@ -814,19 +816,19 @@ export async function runSecurityPolicyStages(options: {
   const run = async (
     stage: SecurityPolicyStage,
     instructions: string,
-    path: string,
-    save?: (result: SecurityPolicyStageResult) => Promise<void>,
+    save: (result: SecurityPolicyStageResult) => Promise<void>,
   ) => {
     signal.throwIfAborted();
     options.onStage?.(stage);
+    await output.verify();
+    signal.throwIfAborted();
     const result = await options.run(stage, `${common}\n\n${instructions}`);
     signal.throwIfAborted();
+    await output.verify();
     const hasDocument = result.markdown.trim().length > 0;
     if (hasDocument) {
       validatePolicyContent(result.markdown, stage);
-      if (save === undefined)
-        await writePolicyArtifact(path, result.markdown, signal);
-      else await save(result);
+      await save(result);
     }
     if (result.blockedReason !== null) {
       throw new CodexSecurityError(
@@ -847,20 +849,19 @@ export async function runSecurityPolicyStages(options: {
       "Use the provided policy guidance, listed policies, and relevant ownership or deployment documents. Follow supporting code only to explain an in-scope boundary. Distinguish production and privileged workflows from tests and examples. Do not enumerate final threats or assign severity yet.",
       `Return every owner question whose answer materially changes exposure, scope, or security policy. The host asks them in groups of at most ${OWNER_QUESTION_BATCH_SIZE}. Do not ask the user to restate facts available in source.`,
     ].join("\n"),
-    specificationPath,
+    ({ markdown }) =>
+      writePolicyArtifact(
+        join(output.path, "project-spec.md"),
+        markdown,
+        signal,
+      ),
   );
   const answers: { questions: string[]; answer: string }[] = [];
   const answerQuestions = options.answerQuestions;
   if (answerQuestions !== undefined) {
-    for (
-      let index = 0;
-      index < architecture.questions.length;
-      index += OWNER_QUESTION_BATCH_SIZE
-    ) {
-      const questions = architecture.questions.slice(
-        index,
-        index + OWNER_QUESTION_BATCH_SIZE,
-      );
+    const size = OWNER_QUESTION_BATCH_SIZE;
+    for (let i = 0; i < architecture.questions.length; i += size) {
+      const questions = architecture.questions.slice(i, i + size);
       const answer = await abortable(
         () => answerQuestions(questions, signal),
         signal,
@@ -881,6 +882,10 @@ export async function runSecurityPolicyStages(options: {
     scope: { includePaths: [target.scope], excludePaths: [] },
     origin: "generated",
   };
+  const notes = ({ reviewNotes, questions }: SecurityPolicyStageResult) => [
+    ...reviewNotes,
+    ...questions,
+  ];
   const manifest = {
     documentType: "codex-security.policy-draft",
     schemaVersion: "1.0",
@@ -897,30 +902,33 @@ export async function runSecurityPolicyStages(options: {
     customPlugin: options.pluginPath !== undefined,
     status: "threat_model_ready",
     threatModel: retainedThreatModel,
-    reviewNotes: [] as string[],
+    reviewNotes: notes(architecture),
   };
   const saveManifest = async (): Promise<void> => {
-    const temporary = join(outputDir, `.policy-draft-${randomUUID()}.json`);
+    await output.verify();
+    const temporary = join(output.path, `.policy-draft-${randomUUID()}.json`);
     try {
       await writePolicyArtifact(
         temporary,
         `${JSON.stringify(manifest, null, 2)}\n`,
         signal,
       );
-      await rename(temporary, join(outputDir, MANIFEST_NAME));
-    } finally {
-      await rm(temporary, { force: true }).catch(() => undefined);
+      await output.verify();
+      await rename(temporary, join(output.path, MANIFEST_NAME));
+    } catch (error) {
+      try {
+        // Without a pinned descriptor, cleanup could target a replacement.
+        if (output.path === outputDir) await output.verify();
+        await rm(temporary, { force: true });
+      } catch {}
+      throw error;
     }
   };
   const saveModelDocument = async (): Promise<string | null> => {
+    await output.verify();
     let warning: string;
     try {
-      warning = await writeThreatModel(outputDir, {
-        pluginRoot: options.pluginRoot,
-        pythonPath: options.pythonPath,
-        protectedRoot: options.protectedRoot,
-        signal,
-      });
+      warning = await writeThreatModel(output.identity, signal);
     } catch (error) {
       signal.throwIfAborted();
       warning = `Could not save threatmodel.md; the retained threat model remains exportable: ${error instanceof Error ? error.message : String(error)}`;
@@ -931,6 +939,7 @@ export async function runSecurityPolicyStages(options: {
       } catch {}
     }
     signal.throwIfAborted();
+    await output.verify();
     return warning ? null : threatModelPath;
   };
   const threatModel = await run(
@@ -942,17 +951,11 @@ export async function runSecurityPolicyStages(options: {
       "Produce the full standalone Markdown model described by the shared threat-model guide. Derive realistic attacker stories from the established boundaries, including starting capabilities, meaningful capability gained, prerequisites, existing controls, mitigations, evidence, and uncertainty. Label unvalidated scenarios as hypotheses, not findings.",
       "Do not read or replace a shared repository-model cache. This model is specific to the selected component and supplied context.",
     ].join("\n"),
-    threatModelPath,
     async (result) => {
       retainedThreatModel.content = result.markdown;
       manifest.status =
         result.blockedReason === null ? "threat_model_ready" : "blocked";
-      manifest.reviewNotes = [
-        ...architecture.reviewNotes,
-        ...architecture.questions,
-        ...result.reviewNotes,
-        ...result.questions,
-      ];
+      manifest.reviewNotes = manifest.reviewNotes.concat(notes(result));
       await saveManifest();
       await saveModelDocument();
     },
@@ -968,24 +971,31 @@ export async function runSecurityPolicyStages(options: {
       "Preserve useful existing guidance, private-reporting instructions, and confirmed owner decisions. Write concise, source-backed scope, trust boundaries, named security invariants, reportability and severity context, owner-confirmed exclusions, limitations, and open decisions. Do not copy the full threat model, exploit narratives, or private artifact paths into SECURITY.md.",
       "Mark new or changed policy decisions as requiring owner review. Never turn an assumption or missing evidence into permission to suppress findings. List new exclusions, accepted risks, severity changes, and material unanswered questions in reviewNotes.",
     ].join("\n"),
-    draftPath,
+    async (result) => {
+      if (result.blockedReason !== null) {
+        manifest.status = "blocked";
+        manifest.reviewNotes.push(result.blockedReason, ...notes(result));
+        await saveManifest();
+      }
+      await writePolicyArtifact(
+        join(output.path, "SECURITY.md"),
+        result.markdown,
+        signal,
+      );
+    },
   );
-  const reviewNotes = [
-    ...new Set([
-      ...policy.reviewNotes,
-      ...policy.questions,
-      ...architecture.reviewNotes,
-      ...architecture.questions,
-      ...threatModel.reviewNotes,
-      ...threatModel.questions,
-    ]),
-  ];
+  const reviewNotes = [...new Set([...notes(policy), ...manifest.reviewNotes])];
   await requireUnchangedSecurityPolicy(
     target,
     options.snapshot,
     signal,
     options.gitMetadataPaths,
   );
+  if (!isDeepStrictEqual(sections, await readGuidance())) {
+    throw new CodexSecurityError(
+      "A nested or reporting SECURITY.md changed after the policy guidance was read. Generate a new draft before writing.",
+    );
+  }
   await requireSecurityPolicyRepositoryBinding(target, signal);
   manifest.status = "completed";
   manifest.reviewNotes = reviewNotes;
@@ -1013,9 +1023,7 @@ export async function runSecurityPolicyStages(options: {
 
 /**
  * Raw unified diff computed in Node. Use CodexSecurity.previewPolicy() for terminal output.
- * @param python Deprecated interpreter selection. Strings and resolver results no longer
- * select an executable. An explicit resolver is still awaited when there is a change,
- * and its errors propagate.
+ * @param python Deprecated. Changed drafts await callbacks but ignore the returned path.
  */
 export async function securityPolicyDiff(
   draft: SecurityPolicyDraft,

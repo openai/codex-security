@@ -33,7 +33,7 @@ import {
   canonicalConfigPath,
   codexSecurityStateDirectory,
   preparePersistentOutputRoot,
-  requirePrivateDirectory,
+  requirePrivateOutputDirectory,
   requireSecureOutputAncestry,
   requireOutputOutsideRepositories,
   workbenchEnvironment,
@@ -44,7 +44,7 @@ import {
   nullIfMissingFile,
 } from "./targets.js";
 import { errorMessage } from "./errors.js";
-import { canonicalJson } from "./record.js";
+import { canonicalDigest } from "./record.js";
 import {
   repositoryUrlKey,
   validateExternalReport,
@@ -170,11 +170,7 @@ export async function prepareSonarImport(
   requireOutputOutsideRepositories(protectedRoots, destination, "runtime");
   await requireSecureOutputAncestry(destination);
   const root = await preparePersistentOutputRoot(state, "imports", "sonar");
-  await requirePrivateDirectory(
-    await lstat(root),
-    root,
-    "Sonar capture directory",
-  );
+  requirePrivateOutputDirectory(await lstat(root), root);
   const retainedName = (path: string | undefined) =>
     path && dirname(path) === root
       ? /^([a-f0-9]{64})(?:\.([a-f0-9]{64})(?:\.([a-f0-9]{64}))?)?\.json$/u.exec(
@@ -231,17 +227,16 @@ export async function prepareSonarImport(
       ? report.repositoryUrl
       : undefined);
   if (mappedUrl) {
-    fetchRemotes = await configuredFetchRemotes(
-      repository,
-      "sonar",
-      protectedRoots,
-      workbenchEnvironment(environment),
+    fetchRemotes = await configuredFetchRemotes(repository, "sonar", {
+      protectedRoot: protectedRoots,
+      environment: workbenchEnvironment(environment),
       signal,
-    ).catch(recoverLiveSelection);
-    const mapped = hash(
-      "sha256",
-      canonicalJson([repository, repositoryUrlKey(mappedUrl), fetchRemotes]),
-    );
+    }).catch(recoverLiveSelection);
+    const mapped = canonicalDigest([
+      repository,
+      repositoryUrlKey(mappedUrl),
+      fetchRemotes,
+    ]);
     if (sourceRepositoryUrl || mapped === retained?.[2]) {
       sourceRepositoryUrl = mappedUrl;
       checkout = mapped;
@@ -339,10 +334,13 @@ export async function prepareSonarImport(
         const savedId = await readFile(selectionPath, "utf8").catch(
           nullIfMissingFile,
         );
-        const previous =
-          savedId === null
-            ? undefined
-            : await storedPublication(JSON.parse(savedId), true);
+        let previous;
+        if (savedId !== null) {
+          const id: unknown = JSON.parse(savedId);
+          if (typeof id !== "string")
+            throw new Error("Invalid stored Sonar import ID.");
+          previous = await storedPublication(id, true);
+        }
         const prepared =
           previous ??
           (await prepareNormalizedPublication(

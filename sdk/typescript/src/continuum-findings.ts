@@ -3,6 +3,7 @@ import { CodexSecurityError } from "./errors.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import {
   CLOUD_EVIDENCE_BYTES,
+  CloudEvidenceSizeError,
   DEFAULT_CLOUD_STRING_BYTES,
   type ExternalImportTarget,
   repositoryUrlKey,
@@ -10,13 +11,25 @@ import {
   validateExternalEvidence,
   validateExternalEvidenceJson,
 } from "./external-import-contract.js";
-import type { ImportedPackage, Provider } from "./external-import-models.js";
-import { isRecord } from "./record.js";
+import type {
+  ImportedLocation,
+  ImportedPackage,
+  Provider,
+} from "./external-import-models.js";
+import { isArray, isRecord } from "./record.js";
 import {
+  linkedIssueIds,
+  issueEvidenceDescriptor,
+  selectFindingValidationArtifact,
+  singleFindingValidationIssue,
+} from "./continuum-validation-evidence.js";
+import {
+  locationLine,
   array,
   awsTimestampSeconds,
   concreteVersion,
   normalizeRecords,
+  optionalArray,
   scannerJsonReader,
   record,
   repositoryFilePath,
@@ -36,7 +49,15 @@ const findingArn =
 const issueArn =
   /^(arn:[a-z0-9-]+:continuum:[a-z0-9-]+:\d{12}:environments\/([a-z0-9]+))\/code-issues\/([a-z0-9]+)$/u;
 
-export function findingIdentity(value: unknown) {
+interface ExpectedIdentity {
+  id: string;
+  scope: string;
+}
+
+export function findingIdentity(
+  value: unknown,
+  expected?: ExpectedIdentity | { id: string; environmentId: string },
+) {
   const row = record(value, "Continuum finding");
   const arn = requiredText(row["findingArn"], "Continuum finding ARN");
   const match = findingArn.exec(arn);
@@ -48,15 +69,29 @@ export function findingIdentity(value: unknown) {
     throw new Error(
       "Expected a Continuum finding ARN matching its environmentId and findingId.",
     );
+  if (expected) {
+    const matches =
+      "scope" in expected
+        ? expected.scope === match[1]
+        : expected.environmentId === row["environmentId"];
+    if (!matches || expected.id !== match[3])
+      throw new CodexSecurityError(
+        `Unexpected detail for Continuum finding ${expected.id}.`,
+      );
+  }
   return { arn, scope: match[1]!, id: match[3]! };
 }
 
-export function issueIdentity(value: unknown) {
+export function issueIdentity(value: unknown, expected?: ExpectedIdentity) {
   const issue = record(value, "Continuum issue");
   const arn = requiredText(issue["issueArn"], "Continuum issue ARN");
   const match = issueArn.exec(arn);
   if (!match || issue["issueId"] !== match[3])
     throw new Error("Expected a Continuum issue ARN matching its issueId.");
+  if (expected && (expected.scope !== match[1] || expected.id !== match[3]))
+    throw new CodexSecurityError(
+      `Unexpected detail for Continuum issue ${expected.id}.`,
+    );
   return { arn, scope: match[1]!, environmentId: match[2]!, id: match[3]! };
 }
 
@@ -142,12 +177,6 @@ function* findingCodeLocations(
   }
 }
 
-function locationLine(value: unknown): number | null {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
-    ? value
-    : null;
-}
-
 function codeLocations(
   ranges: Iterable<{
     filePath: unknown;
@@ -156,27 +185,27 @@ function codeLocations(
     code?: unknown;
   }>,
 ) {
-  const locations: { path: string; line: number | null }[] = [];
-  const seen = new Set<string>();
+  const locations = new Map<string, Required<ImportedLocation>>();
+  let primary: string | undefined;
   let endLine: number | null = null;
   let snippet: string | null = null;
   for (const range of ranges) {
     const path = repositoryFilePath(range.filePath);
     if (!path) continue;
     const line = locationLine(range.startLine);
-    const end = locationLine(range.endLine);
     const key = JSON.stringify([path, line]);
-    if (!seen.has(key)) {
-      seen.add(key);
-      locations.push({ path, line });
-    }
+    locations.set(key, { path, line });
     // The flat location and first nested location can describe the same range.
-    if (locations[0]!.path === path && locations[0]!.line === line) {
-      if (line !== null && end !== null && end >= line) endLine ??= end;
+    primary ??= key;
+    if (key === primary) {
+      endLine ??= locationLine(range.endLine, line);
       snippet ??= text(range.code);
     }
   }
-  return { locations, code: { end_line: endLine, snippet } };
+  return {
+    locations: [...locations.values()],
+    code: { end_line: endLine, snippet },
+  };
 }
 
 function reportRows(input: unknown) {
@@ -195,7 +224,7 @@ function reportRows(input: unknown) {
     "finding" in document
   ))
     throw new Error(
-      "Expected a Continuum ListCodeFindings, GetCodeFinding, or finding with patch artifacts.",
+      "Expected a Continuum ListCodeFindings, GetCodeFinding, or finding with artifacts.",
     );
   const summary = "items" in document;
   return {
@@ -204,7 +233,7 @@ function reportRows(input: unknown) {
   };
 }
 
-function isPatchCapture(value: unknown): value is Record<string, unknown> {
+function isFindingCapture(value: unknown): value is Record<string, unknown> {
   return isRecord(value) && !("findingArn" in value) && "finding" in value;
 }
 
@@ -228,6 +257,9 @@ export function readPatch(value: unknown) {
     patch,
     patchSha256,
     sizeBytes,
+    ...(artifact["issueArn"] !== undefined && {
+      issueArn: requiredText(artifact["issueArn"], "Continuum patch issue ARN"),
+    }),
     ...(artifact["format"] !== undefined && {
       format: requiredText(artifact["format"], "Continuum patch format"),
     }),
@@ -240,37 +272,103 @@ export function readPatch(value: unknown) {
   };
 }
 
-function projectPatches(
-  patches: ReturnType<typeof readPatch>[],
-  target: ExternalImportTarget,
-  project: (artifacts: object[]) => ExternalFinding["evidence"],
+export function checkRetainedContinuumPatches(
+  data: ExternalFinding["evidence"]["source_data"],
 ) {
-  if (!patches.length || target === "local") return project(patches);
+  if (isRecord(data?.["finding"]) && Array.isArray(data["patches"]))
+    findingPatchDestination(data["finding"], data["patches"]);
+}
+
+function findingPatchDestination(
+  finding: Record<string, unknown>,
+  patches: readonly unknown[],
+) {
+  const links = linkedIssueIds(finding);
+  const destination = text(links[0]) ?? undefined;
+  if (!patches.length) return destination;
+  if (!destination)
+    throw new Error("Continuum patches require a finding linked to an issue.");
+  const expected = `${findingIdentity(finding).scope}/code-issues/${destination}`;
+  // Older collectors could have fetched a merged finding's patch from the original issue.
+  for (const patch of patches) {
+    const arn = record(patch, "Continuum patch artifact")["issueArn"];
+    if (arn !== expected && (arn !== undefined || links.length > 1))
+      throw new Error(
+        "Cannot confirm the patch belongs to the destination issue. Recollect this finding with import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-root CHECKOUT before publishing.",
+      );
+  }
+  return destination;
+}
+
+interface ArtifactGroups {
+  evidence_artifacts?: Record<string, unknown>[];
+  patches?: Record<string, unknown>[];
+}
+
+function projectArtifactBodies(
+  artifacts: ArtifactGroups,
+  target: ExternalImportTarget,
+  project: (artifacts: ArtifactGroups) => ExternalFinding["evidence"],
+) {
+  if (!Object.keys(artifacts).length || target === "local")
+    return project(artifacts);
   try {
-    return project(patches);
-  } catch {
-    // Complete patches can exceed the Cloud evidence budget.
+    return project(artifacts);
+  } catch (error) {
+    if (!(error instanceof CloudEvidenceSizeError)) throw error;
   }
 
-  // Reserve each artifact's lookup information, then include whole patches that fit.
+  // Reserve all descriptors. Fit whole validation bodies before optional patches.
   const marker = { contentOmitted: "cloud_evidence_limit" };
-  const markerBytes = Buffer.byteLength(JSON.stringify(marker));
-  const sizes = patches.map(
-    ({ patch }) => Buffer.byteLength(JSON.stringify({ patch })) - markerBytes,
-  );
-  const projected = patches.map(({ patch, ...descriptor }, index) =>
-    sizes[index]! > 0 ? { ...descriptor, ...marker } : patches[index]!,
-  );
-  const result = project(projected);
-  let remaining =
-    CLOUD_EVIDENCE_BYTES - validateExternalEvidenceJson(result, target);
-  for (const [index, bytes] of sizes.entries()) {
-    if (bytes > 0 && bytes <= remaining) {
-      projected[index] = patches[index]!;
-      remaining -= bytes;
+  const projected: ArtifactGroups = {};
+  const omitted = [];
+  for (const key of ["evidence_artifacts", "patches"] as const) {
+    const group = artifacts[key];
+    if (!group) continue;
+    const bodyKey = key === "patches" ? "patch" : "body";
+    const wireBytes = (entry: object) =>
+      validateExternalEvidenceJson({ source_data: { [key]: [entry] } }, target);
+    const markerBytes = wireBytes(marker);
+    const compact: Record<string, unknown>[] = [];
+    projected[key] = compact;
+    for (const [index, artifact] of group.entries()) {
+      const { [bodyKey]: body, ...descriptor } = artifact;
+      try {
+        const bytes = wireBytes({ [bodyKey]: body }) - markerBytes;
+        if (bytes <= 0) {
+          compact.push(artifact);
+          continue;
+        }
+        omitted.push({ compact, index, bytes, artifact });
+      } catch (error) {
+        if (!(error instanceof CloudEvidenceSizeError)) throw error;
+      }
+      compact.push({ ...descriptor, ...marker });
     }
   }
-  result.source_data!["patches"] = projected;
+  let result: ExternalFinding["evidence"];
+  try {
+    result = project(projected);
+  } catch (error) {
+    if (
+      !(error instanceof CloudEvidenceSizeError) ||
+      !artifacts.evidence_artifacts?.length
+    )
+      throw error;
+    // Even the validation descriptors exceed the budget. Retry the original finding and patches.
+    return projectArtifactBodies(
+      artifacts.patches ? { patches: artifacts.patches } : {},
+      target,
+      project,
+    );
+  }
+  let remaining =
+    CLOUD_EVIDENCE_BYTES - validateExternalEvidenceJson(result, target);
+  for (const { compact, index, bytes, artifact } of omitted) {
+    if (bytes > remaining) continue;
+    compact[index] = artifact;
+    remaining -= bytes;
+  }
   return result;
 }
 
@@ -359,7 +457,7 @@ function issueFindingEvidence(
 ) {
   const dependencyFields = (row: Record<string, unknown>) => ({
     cveId: text(row["cveId"]),
-    affectedPackages: Array.isArray(row["affectedPackages"])
+    affectedPackages: isArray(row["affectedPackages"])
       ? row["affectedPackages"]
       : [],
   });
@@ -415,26 +513,7 @@ function issueEvidenceBody(artifact: Record<string, unknown>) {
 function issueEvidenceArtifacts(artifacts: Record<string, unknown>[]) {
   return artifacts.flatMap((artifact) => {
     const body = issueEvidenceBody(artifact);
-    if (!body) return [];
-    return [
-      {
-        artifactId: requiredText(
-          artifact["artifactId"],
-          "Continuum evidence artifact ID",
-        ),
-        artifactType: artifact["artifactType"],
-        ...(artifact["createdAt"] != null && {
-          createdAt: artifact["createdAt"],
-        }),
-        ...(artifact["mediaType"] != null && {
-          mediaType: artifact["mediaType"],
-        }),
-        ...(artifact["producer"] != null && {
-          producer: artifact["producer"],
-        }),
-        body,
-      },
-    ];
+    return body ? [{ ...issueEvidenceDescriptor(artifact), body }] : [];
   });
 }
 
@@ -609,9 +688,12 @@ function normalizeContinuumIssues(
       );
       if (!patches.length) return evidence;
       // Fit optional patch bodies after selecting the scanner evidence to retain.
-      return projectPatches(patches, target, (patches) =>
+      return projectArtifactBodies({ patches }, target, (artifacts) =>
         validateExternalEvidence(
-          { ...evidence, source_data: { ...evidence.source_data, patches } },
+          {
+            ...evidence,
+            source_data: { ...evidence.source_data, ...artifacts },
+          },
           target,
         ),
       );
@@ -676,20 +758,42 @@ export function normalizeContinuumFindings(
   const output = normalizeRecords(
     rows,
     (value) => {
-      const capture = !summary && isPatchCapture(value) ? value : undefined;
+      const capture = !summary && isFindingCapture(value) ? value : undefined;
       const row = record(
         capture ? capture["finding"] : value,
         "Continuum finding",
       );
-      const patches = capture
-        ? array(capture["patches"], "Continuum patches").map(readPatch)
-        : [];
-      if (
-        patches.length &&
-        !(text(row["createdIssueId"]) || text(row["duplicateOfIssueId"]))
-      )
+      const patches = optionalArray(
+        capture?.["patches"],
+        "Continuum patches",
+      ).map(readPatch);
+      const linkedIssue = findingPatchDestination(row, patches);
+      let validationIssue:
+        ReturnType<typeof singleFindingValidationIssue> | undefined;
+      const evidenceArtifacts = issueEvidenceArtifacts(
+        optionalArray(
+          capture?.["evidenceArtifacts"],
+          "Continuum evidence artifacts",
+        ).flatMap((value) => {
+          const selected = selectFindingValidationArtifact(
+            record(value, "Continuum validation artifact"),
+            row["findingId"],
+          );
+          if (!selected) return [];
+          if (selected.scope === "issue") {
+            validationIssue ??= singleFindingValidationIssue(
+              capture?.["validationIssue"],
+              linkedIssue,
+              findingIdentity(row),
+            );
+            if (!validationIssue) return [];
+          }
+          return [selected.artifact];
+        }),
+      );
+      if (evidenceArtifacts.length && !linkedIssue)
         throw new Error(
-          "Continuum patches require a finding linked to an issue.",
+          "Continuum validation artifacts require a finding linked to an issue.",
         );
       if (
         row["type"] !== "CONTINUUM_CODE_VULN" &&
@@ -717,7 +821,7 @@ export function normalizeContinuumFindings(
         ...new Set(strings(all.map((item) => item["cveId"]))),
       ];
       const packages = all.flatMap((item) =>
-        Array.isArray(item["affectedPackages"]) ? item["affectedPackages"] : [],
+        isArray(item["affectedPackages"]) ? item["affectedPackages"] : [],
       );
       const packageFinding = advisoryIds.length > 0 || packages.length > 0;
       const posture =
@@ -773,27 +877,40 @@ export function normalizeContinuumFindings(
         ? { details: { ...evidence.details, weakness_ids: [namedCwe] } }
         : undefined;
       // Keep previously admissible evidence if an optional projection exceeds the Cloud budget.
-      return projectPatches(patches, target, (artifacts) =>
-        validateEnrichedExternalEvidence(
-          artifacts.length
-            ? {
-                ...evidence,
-                source_data: { ...evidence.source_data, patches: artifacts },
-              }
-            : evidence,
-          target,
-          inferred ? { ...enrichment, ...inferred } : undefined,
-          enrichment,
-          packages.length && updatedAt !== null
-            ? { source_updated_at: updatedAt }
-            : undefined,
-          inferred,
-        ),
+      return projectArtifactBodies(
+        {
+          ...(evidenceArtifacts.length && {
+            evidence_artifacts: structuredClone(evidenceArtifacts),
+          }),
+          ...(patches.length && { patches }),
+        },
+        target,
+        (artifacts) =>
+          validateEnrichedExternalEvidence(
+            {
+              ...evidence,
+              source_data: {
+                ...evidence.source_data,
+                ...(validationIssue &&
+                  artifacts.evidence_artifacts?.length && {
+                    validation_issue: validationIssue,
+                  }),
+                ...artifacts,
+              },
+            },
+            target,
+            inferred ? { ...enrichment, ...inferred } : undefined,
+            enrichment,
+            packages.length && updatedAt !== null
+              ? { source_updated_at: updatedAt }
+              : undefined,
+            inferred,
+          ),
       );
     },
     (value) => {
       const { arn, scope } = findingIdentity(
-        !summary && isPatchCapture(value) ? value["finding"] : value,
+        !summary && isFindingCapture(value) ? value["finding"] : value,
       );
       scopes.add(scope);
       return arn;

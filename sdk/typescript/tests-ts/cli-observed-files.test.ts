@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import type { JsonObject } from "../src/config.js";
 import { dependencies } from "./cli-fixtures.js";
-import { captureCli, createCliTest } from "./support/cli-run.js";
+import { createCliTest } from "./support/cli-run.js";
 import { writeJsonLines } from "./support/json.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 
@@ -12,6 +12,9 @@ const { temporaryDirectory, cleanup } = createApiTestFixtures(
   "codex-security-observed-files-",
 );
 afterEach(cleanup);
+
+const scanId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const showScan = ["scans", "show", scanId, "--json"];
 
 async function writeSession(
   home: string,
@@ -86,7 +89,7 @@ describe("scans show observed files", () => {
     await writeSession(home, repository, "parent", ["src/read.ts"]);
     const cli = createCliTest(main);
     const code = await cli.runCli(
-      ["scans", "show", "scan-example", "--json"],
+      showScan,
       dependencies({
         environment: {
           CODEX_HOME: home,
@@ -97,7 +100,7 @@ describe("scans show observed files", () => {
             throw new Error("database is locked");
           return {
             scan: {
-              scanId: "scan-example",
+              scanId,
               targetPath: repository,
               lifecycle: { startedAt: "2026-10-22T12:00:00Z" },
               progress: { status: "running" },
@@ -173,7 +176,7 @@ describe("scans show observed files", () => {
         [join(repository, "src", "comparison.ts")],
       );
       const scan: JsonObject = {
-        scanId: "scan-example",
+        scanId,
         mode: "deep",
         scanDir,
         targetPath: repository,
@@ -183,7 +186,14 @@ describe("scans show observed files", () => {
         },
         continuationThreadId: "parent",
         executionThreadIds: dedicated ? ["parent"] : ["worker"],
-        ...(dedicated ? { logCompletedAt: "2026-10-22T12:05:00Z" } : {}),
+        ...(dedicated
+          ? { logCompletedAt: "2026-10-22T12:05:00Z" }
+          : {
+              rolloutSessions: [
+                { threadId: "worker", parentThreadId: "parent" },
+                { threadId: "other-task", parentThreadId: "parent" },
+              ],
+            }),
         progress: { status: "complete", updatedAt: "2026-10-22T12:05:00Z" },
         observedFilesRead: { count: null, observedAt: null },
       };
@@ -196,14 +206,11 @@ describe("scans show observed files", () => {
         },
         onWorkbench: (args, input) => {
           if (args[0] === "get-scan") return { scan };
-          expect(args).toEqual([
-            "record-observed-files",
-            "--scan-id",
-            "scan-example",
-          ]);
+          expect(args).toEqual(["record-observed-files"]);
+          const request = JSON.parse(input!);
+          expect(request.scanId).toBe(scanId);
           writes += 1;
-          for (const file of JSON.parse(input!).files)
-            evidence.set(file.path, file);
+          for (const file of request.files) evidence.set(file.path, file);
           scan["observedFilesRead"] = {
             count: evidence.size,
             observedAt: "2026-10-22T12:06:00Z",
@@ -212,11 +219,9 @@ describe("scans show observed files", () => {
         },
       });
       for (let iteration = 0; iteration < 2; iteration += 1) {
-        const stdout = captureCli(main, "stdout");
-        expect(
-          await stdout.run(["scans", "show", "scan-example", "--json"], deps),
-        ).toBe(0);
-        expect(JSON.parse(stdout.text()).observedFilesRead.count).toBe(
+        const cli = createCliTest(main);
+        expect(await cli.runCli(showScan, deps)).toBe(0);
+        expect(JSON.parse(cli.stdout.text()).observedFilesRead.count).toBe(
           dedicated ? 3 : 2,
         );
       }
@@ -227,11 +232,9 @@ describe("scans show observed files", () => {
       ]);
       expect(writes).toBe(2);
       await rm(join(home, "sessions"), { recursive: true });
-      const stdout = captureCli(main, "stdout");
-      expect(
-        await stdout.run(["scans", "show", "scan-example", "--json"], deps),
-      ).toBe(0);
-      expect(JSON.parse(stdout.text()).observedFilesRead.count).toBe(
+      const cli = createCliTest(main);
+      expect(await cli.runCli(showScan, deps)).toBe(0);
+      expect(JSON.parse(cli.stdout.text()).observedFilesRead.count).toBe(
         dedicated ? 3 : 2,
       );
       expect(writes).toBe(2);
@@ -239,11 +242,12 @@ describe("scans show observed files", () => {
   );
 
   test.each([
-    { executionThreads: [] },
-    { executionThreads: ["missing-worker"] },
+    { executionThreads: [], logCompletedAt: null },
+    { executionThreads: ["parent"], logCompletedAt: "invalid" },
+    { executionThreads: ["missing-worker"], logCompletedAt: null },
   ])(
-    "keeps observations unavailable without a saved execution (registered=%p)",
-    async ({ executionThreads }) => {
+    "keeps observations unavailable without a valid execution window (registered=%p)",
+    async ({ executionThreads, logCompletedAt }) => {
       const directory = await temporaryDirectory();
       const home = join(directory, "home");
       const repository = join(directory, "repository");
@@ -263,35 +267,40 @@ describe("scans show observed files", () => {
         "comparison",
         [join(repository, "extra.ts")],
       );
-      const stdout = captureCli(main, "stdout");
+      const cli = createCliTest(main);
       expect(
-        await stdout.run(
-          ["scans", "show", "scan-example", "--json"],
+        await cli.runCli(
+          showScan,
           dependencies({
             environment: {
               CODEX_HOME: home,
               CODEX_SECURITY_STATE_DIR: join(directory, "state"),
             },
-            onWorkbench: () => ({
-              scan: {
-                scanId: "scan-example",
-                targetPath: repository,
-                mode: "deep",
-                scanDir,
-                lifecycle: {
-                  startedAt: "2026-10-22T12:00:00Z",
-                  finishedAt: "2026-10-22T12:05:00Z",
+            onWorkbench: (args) => {
+              expect(args[0]).toBe("get-scan");
+              return {
+                scan: {
+                  scanId,
+                  targetPath: repository,
+                  mode: "deep",
+                  scanDir,
+                  lifecycle: {
+                    startedAt: "2026-10-22T12:00:00Z",
+                    finishedAt: "2026-10-22T12:05:00Z",
+                  },
+                  progress: { status: "complete" },
+                  executionThreadIds: [...executionThreads],
+                  logCompletedAt,
+                  continuationThreadId: "parent",
+                  observedFilesRead: { count: null, observedAt: null },
                 },
-                progress: { status: "complete" },
-                executionThreadIds: [...executionThreads],
-                continuationThreadId: "parent",
-                observedFilesRead: { count: null, observedAt: null },
-              },
-            }),
+              };
+            },
           }),
         ),
       ).toBe(0);
-      expect(JSON.parse(stdout.text()).observedFilesRead.count).toBeNull();
+      expect(JSON.parse(cli.stdout.text()).observedFilesRead.count).toBeNull();
+      expect(cli.stderr.text()).toBe("");
     },
   );
 });

@@ -1,3 +1,4 @@
+import { normalizedScanRelativePath } from "./contract-values.js";
 import { posix, win32 } from "node:path";
 import { isRecord } from "./record.js";
 import { compareTimestamps } from "./timestamps.js";
@@ -43,7 +44,7 @@ export function createObservedFileCollector(scan: {
         compareTimestamps(timestamp, scan.completedAt) <= 0);
     if (!inScanWindow) return;
     const callId = payload["call_id"];
-    if (typeof callId !== "string") return;
+    if (typeof callId !== "string" || !callId) return;
     const key = JSON.stringify([threadId, callId]);
     if (payload["type"] === "function_call") {
       const command = shellCommand(payload, directories.get(threadId));
@@ -82,8 +83,7 @@ export function createObservedFileCollector(scan: {
       const path = relative.split(paths.sep).join("/");
       // The workbench accepts portable relative paths. One unrepresentable
       // POSIX name must not discard other observations from the same batch.
-      if (path.includes("\\") || /^[a-z]:/iu.test(path) || path.includes("\0"))
-        continue;
+      if (normalizedScanRelativePath(path) !== path) continue;
       const identity = paths === win32 ? path.toLowerCase() : path;
       if (!observed.has(identity)) {
         observed.set(identity, { path: identity, threadId, callId });
@@ -133,8 +133,8 @@ function literalWords(command: string): string[] | null {
       continue;
     }
     if (/[\r\n;|&<>$`(){}]/u.test(char)) return null;
-    // An unquoted leading tilde depends on shell home context absent from logs.
-    if (char === "~" && !started) return null;
+    // A new word can start a comment or expand relative to a shell home.
+    if (!started && (char === "#" || char === "~")) return null;
     if (char === "'" || char === '"') {
       quote = char;
       started = true;
@@ -324,8 +324,9 @@ function sourceSearch(
     if (arg === "--with-filename") withFilename = true;
     if (arg === "--line-number") lineNumbers = true;
     if (/^-[nHiIsSwxFEPaUv]+$/u.test(arg)) {
-      // ripgrep -I suppresses filename prefixes. grep -I skips binary input.
-      if (name === "rg" && arg.includes("I")) return null;
+      // In rg, -I hides filenames and -E consumes an encoding argument.
+      // Both are standalone flags in grep.
+      if (name === "rg" && /[IE]/u.test(arg)) return null;
       if (arg.includes("n")) lineNumbers = true;
       if (arg.includes("H")) withFilename = true;
       continue;
