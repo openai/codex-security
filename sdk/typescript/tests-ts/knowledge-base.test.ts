@@ -316,20 +316,17 @@ test("preserves PDF line breaks and separates words in a form", async () => {
   ]);
 });
 
+const upright = "1 0 0 1 72 720";
 test.each([
-  ["1 0 0 1 72 720", "(Call get) Tj /F2 12 Tf (User) Tj", "Call getUser"],
+  [upright, "(Call get) Tj /F2 12 Tf (User) Tj", "Call getUser"],
   ["0 1 -1 0 72 72", "(Call get) Tj /F2 12 Tf (User) Tj", "Call getUser"],
   // The second label starts at the end of "one" but runs down the page.
-  [
-    "1 0 0 1 72 720",
-    "(one) Tj /F2 12 Tf 0 -1 1 0 92.016 720 Tm (two) Tj",
-    "one two",
-  ],
-  ["1 0 0 1 72 720", "(Always ) Tj /F2 12 Tf (call) Tj", "Always call"],
-  ["1 0 0 1 72 720", "[(Always) -150] TJ /F2 12 Tf (call) Tj", "Always call"],
+  [upright, "(one) Tj /F2 12 Tf 0 -1 1 0 92.016 720 Tm (two) Tj", "one two"],
+  [upright, "(Always ) Tj /F2 12 Tf (call) Tj", "Always call"],
+  [upright, "[(Always) -150] TJ /F2 12 Tf (call) Tj", "Always call"],
   // The same 0.9 point gap is significant for the smaller font.
-  ["1 0 0 1 72 720", "[(get) -75] TJ /F2 12 Tf (User) Tj", "getUser"],
-  ["1 0 0 1 72 720", "[(get) -75] TJ /F2 6 Tf (User) Tj", "get User"],
+  [upright, "[(get) -75] TJ /F2 12 Tf (User) Tj", "getUser"],
+  [upright, "[(get) -75] TJ /F2 6 Tf (User) Tj", "get User"],
 ])(
   "separates PDF words but not a word that changes font at %s: %s",
   async (matrix, text, expected) => {

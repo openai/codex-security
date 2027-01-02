@@ -353,26 +353,15 @@ async function extractPdf(
         const content = await page.getTextContent();
         signal?.throwIfAborted();
         const parts: string[] = [];
-        let previous: TextItem | undefined;
+        let wordEnd: TextItem | undefined;
         for (const item of content.items) {
           if (!("str" in item)) continue;
-          // Separate runs when the PDF supplies no whitespace, including across forms.
-          if (
-            previous &&
-            /^\S/u.test(item.str) &&
-            /\S$/u.test(previous.str) &&
-            !continuesWord(previous, item)
-          ) {
+          const text = item.hasEOL ? item.str + "\n" : item.str;
+          if (!text) continue;
+          if (wordEnd && /^\S/u.test(text) && !continuesWord(wordEnd, item))
             parts.push(" ");
-          }
-          if (item.str) {
-            parts.push(item.str);
-            previous = item;
-          }
-          if (item.hasEOL) {
-            parts.push("\n");
-            previous = undefined;
-          }
+          parts.push(text);
+          wordEnd = /\S$/u.test(text) ? item : undefined;
         }
         pages.push(parts.join(""));
       }
