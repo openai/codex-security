@@ -825,6 +825,17 @@ test("Maven's leading numbers order releases with unsupported qualifiers", () =>
   expect(affected("1.1", { fixed: "1.\u0663" })).toBeUndefined();
   expect(affected("1.2_3", { fixed: "2" })).toBeUndefined();
   expect(affected("${revision}", { fixed: "2" })).toBeUndefined();
+  // fastjson publishes 1.2.69_noneautotype beside 1.2.69.
+  expect(affected("1.2.68_noneautotype", { fixed: "1.2.69" })).toBe(true);
+  expect(affected("1.2.83_noneautotype", { fixed: "1.2.69" })).toBe(false);
+  expect(affected("1.2.69_noneautotype", { fixed: "1.2.69" })).toBeUndefined();
+  const range = ecosystemRange<Event>([
+    { introduced: "0" },
+    { fixed: "1.2.83" },
+  ]);
+  const listed = { ...range, versions: ["1.2.80", "1.2.69_noneautotype"] };
+  expect(affectedByOsvEntry("Maven", "1.2.83", listed)).toBe(false);
+  expect(affectedByOsvEntry("Maven", "1.2.69", listed)).toBe(true);
   const reopened = [{ fixed: "1184.v1a" }, { introduced: "1184.v2b" }];
   expect(affected("1183", ...reopened)).toBe(true);
   expect(affected("1185", ...reopened)).toBeUndefined();
