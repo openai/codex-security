@@ -4,6 +4,7 @@ import {
   readdir,
   readFile,
   rename,
+  rm,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import {
   workbenchCommand,
 } from "./support/workbench-command.js";
 import { copyRegisteredDraft } from "./support/workbench-fixtures.js";
+import { copyCompletedScanFixture } from "./plugin-root.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { readJson, writeJson } from "./support/json.js";
 import { main } from "../src/cli.js";
@@ -56,7 +58,7 @@ async function startDraftScan() {
   await copyRegisteredDraft(scanDir, scanId);
   const run = (command: string, ...args: string[]) =>
     workbench([command, "--scan-id", scanId, ...args]);
-  return { ...f, scanId, run };
+  return { ...f, scanId, run, args };
 }
 
 test("preserves recorded artifact paths when archiving a completed scan", async () => {
@@ -76,14 +78,18 @@ test("preserves recorded artifact paths when archiving a completed scan", async 
   const archived = scanDir + ".previous-fixture";
   await rename(scanDir, archived);
   await mkdir(scanDir, { mode: 0o700 });
-  const registration = [
-    ...scanRegistrationArguments(fixture.repository, scanDir),
-    "--archive-existing",
-  ];
+  const registration = [...fixture.args, "--archive-existing"];
 
-  await expect(fixture.workbench(registration)).rejects.toThrow(
-    "The archived scan directory is required to preserve existing scan artifacts.",
-  );
+  const refusesReuse = () =>
+    expect(fixture.workbench(registration)).rejects.toThrow(archived);
+  await refusesReuse();
+  const manifest = join(archived, "scan-manifest.json");
+  const original = await readFile(manifest);
+  await rm(manifest);
+  await refusesReuse();
+  await writeFile(manifest, "{}");
+  await refusesReuse();
+  await writeFile(manifest, original);
   expect(await readdir(scanDir)).toEqual([]);
   await fixture.workbench([...registration, "--archived-scan-dir", archived]);
   expect(
@@ -102,6 +108,25 @@ test("preserves recorded artifact paths when archiving a completed scan", async 
     { kind: "findings", path: join(archived, "findings.json") },
     { kind: "manifest", path: join(archived, "scan-manifest.json") },
     { kind: "markdownReport", path: join(archived, "report.md") },
+  ]);
+});
+
+test("--archive-existing reuses an output directory after its results were deleted", async () => {
+  const { scanDir, scanId, workbench, run, args } = await startDraftScan();
+  await run("complete-scan");
+  await rm(scanDir, { recursive: true });
+  await copyCompletedScanFixture(scanDir + ".previous-other", "completed-scan");
+  await mkdir(scanDir + ".previous-notes", { mode: 0o700 });
+  await mkdir(scanDir, { mode: 0o700 });
+
+  await expect(workbench(args)).rejects.toThrow("--archive-existing");
+  const next = await workbench([...args, "--archive-existing"]);
+  const archived = next["archivedScanDir"] as string;
+  expect(await readdir(archived)).toEqual([]);
+  const { scans } = await workbench(["list-scans"]);
+  expect(scans).toEqual([
+    expect.objectContaining({ scanId: next["scanId"], scanDir }),
+    expect.objectContaining({ scanId, scanDir: archived }),
   ]);
 });
 

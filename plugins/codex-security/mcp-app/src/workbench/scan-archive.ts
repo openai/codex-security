@@ -18,11 +18,14 @@ import {
   toNamespacedPath,
 } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { asRecord, isNonEmptyString } from "../record";
 import { isWithin, windowsUnsafePathComponent } from "../windows-path";
 import { previousSibling, shortArchivePrefix } from "../scan-archive-path";
 import { normalizePath, resolvedPathText } from "../helpers/helper-files";
 import { ancestors, windows } from "../helpers/inventory-paths";
 import { openScanReadRoot, requireScanParents } from "../scan-read-root";
+import { readCompletionFile } from "./completion-binding";
+import { completionDocument } from "./completion-parent";
 import { recordedCheckoutRoots } from "./repository-scope";
 import {
   registerResumeIdentity,
@@ -92,6 +95,32 @@ export function rebaseArchivePath(dir: string, archive: string, path: string) {
   return root !== dir && windowsUnsafePathComponent(suffix)
     ? toNamespacedPath(archive) + suffix
     : archive + suffix;
+}
+
+// A manual move leaves the database pointing at the empty output directory.
+function checkMovedResults(db: DatabaseSync, dir: string, scanId: string) {
+  const artifacts = db.prepare("SELECT 1 FROM scan_artifacts WHERE scan_id=?");
+  if (!artifacts.get(scanId)) return;
+
+  const parent = dirname(dir);
+  for (const entry of readdirSync(parent, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const sibling = join(parent, entry.name);
+    if (!previousSibling(dir, sibling)) continue;
+    try {
+      const manifest = readCompletionFile(sibling, "scan-manifest.json");
+      const bytes = manifest ?? readCompletionFile(sibling, "findings.json");
+      if (!bytes) continue;
+      const document = completionDocument(bytes);
+      const id = manifest ? asRecord(document?.scan)?.id : document?.scanId;
+      if (isNonEmptyString(id) && id !== scanId) continue;
+    } catch {
+      // An unreadable archive may still belong to the previous scan.
+    }
+    throw new Error(
+      `The previous scan may have been moved to ${sibling}. Restore its results to the output directory before using --archive-existing or choose a different output directory.`,
+    );
+  }
 }
 
 function relocate(
@@ -261,16 +290,8 @@ export function archiveTransaction<T extends SyncValue>(
       protectArchivePaths(db, dir, sibling, args.configuredState, fresh);
     if (fresh) return sibling;
     if (!sibling) {
-      if (
-        previous &&
-        !occupied &&
-        db
-          .prepare("SELECT 1 FROM scan_artifacts WHERE scan_id=? LIMIT 1")
-          .get(previous.id)
-      )
-        throw new Error(
-          "The archived scan directory is required to preserve existing scan artifacts.",
-        );
+      if (previous && !occupied)
+        checkMovedResults(db, dir, String(previous.id));
       if (args.confirmOutput) confirmChange(dir);
       requireScanDirectory(dir);
       sibling = archiveDestination(dir);
