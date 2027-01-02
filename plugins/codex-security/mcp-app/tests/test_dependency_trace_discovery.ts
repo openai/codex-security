@@ -301,6 +301,8 @@ test("an invalid submodule checkout withholds its hits without hiding verified s
   const { root, sub, name } = await submoduleFixture(t);
   const outside = await testDirectories(t).create("trace-outside-");
   fixtureGit(outside, ["init", "-q"]);
+  // Git for Windows hides this file. Opening a hidden file with "w" fails.
+  await rm(join(sub, ".git"));
   await writeFile(join(sub, ".git"), `gitdir: ${join(outside, ".git")}\n`);
   const provider = localProvider(root);
   for (const path of [".", name]) {
