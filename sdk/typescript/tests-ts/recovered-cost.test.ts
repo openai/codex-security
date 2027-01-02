@@ -31,12 +31,14 @@ test("budget recovery keeps the base price when optional legacy fields are malfo
   expect(new ScanCostLimitExceededError(0.5, cost, "scan").message).toContain(
     "Scan stopped",
   );
-  expect(
-    recoveredScanCost.parse({
-      ...base,
-      estimatedUsdRange: { context: "unknown", min: 3, max: 2 },
-    }).estimatedUsdRange,
-  ).toBeUndefined();
+  for (const estimatedUsdRange of [
+    { context: "unknown", min: 3, max: 2 },
+    { context: "unknown", min: 1 },
+  ]) {
+    expect(
+      recoveredScanCost.parse({ ...base, estimatedUsdRange }).estimatedUsdRange,
+    ).toBeUndefined();
+  }
   expect(
     recoveredScanCost.safeParse({ ...base, cachedInputTokens: 9 }).success,
   ).toBe(false);

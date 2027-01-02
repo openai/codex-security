@@ -29,10 +29,8 @@ export class PatchScript {
   omitOneTree = false;
   confirmExistingFix = true;
 
-  constructor(private readonly file = "value") {}
-
   async apply(directory: string) {
-    await writeFile(join(directory, this.file), "fix " + ++this.solves + "\n");
+    await writeFile(join(directory, "value"), "fix " + ++this.solves + "\n");
   }
 
   async reply(output: NonNullable<Parameters<OnCodex>[1]>) {
@@ -66,9 +64,7 @@ export class PatchScript {
       };
     }
     if (outputSchema["title"] === "ReviewResult") {
-      expect(await readFile(join(directory, this.file), "utf8")).toContain(
-        "fix",
-      );
+      expect(await readFile(join(directory, "value"), "utf8")).toContain("fix");
       return { assessment_md: "Checked the change." };
     }
     expect(context.finding).toMatch(/\S/);
