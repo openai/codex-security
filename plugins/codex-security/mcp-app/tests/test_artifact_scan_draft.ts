@@ -560,10 +560,9 @@ for (const mode of ["standard", "diff"] as const) {
     const f = await fixture(t, mode);
     const first = { ...finding, identity: independent.identity };
     const revised = { ...independent, summary: "Updated evidence." };
-    await f.writeFindings([first, independent]);
-    const receipt = await f.writeFindings([first, revised]);
+    const receipt = await f.writeFindings([first, independent]);
     assert.match(
-      receipt.warnings.join(),
+      (receipt.warnings ?? []).join(),
       /findings\[0\] and findings\[1\].*identity\.instance.*provenance\.previousFindings/,
     );
 
@@ -575,6 +574,10 @@ for (const mode of ["standard", "diff"] as const) {
         previousFindings: [independent, revised],
       },
     };
+    await f.writeFindings([first, revised], { complete: true });
+    // A progress save cannot replace a final draft with no pending work.
+    const late = await f.writeFindings([first, split]);
+    assert.match(late.warnings.join(), /complete: true/);
     const repaired = await f.writeFindings([first, split], { complete: true });
     assert.doesNotMatch((repaired.warnings ?? []).join(), /identity\.instance/);
     const { findings } = await readJson(f.findingsPath);

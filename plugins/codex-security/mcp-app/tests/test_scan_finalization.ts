@@ -412,7 +412,7 @@ test("draft repair errors identify the original finding and nested location", as
     [null, /findings\[1\]: expected an object/],
     [
       first,
-      /findings\[1\]: Duplicate occurrence identity\. .*provenance\.previousFindings/,
+      /findings\[1\]: Duplicate occurrence identity\. .*provenance\.previousFindings.*complete: true/,
     ],
     [{ ...second, identity: undefined }, /findings\[1\]\.identity/],
     [

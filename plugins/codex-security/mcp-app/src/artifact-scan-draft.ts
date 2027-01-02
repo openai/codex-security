@@ -302,7 +302,7 @@ const findingIdentitySchema = draftDefinitions.identity;
 const findingProvenanceSchema = draftDefinitions.finding.shape.provenance;
 
 export const splitFindingAdvice =
-  "Keep one finding unchanged per group. On the first correction, give each distinct sibling a new identity.instance and put full copies of all its saved versions directly in provenance.previousFindings, omitting nested previousFindings. If a checkpoint already saved that sibling under both identities, report the conflict instead.";
+  "Keep one finding unchanged per group. On the first correction, give each distinct sibling a new identity.instance and copy all its saved versions directly into provenance.previousFindings, omitting nested previousFindings. For a final draft, submit the correction with complete: true. If a checkpoint already saved that sibling under both identities, report the conflict instead.";
 
 /** Stage a parent draft, then publish it under the workbench completion lock. */
 export async function recordCodexSecurityScanDraftViaWorkbench(
