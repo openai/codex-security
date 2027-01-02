@@ -16,6 +16,7 @@ import { execFileSync } from "node:child_process";
 import { hash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+  cp,
   mkdir,
   readFile,
   realpath,
@@ -550,6 +551,55 @@ test("the managed launcher exposes the intended stdio catalog without a system r
   assert.match(description(failScan), /unrecoverable/);
   assert.match(description(failScan), /use cancel_codex_security_scan/i);
 });
+test("a distribution can supply a local app alongside the packaged server", async (t) => {
+  const { root, stateDir, connect } = await fixture(t);
+  const runtime = path.join(root, "mcp");
+  const document = path.join(runtime, "local.html");
+  const args = [path.join(runtime, "server.mjs"), "--stdio"];
+  const name = "open_codex_security_local";
+  const uri = "ui://codex-security/local.html";
+  const text = "<!doctype html><title>Synthetic workbench</title>";
+  await cp(path.dirname(serverPath), runtime, { recursive: true });
+
+  await mkdir(document);
+  const withoutUi = await connect({ args });
+  assert.equal(withoutUi.initialized.capabilities.resources, undefined);
+  const ordinary = await withoutUi.listTools();
+  const isLauncher = (tool: { name: string }) => tool.name === name;
+  assert.ok(!ordinary.some(isLauncher));
+
+  await rm(document, { recursive: true });
+  await writeFile(document, text);
+  const server = await connect({ args });
+  await rm(document);
+  assert.deepEqual(server.initialized.capabilities.resources, {
+    listChanged: true,
+  });
+  const tools = await server.listTools();
+  const launcher = tools.find(isLauncher);
+  assert.ok(launcher);
+  assert.deepEqual(
+    tools.filter((tool: unknown) => tool !== launcher),
+    ordinary,
+  );
+  assert.deepEqual(launcher._meta.ui, {
+    resourceUri: uri,
+    visibility: ["app"],
+  });
+  assert.deepEqual(await server.read(name), { mode: "local" });
+  const response = await server.request(10, "resources/read", { uri });
+  assertNoError(response);
+  assert.deepEqual(response.result.contents, [
+    {
+      uri,
+      mimeType: "text/html;profile=mcp-app",
+      text,
+      _meta: { ui: { csp: { connectDomains: [], resourceDomains: [] } } },
+    },
+  ]);
+  assert.equal(existsSync(path.join(stateDir, "workbench.sqlite3")), false);
+});
+
 test("Daybreak access is derived only from the current host request", async (t) => {
   const { connect } = await fixture(t);
   const { call, reject } = await connect();
