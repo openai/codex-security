@@ -68,17 +68,19 @@ export async function dependencyScopeChanged(
   paths: string[],
   signal?: AbortSignal,
 ) {
+  // --no-optional-locks still lets diff refresh the live index. Without
+  // refresh, --name-only reports stat-only changes, so compare content.
   const changes = await gitOutput(
     repository,
     [
-      "--no-optional-locks",
+      "-c",
+      "diff.autoRefreshIndex=false",
       "diff",
-      "--name-only",
+      "--shortstat",
       "--no-ext-diff",
       "--no-textconv",
       "--no-renames",
       "--relative",
-      "-z",
       revision,
       "--",
       ...paths,

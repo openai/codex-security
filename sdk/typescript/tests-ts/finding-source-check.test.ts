@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, unlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
 import * as targets from "../src/targets.js";
@@ -59,8 +59,11 @@ async function fixture(count = 1) {
 
 test("nested findings use the caller's source root and share one Git blob across the batch", async () => {
   const { repo, root, validate } = await fixture(20);
+  // A stat-only change to an ordinary file must not refresh the live index.
+  await utimes(join(root, path), 1, 1);
   const assumed = [`${service}/router.ts`, `${service}/other route.ts`];
   git(repo, "update-index", "--assume-unchanged", path, ...assumed);
+  const indexBytes = await readFile(join(repo, ".git", "index"));
   // A different service's changes are outside this search.
   await writeFile(join(repo, path), "unrelated();\n");
   const assessments = Array.from({ length: 20 }, (_, index) => ({
@@ -76,6 +79,7 @@ test("nested findings use the caller's source root and share one Git blob across
     return 0;
   });
   expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(await readFile(join(repo, ".git", "index"))).toEqual(indexBytes);
   const report = JSON.parse(result.stdout);
   expect(report.target.sha).toBe(git(repo, "rev-parse", "HEAD"));
   expect(report.vulnerabilities).toHaveLength(20);
