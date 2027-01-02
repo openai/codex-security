@@ -719,10 +719,54 @@ describe("pre-1.0 release policy", () => {
       title: "chore: update behavior",
       body: "BREAKING-CHANGE: config changed",
     },
+    {
+      title: "fix: update options",
+      body: "Details.\r\n\r\nRefs #42\r\nBREAKING CHANGE: removed --old.\r\nUse --new instead.\r\nReviewed-by: Example\r\n",
+    },
+    {
+      title: "fix: update the configuration",
+      body: 'BREAKING CHANGE: migrate to this configuration.\n```json\n{"newOption": true}\n```',
+    },
+    {
+      title: "fix: replace the flag",
+      body: "BREAKING CHANGE:\n```text\nReplace --old with --new.\n```",
+    },
+    {
+      title: "fix: move the configuration",
+      body: "BREAKING CHANGE:\n\n~~~sh\nmv old.conf new.conf\n~~~",
+    },
+    {
+      title: "fix: retire a flag",
+      body: "BREAKING CHANGE:\n\n  Remove --old.\n\n  Use --new instead.",
+    },
+    {
+      title: "fix: change defaults",
+      body: "Details.\n\nBREAKING CHANGE: remove the old flag\n\nSigned-off-by: Example",
+    },
+    {
+      title: "fix: rename option",
+      body: "```--old``` is deprecated.\n\nBREAKING-CHANGE:\n  Use --new instead.",
+    },
   ])("bumps the minor for %j", (breaking) => {
     expect(
       nextReleaseVersion("0.1.23", [{ title: "fix: first fix" }, breaking]),
     ).toBe("0.2.0");
+  });
+
+  test.each([
+    "Example:\n\n```text\nBREAKING CHANGE: sample\n```\n\nNo behavior changed.",
+    "~~~text\n\nBREAKING-CHANGE: sample\n~~~",
+    "Refs #42\n```text\nBREAKING CHANGE: example\n```",
+    "BREAKING CHANGE:\n~~~text\n  \n~~~",
+    "BREAKING CHANGE:\nSigned-off-by: Example",
+    "BREAKING-CHANGE:\n\nRefs #42",
+    "> BREAKING CHANGE: quoted example",
+    "Example:\nBREAKING CHANGE: sample",
+    "BREAKING CHANGE: sample\n\nNo behavior changed.",
+  ])("keeps a patch release for a body example %j", (body) => {
+    expect(
+      nextReleaseVersion("0.1.23", [{ title: "docs: explain footers", body }]),
+    ).toBe("0.1.24");
   });
 
   test("generates formatted release notes", async () => {
@@ -1291,6 +1335,31 @@ describe("rolling release reconciliation", () => {
 });
 
 describe("read-only release previews and Git history", () => {
+  test("checks PR and commit footers independently", async () => {
+    const fixture = new Fixture();
+    fixture.merge("fix: change configuration\n\nUpdate the default key.");
+    const pull = fixture.github.pull(1);
+    pull.title = "fix: change configuration";
+    pull.body = "BREAKING CHANGE: remove the old key";
+    fixture.merge("docs: explain options");
+    fixture.github.pull(2).body = "```\nBREAKING CHANGE: example\n```";
+    fixture.commit("main", {}, "fix!: retire the old mode\r\n\r\nDetails.\r\n");
+    fixture.commit("main", {}, "docs: show a marker\nBREAKING CHANGE: sample");
+    fixture.commit(
+      "main",
+      {},
+      "fix: retire flags\n\nBREAKING CHANGE: remove --a.\nBREAKING-CHANGE:\n\nUse --b.",
+    );
+    const { plan } = await fixture.run(true);
+    expect(plan.changes).toMatchObject([
+      { number: 1, breaking: true },
+      { number: 2, breaking: false },
+      { number: null, breaking: true },
+      { number: null, breaking: false },
+      { number: null, breaking: true },
+    ]);
+  });
+
   test("reads merged PRs together and resolves other commits individually", async () => {
     const fixture = new Fixture();
     const first = fixture.merge("feat: use <key> and [origin]");

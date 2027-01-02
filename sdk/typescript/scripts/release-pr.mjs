@@ -64,10 +64,57 @@ function isReleasePull(pull) {
   );
 }
 
+function hasBreakingFooter(body, isCommit = false) {
+  if (!body?.includes("BREAKING")) return false;
+  // Git's %B includes the subject. Only a PR body can start with a footer.
+  let start = !isCommit;
+  let trailer = null;
+  let breaking = false;
+  let fence = "";
+  for (const line of body.split(/\r?\n/u)) {
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+    if (fence) {
+      if (delimiter?.[1].startsWith(fence) && !delimiter[2].trim()) fence = "";
+      // A fenced migration can supply a value but never a new marker.
+      else if (trailer === "pending" && line.trim()) {
+        trailer = "complete";
+        breaking = true;
+      }
+      continue;
+    }
+    if (delimiter && (delimiter[1][0] === "~" || !delimiter[2].includes("`"))) {
+      fence = delimiter[1];
+      continue;
+    }
+    if (!line.trim()) {
+      start = true;
+      continue;
+    }
+    if (!start && !trailer) continue;
+    const marker = /^BREAKING[ -]CHANGE:(?:[ \t]|$)/u.exec(line);
+    if (marker) {
+      trailer = line.slice(marker[0].length).trim() ? "complete" : "pending";
+      breaking ||= trailer === "complete";
+    } else if (/^[\w-]+(?::[ \t]+| #)\S/u.test(line)) {
+      // A sign-off can follow a footer but cannot be its description.
+      trailer = "complete";
+    } else if (trailer === "pending") {
+      // A blank line can precede the description of the current marker.
+      trailer = "complete";
+      breaking = true;
+    } else if (start && !/^[ \t]/u.test(line)) {
+      trailer = null;
+      breaking = false;
+    }
+    start = false;
+  }
+  return breaking;
+}
+
 export function isBreakingChange(change) {
   return (
     conventionalTitle.exec(change.title)?.[3] === "!" ||
-    /^(?:BREAKING CHANGE|BREAKING-CHANGE):\s+\S/mu.test(change.body ?? "") ||
+    hasBreakingFooter(change.body) ||
     (change.labels ?? []).includes("breaking-change")
   );
 }
@@ -386,14 +433,13 @@ export async function readReleaseHistory(repo, mainSha, github) {
     const change = {
       sha,
       number: pull?.number ?? null,
-      title: pull?.title ?? body.split("\n")[0],
+      title: pull?.title ?? body.split(/\r?\n/u, 1)[0],
       labels: (pull?.labels ?? []).map((label) => label.name),
       url: pull?.html_url ?? `${github.repositoryUrl}/commit/${sha}`,
     };
-    change.breaking = isBreakingChange({
-      ...change,
-      body: [pull?.body ?? "", body].join("\n"),
-    });
+    change.breaking =
+      isBreakingChange({ ...change, body: pull?.body }) ||
+      hasBreakingFooter(body, true);
     const key = pull ? `pr-${pull.number}` : sha;
     if (changes.has(key)) {
       changes.get(key).breaking ||= change.breaking;
