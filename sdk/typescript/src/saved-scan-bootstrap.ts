@@ -349,7 +349,7 @@ export function readSavedScanLifecycle(
         "SELECT snapshot FROM scan_lifecycles WHERE scan_id = ?",
         scanId,
       );
-      return row && JSON.parse(row.snapshot);
+      return row && (JSON.parse(row.snapshot) as unknown);
     },
     0,
   );

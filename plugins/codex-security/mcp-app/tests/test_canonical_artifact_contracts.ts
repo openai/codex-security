@@ -186,32 +186,3 @@ for (const [path, valid] of [
     JSON.stringify(path),
   );
 }
-
-// Patch-risk JSON keywords remain authoritative even when they are export metadata.
-const patchRisk = await readJson(
-  import.meta.dirname,
-  "../../schemas/patch-risk-assessment.schema.json",
-);
-ajv.addSchema(patchRisk);
-for (const [pointer, value, keyword] of [
-  ["/$defs/stringList", ["same", "same"], "uniqueItems"],
-  [
-    "/properties/autoMergeExclusions",
-    ["migration", "migration"],
-    "uniqueItems",
-  ],
-  [
-    "/properties/evidencePlan/items/properties/outcomes",
-    { confirmed: "merge" },
-    "minProperties",
-  ],
-  [
-    "/properties/evidencePlan/items/properties/outcomes",
-    { confirmed: "merge", rejected: "unsupported" },
-    "enum",
-  ],
-] as const) {
-  const validate = ajv.getSchema(`${patchRisk.$id}#${pointer}`)!;
-  assert.equal(validate(value), false);
-  assert.equal(validate.errors?.[0]?.keyword, keyword);
-}

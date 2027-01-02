@@ -38,8 +38,13 @@ async function inventory(
     ...rest,
     ...(!strict && { warn: (message) => void warnings.push(message) }),
   });
+  const declarations = packages.map(
+    ({ name, version, lockfiles }) =>
+      [`${name}@${version}`, lockfiles?.toSorted()] as const,
+  );
   return {
-    pins: packages.map(({ name, version }) => `${name}@${version}`).sort(),
+    pins: declarations.map(([release]) => release).sort(),
+    declarations,
     packages,
     warnings,
   };
@@ -201,7 +206,7 @@ test("does not substitute a bare coordinate that a profile may override", async 
 });
 
 test("resolves inherited dependencies in each child's context", async () => {
-  const { packages, warnings } = await inventory({
+  const { declarations, warnings } = await inventory({
     "pom.xml": pom(
       "root",
       "<packaging>pom</packaging><properties><v>1.0</v></properties>" +
@@ -222,26 +227,19 @@ test("resolves inherited dependencies in each child's context", async () => {
         ),
     ),
   });
-  const at = (path: string) =>
-    packages
-      .filter((pin) => pin.lockfiles?.includes(path))
-      .map(({ name, version }) => `${name}@${version}`)
-      .sort();
-  expect(at("pom.xml")).toEqual([
-    "org.example:codec@1.0",
-    "org.example:codec@5.0",
-    "org.example:data@3.0",
-  ]);
-  expect(at("api/pom.xml")).toEqual([
-    "org.example:codec@2.0",
-    "org.example:codec@6.0",
-    "org.example:data@4.0",
+  expect(declarations.sort()).toEqual([
+    ["org.example:codec@1.0", ["pom.xml"]],
+    ["org.example:codec@2.0", ["api/pom.xml"]],
+    ["org.example:codec@5.0", ["pom.xml"]],
+    ["org.example:codec@6.0", ["api/pom.xml"]],
+    ["org.example:data@3.0", ["pom.xml"]],
+    ["org.example:data@4.0", ["api/pom.xml"]],
   ]);
   expect(warnings).toEqual([]);
 });
 
 test("a redeclared dependency gets its missing version from management", async () => {
-  const { packages, warnings } = await inventory({
+  const { declarations, warnings } = await inventory({
     "pom.xml": pom(
       "root",
       "<packaging>pom</packaging>" + dependencies(dependency("codec", "1.0")),
@@ -254,35 +252,18 @@ test("a redeclared dependency gets its missing version from management", async (
     ),
     "web/pom.xml": pom("web", parent() + dependencies(dependency("codec"))),
   });
-  expect(
-    packages.map(({ version, lockfiles }) => [version, lockfiles]).sort(),
-  ).toEqual([
-    ["1.0", ["pom.xml"]],
-    ["2.0", ["api/pom.xml"]],
+  expect(declarations.sort()).toEqual([
+    ["org.example:codec@1.0", ["pom.xml"]],
+    ["org.example:codec@2.0", ["api/pom.xml"]],
   ]);
   expect(warnings).toHaveLength(1);
   expect(warnings[0]).toContain("org.example:codec");
 });
 
-test("a local module does not hide another release of the same artifact", async () => {
-  const { pins, warnings } = await inventory({
-    "pom.xml": pom("root", modules("lib", "app", "other")),
-    "lib/pom.xml":
-      "<project><groupId>org.example</groupId><artifactId>lib</artifactId><version>2.0</version></project>",
-    "app/pom.xml": pom(
-      "app",
-      managed(dependency("lib", "1.0")) + dependencies(dependency("lib")),
-    ),
-    "other/pom.xml": pom("other", dependencies(dependency("lib", "[2.0]"))),
-  });
-  expect(pins).toEqual(["org.example:lib@1.0"]);
-  expect(warnings).toEqual([]);
-});
-
 test("only skips primary artifacts in the same explicit Maven build", async () => {
   const library = (artifact: string, body = "") =>
     pom(artifact, body).replace("com.acme", "org.example");
-  const { packages, warnings } = await inventory({
+  const { declarations, warnings } = await inventory({
     "pom.xml": pom(
       "root",
       "<properties><apps>nested</apps></properties>" +
@@ -317,42 +298,41 @@ test("only skips primary artifacts in the same explicit Maven build", async () =
     "other/pom.xml": pom("other", modules("../shared")),
     "shared/pom.xml": pom("shared", dependencies(dependency("lib", "1.0"))),
   });
-  expect(
-    packages.map(({ name, version, lockfiles }) => [
-      name,
-      version,
-      lockfiles?.toSorted(),
-    ]),
-  ).toEqual([
+  expect(declarations).toEqual([
     [
-      "org.example:lib",
-      "1.0",
+      "org.example:lib@1.0",
       ["nested/external/pom.xml", "shared/pom.xml", "standalone/pom.xml"],
     ],
-    ["org.example:pom-only", "1.0", ["nested/external/pom.xml"]],
-    ["org.example:plugin", "1.0", ["nested/external/pom.xml"]],
+    ["org.example:pom-only@1.0", ["nested/external/pom.xml"]],
+    ["org.example:plugin@1.0", ["nested/external/pom.xml"]],
   ]);
   expect(warnings).toEqual([]);
 });
 
-test("keeps direct and managed system JARs even when a module matches", async () => {
+test("a local Maven module masks only its own version and never masks system JARs", async () => {
   const system = dependency(
     "lib",
-    "1.0",
+    "2.0",
     "<scope>system</scope><systemPath>/opt/lib.jar</systemPath>",
   );
-  const { packages, warnings } = await inventory({
-    "pom.xml": pom("root", modules("lib", "direct", "managed")),
-    "lib/pom.xml": pom("lib", "").replace("com.acme", "org.example"),
+  const { declarations, warnings } = await inventory({
+    "pom.xml": pom("root", modules("lib", "direct", "managed", "old", "same")),
+    "lib/pom.xml":
+      "<project><groupId>org.example</groupId><artifactId>lib</artifactId><version>2.0</version></project>",
+    "old/pom.xml": pom(
+      "old",
+      managed(dependency("lib", "1.0")) + dependencies(dependency("lib")),
+    ),
+    "same/pom.xml": pom("same", dependencies(dependency("lib", "[2.0]"))),
     "direct/pom.xml": pom("direct", dependencies(system)),
     "managed/pom.xml": pom(
       "managed",
       managed(system) + dependencies(dependency("lib")),
     ),
   });
-  expect(packages[0]?.lockfiles?.toSorted()).toEqual([
-    "direct/pom.xml",
-    "managed/pom.xml",
+  expect(declarations.sort()).toEqual([
+    ["org.example:lib@1.0", ["old/pom.xml"]],
+    ["org.example:lib@2.0", ["direct/pom.xml", "managed/pom.xml"]],
   ]);
   expect(warnings).toEqual([]);
 });
@@ -363,7 +343,7 @@ test("resolves local parent ranges and reports unmatched or unsupported ones", a
       name,
       parent(undefined, range) + `<properties><v>${version}</v></properties>`,
     );
-  const { packages, warnings } = await inventory({
+  const { declarations, warnings } = await inventory({
     "pom.xml": pom(
       "root",
       "<packaging>pom</packaging><properties><v>2.0</v></properties>" +
@@ -381,13 +361,11 @@ test("resolves local parent ranges and reports unmatched or unsupported ones", a
         dependencies(dependency("parent-version", "${project.parent.version}")),
     ),
   });
-  expect(
-    packages.map(({ version, lockfiles }) => [version, lockfiles]).sort(),
-  ).toEqual([
-    ["1.1", ["fixed/pom.xml"]],
-    ["1.2", ["from/pom.xml"]],
-    ["1.3", ["up-to/pom.xml"]],
-    ["2.0", ["pom.xml", "declared/pom.xml"]],
+  expect(declarations.sort()).toEqual([
+    ["org.example:codec@1.1", ["fixed/pom.xml"]],
+    ["org.example:codec@1.2", ["from/pom.xml"]],
+    ["org.example:codec@1.3", ["up-to/pom.xml"]],
+    ["org.example:codec@2.0", ["declared/pom.xml", "pom.xml"]],
   ]);
   expect(warnings).toHaveLength(2);
   expect(warnings[0]).toContain("org.example:parent-version");
