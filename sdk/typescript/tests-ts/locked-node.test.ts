@@ -157,6 +157,22 @@ test("npm v1 shrinkwrap includes nested bundles but ignores requirements", () =>
   ]);
 });
 
+test("a cited npm entry cannot hide a conflicting key in the lockfile", () => {
+  const entry = '"node_modules/codec":{"version":"1.0.0"}';
+  const cite = (other: string) =>
+    nodeLockVersions(
+      "package-lock.json",
+      "codec",
+      entry,
+      Buffer.from(`{"packages":{
+${entry},
+"node_modules/${other}":{"version":"2.0.0"}}}`),
+      2,
+    );
+  expect(cite("codec")).toEqual([]);
+  expect(cite("helper")).toEqual(["1.0.0"]);
+});
+
 test("pnpm importer aliases identify the resolved release with or without a section header", () => {
   const name = "@lib/codec";
   for (const id of [

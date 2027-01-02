@@ -43,28 +43,25 @@ function registryTarball(url: unknown, pin: PackagePin) {
   );
 }
 
-export function npmPackages(text: string, excerpt = false, file?: Buffer) {
-  if (excerpt) {
+export function npmPackages(text: string, file?: Buffer) {
+  const pinned = file?.toString("utf8").trim();
+  const fragment = pinned !== undefined && pinned !== text.trim();
+  if (fragment) {
     text = text.trim().replace(/,$/u, "");
     if (text.startsWith('"')) text = `{${text}}`;
   }
   let lock = asRecord(parseUniqueJson(text.replace(/^\uFEFF/u, "")));
   if (!lock) throw new Error("Expected an npm lockfile.");
-  if (excerpt && !("packages" in lock)) {
-    // Workspace keys can look exactly like v1 dependency names. Only a
-    // dependency graph without a modern packages map can prove a legacy pin.
-    if (Object.keys(lock).some((path) => path.includes("node_modules/")))
-      lock = { packages: lock };
-    else {
-      const document = file
-        ? asRecord(
-            parseUniqueJson(file.toString("utf8").replace(/^\uFEFF/u, "")),
-          )
-        : lock;
-      if (!document || "packages" in document || !("dependencies" in document))
-        return [];
+  if (fragment) {
+    // Check the entire pinned document for duplicate keys. A workspace path
+    // can look exactly like a v1 dependency name in an isolated excerpt.
+    const document = asRecord(parseUniqueJson(pinned));
+    if (!document) return [];
+    if ("packages" in document) {
+      if (!("packages" in lock)) lock = { packages: lock };
+    } else if ("dependencies" in document) {
       if (!("dependencies" in lock)) lock = { dependencies: lock };
-    }
+    } else return [];
   }
   const pins: PackagePin[] = [];
   const legacy = !("packages" in lock);

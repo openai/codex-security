@@ -217,8 +217,7 @@ async function readFindingSources(
     scope.ecosystem === "npm" &&
     "version" in use &&
     use.version &&
-    use.embeddedComponent === undefined &&
-    use.observations.some((ref) => ref.supports.includes("running"));
+    use.embeddedComponent === undefined;
   const nodePins = new Map<SourceRange, string[]>();
   const evidence = await Promise.all(
     use.evidence.map(async ({ supports, commit, ...range }) => {
@@ -231,7 +230,10 @@ async function readFindingSources(
       const ref = { ...citeDependencySource(file, range), supports };
       // Interpret the excerpt while the pinned bytes are available. Keep only
       // the cited pins, separate from the evidence recorded in the ledger.
-      if (checkNodePins && supports.includes("affected_copy")) {
+      if (
+        checkNodePins &&
+        (supports.includes("affected_copy") || supports.includes("exclusion"))
+      ) {
         const sibling = pnpmPackageShard(ref.path);
         const packages = sibling
           ? await readDependencyGitSource(
