@@ -76,9 +76,8 @@ function tomlPackages(
   if (!Array.isArray(rows))
     throw new Error("Expected lockfile package tables.");
   const pins: PackagePin[] = [];
-  for (const row of rows) {
-    const pkg = asRecord(row);
-    if (!pkg) throw new Error("Expected a lockfile package table.");
+  for (const pkg of rows) {
+    if (!isRecord(pkg)) throw new Error("Expected a lockfile package table.");
     const source = pkg["source"];
     if (format === "cargo") {
       if (
@@ -118,13 +117,14 @@ function pipenvPackages(text: string, skip?: Skip) {
   const { _meta, ...categories } = JSON.parse(text);
   const sources = _meta?.sources;
   if (!Array.isArray(sources)) throw new Error("Expected Pipenv sources.");
-  const indexes = new Map<string, string>();
+  const indexes = new Map<unknown, string>();
   for (const { name, url } of sources) {
     if (typeof name !== "string" || typeof url !== "string")
       throw new Error("Expected a named Pipenv source.");
     indexes.set(name, indexes.has(name) ? "" : url);
+    // Only an omitted index can use the sole source as its default.
+    if (sources.length === 1) indexes.set(undefined, url);
   }
-  const defaultIndex = sources.length === 1 ? sources[0].name : undefined;
   const pins: PackagePin[] = [];
   for (const category of Object.values(categories)) {
     if (!isRecord(category)) throw new Error("Expected a Pipenv category.");
@@ -139,10 +139,7 @@ function pipenvPackages(text: string, skip?: Skip) {
       const version = pkg["version"];
       if (typeof version !== "string" || !version.startsWith("=="))
         throw new Error("Expected an exact Pipenv version.");
-      // Never fall back to the first source for an unresolved index name.
-      const index = "index" in pkg ? pkg["index"] : defaultIndex;
-      const registry =
-        typeof index === "string" ? indexes.get(index) : undefined;
+      const registry = indexes.get(pkg["index"]);
       const pin = { name, version: version.slice(2) };
       pins.push(...pythonRelease(pin, registry ?? "", skip));
     }

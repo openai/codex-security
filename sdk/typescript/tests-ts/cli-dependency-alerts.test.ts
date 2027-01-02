@@ -253,12 +253,8 @@ url = "https://mirror.example/simple"
     signal: new AbortController().signal,
   };
   const warnings: string[] = [];
-  expect(
-    await installedPackages({
-      ...options,
-      warn: (message) => warnings.push(message),
-    }),
-  ).toEqual([]);
+  const warn = (message: string) => warnings.push(message);
+  expect(await installedPackages({ ...options, warn })).toEqual([]);
   expect(warnings).toEqual([
     expect.stringContaining("mirror.example, unknown"),
   ]);

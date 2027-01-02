@@ -435,33 +435,30 @@ codec@^1:
     ]);
 });
 
-test("Yarn decodes registry names and versions without losing neighboring releases", () => {
-  const parse = lockfileParser("yarn.lock")!;
-  const paths = [
-    "%6Dod/-/%6Dod-1.2.3.tgz",
-    "@bad%%32fmod/-/mod-1.2.3.tgz",
-    "other/-/other-1.%32.3.tgz",
-    "%40lib%2Fmod/%2D/%40lib%2Fmod-1.2.3.tgz",
-  ];
-  const lock = paths
-    .map(
-      (path, i) =>
-        `alias${i}@1:\n  version "1.2.3"\n  resolved "https://registry.npmjs.org/${path}"`,
-    )
+function yarnLock(urls: string[]) {
+  return urls
+    .map((url, i) => `alias${i}@^1:\n  version "1.2.3"\n  resolved "${url}"`)
     .join("\n");
-  expect(parse(lock)).toEqual(
-    ["mod", "other", "@lib/mod"].map((name) => ({
-      ecosystem: "npm",
-      name,
-      version: "1.2.3",
-    })),
-  );
+}
+
+test("Yarn decodes registry names and versions without losing neighboring releases", () => {
+  const lock = yarnLock([
+    "https://registry.npmjs.org/%6Dod/-/%6Dod-1.2.3.tgz",
+    "https://registry.npmjs.org/@bad%%32fmod/-/mod-1.2.3.tgz",
+    "https://registry.npmjs.org/other/-/other-1.%32.3.tgz",
+    "https://registry.npmjs.org/%40lib%2Fmod/%2D/%40lib%2Fmod-1.2.3.tgz",
+  ]);
+  expect(lockfileParser("yarn.lock")!(lock)).toEqual([
+    { ecosystem: "npm", name: "mod", version: "1.2.3" },
+    { ecosystem: "npm", name: "other", version: "1.2.3" },
+    { ecosystem: "npm", name: "@lib/mod", version: "1.2.3" },
+  ]);
 });
 
 test("Yarn does not infer public npm releases from a filename or protocol", () => {
   const warnings: string[] = [];
   const parse = lockfileParser("web/yarn.lock", (m) => warnings.push(m))!;
-  const lock = [
+  const lock = yarnLock([
     "https://registry.npmjs.org/mod%2F-%2Fmod-1.2.3.tgz",
     "https://registry.npmjs.org/mod%2F-/mod-1.2.3.tgz",
     "https://registry.npmjs.org/mod/-%2fmod-1.2.3.tgz",
@@ -472,9 +469,7 @@ test("Yarn does not infer public npm releases from a filename or protocol", () =
     "https://registry.npmjs.org/codec/-/fork-1.2.3.tgz",
     "https://registry.npmjs.org/fork?path=/codec/-/codec-1.2.3.tgz",
     "https://example.org/fork.git#abc",
-  ]
-    .map((url, i) => `alias${i}@^1:\n  version "1.2.3"\n  resolved "${url}"`)
-    .join("\n");
+  ]);
   expect(parse(lock)).toEqual([]);
   expect(warnings).toEqual([expect.stringContaining("web/yarn.lock")]);
   expect(

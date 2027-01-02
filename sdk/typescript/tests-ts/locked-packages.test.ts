@@ -176,16 +176,12 @@ version = "1.2.3"
 [[package]]
 name = "fork"
 version = "2.0"
-[package.source]
-type = "git"
-url = "https://example.org/fork.git"
+source = { type = "git", url = "https://example.org/fork.git" }
 
 [[package]]
 name = "private"
 version = "3.0"
-[package.source]
-type = "legacy"
-url = "https://private.example/simple"
+source = { type = "legacy", url = "https://private.example/simple" }
 `;
   expect(lockfileParser("api/poetry.lock")!(lock)).toEqual([
     { ecosystem: "PyPI", name: "codec", version: "1.2.3" },
@@ -204,6 +200,7 @@ test("Pipenv requires an unambiguous index and an exact registry pin", () => {
       default: { codec: pin, unknown: { ...pin, index: "missing" } },
       develop: {
         tool: { ...pin, index: "public" },
+        malformed: { ...pin, index: null },
         fork: { ...pin, git: "https://example.org/fork.git" },
         local: { path: "../codec" },
       },
