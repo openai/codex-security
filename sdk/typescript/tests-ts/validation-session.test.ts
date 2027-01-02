@@ -774,6 +774,68 @@ test.each([
   },
 );
 
+test("an unbound sink cannot use one fixed frame to dismiss another affected copy", async () => {
+  await using dir = await scopedTemporaryDirectory("session-copies-");
+  const { repo, run } = await fixture(dir.path);
+  using lookup = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json(advisory),
+  );
+  const stacksPath = join(dir.path, "stacks.json");
+  const fixed = {
+    name: "decode",
+    package: { name: "sample-codec", version: "2.0.0" },
+  };
+  const affected = {
+    name: "decode",
+    package: { name: "sample-codec", version: "1.0.0" },
+  };
+  await writeFile(
+    stacksPath,
+    JSON.stringify({
+      format: "codex-security.stacks/v2",
+      captures: [
+        {
+          stacks: [
+            { frames: [fixed, affected] },
+            { frames: [fixed, { name: "decode" }] },
+            { frames: [fixed, { ...affected, name: "caller" }] },
+          ],
+        },
+      ],
+    }),
+  );
+  await run([
+    "init",
+    cve,
+    "--repo",
+    repo,
+    "--analyzer-input",
+    `stacks=${stacksPath}`,
+    "--sinks",
+    "decode",
+  ]);
+  const { observations } = await run(["next"]);
+  function submit(index: number, indices = [0, 1]) {
+    const { id, receiptId } = observations[index];
+    const use = {
+      ...handler,
+      version: "2.0.0",
+      verdict: "ruled_out",
+      remainingQuestions: [],
+      evidence: [{ path, startLine: 2, endLine: 2, supports: ["exclusion"] }],
+      receiptSelections: selectFrames(receiptId, indices),
+    };
+    return run(["record-assessments"], {
+      items: [{ id: "copy-" + index, observationId: id, use }],
+    });
+  }
+  await expect(submit(0)).rejects.toThrow("verified fixed");
+  await expect(submit(0, [0])).rejects.toThrow("verified fixed");
+  await expect(submit(1)).rejects.toThrow("verified fixed");
+  await submit(2);
+  expect(lookup).toHaveBeenCalledTimes(1);
+});
+
 test("a catalog exclusion needs a verified version or a disproved requirement for each occurrence", async () => {
   await using dir = await scopedTemporaryDirectory("hosted-version-");
   const { repo, run } = await fixture(dir.path);

@@ -870,10 +870,11 @@ export function affectedByOsvEntry(
 ) {
   const { versions = [], ranges = [] } = entry;
   if (versions.includes(version)) return true;
-  // A requested npm range can contain a listed release without equaling it.
-  if (ecosystem === "npm" && !semverValid(version)) return;
   if (ecosystem === "GitHub Actions")
     return affectedActionVersion(version, entry);
+  // A range or tag can select a listed release without equaling it.
+  const semver = ecosystem !== "SwiftURL" && semverEcosystems.has(ecosystem);
+  if (semver && !semverValid(version)) return;
   if (ecosystem === "SwiftURL" && /^v?\d/u.test(version)) {
     const tag = version.startsWith("v") ? version.slice(1) : `v${version}`;
     if (versions.includes(tag)) return true;
@@ -889,7 +890,7 @@ export function affectedByOsvEntry(
     ecosystem === "PyPI" && versions.length
       ? [pythonListMatches(version, versions, publicRange)]
       : versions.map((listed) => {
-          if (ecosystem === "Go" || ecosystem === "npm")
+          if (semver)
             return listed.replace(/^v/u, "") === version.replace(/^v/u, "");
           if (ecosystem === "NuGet")
             return nugetVersionMatches(version, listed);

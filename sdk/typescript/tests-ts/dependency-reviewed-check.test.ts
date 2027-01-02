@@ -1731,7 +1731,9 @@ test("the reviewer corrects an omitted direct access citation without repeating 
 test("a fixed-version exclusion must match the cited dependency copy", async () => {
   await using f = await fixture({
     "package-lock.json":
-      '{"node_modules/fixture-parser":{"version":"1.0.0"},"node_modules/helper":{"version":"2.0.0"}}',
+      '{"packages":{"node_modules/fixture-parser":{"version":"1.0.0"},"node_modules/helper":{"version":"2.0.0"}}}',
+    "alias/package-lock.json":
+      '{"packages":{"node_modules/fixture-parser":{"name":"helper","version":"2.0.0"}}}',
     "fixed.lock": "fixture-parser@2.0.0",
   });
   const advisory = {
@@ -1779,6 +1781,7 @@ test("a fixed-version exclusion must match the cited dependency copy", async () 
     [vulnerable],
     [vulnerable, incidental],
     [vulnerable, patched],
+    [{ ...vulnerable, path: "alias/package-lock.json" }],
   ])
     await expect(
       verify({ ...excluded, evidence: [app, ...pins] }),
@@ -1793,6 +1796,28 @@ test("a fixed-version exclusion must match the cited dependency copy", async () 
   await verify({
     ...excluded,
     observations: [{ ...observed, supports: ["affected_copy"] }],
+  });
+
+  const deployed = `Deployed example at ${f.revision}`;
+  await verify({
+    ...excluded,
+    evidence: [app, incidental],
+    observations: [{ ...observed, quote: deployed }],
+  });
+
+  // The release candidate is still affected. A quote cannot drop its suffix.
+  const partial = quote.slice(0, -1);
+  const candidate = returnedEvidence("running", partial + "-rc.1");
+  records.push(candidate);
+  await expect(
+    verify({
+      ...excluded,
+      observations: [{ ...observed, quote: partial, sha256: candidate.sha256 }],
+    }),
+  ).rejects.toThrow("quote");
+  await verify({
+    ...excluded,
+    observations: [{ ...observed, quote: partial }],
   });
 
   const running = positive.observations[0]!;

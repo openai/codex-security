@@ -147,7 +147,7 @@ function sinkError(
 }
 
 // Dispositions cite the capture. Uses also cite a frame and its pinned caller.
-// Return whether the matching frames establish the selected package version.
+// Only matching frames can confirm or contradict a version-based exclusion.
 export function verifyAttribution(
   { item, receiptId, index }: Capture,
   selections: BoundReceiptSelection[],
@@ -206,10 +206,23 @@ export function verifyAttribution(
     fail(
       `The selected frame does not match this use: ${id}. ${[...mismatches.values()].join(". ")}`,
     );
-  if (!index.sinks.size)
-    return [...indices].some(
-      (i) => !mismatches.has(i) && !!stack.frames[i]!.package?.version,
-    );
+  if (!index.sinks.size) {
+    if (use.verdict !== "ruled_out") return;
+    // An unbound sink can recur in a different copy of the same package.
+    // A selected caller or an unrelated package is not another occurrence.
+    const operation = use.proof.sink?.function;
+    for (const [i, frame] of stack.frames.entries()) {
+      if (operation ? frame.name !== operation : !indices.has(i)) continue;
+      if (frame.package && !matchesPackage(use.pkg, frame.package)) continue;
+      if (
+        !indices.has(i) ||
+        mismatches.has(i) ||
+        (!frame.package?.version && !use.versionVerified)
+      )
+        return false;
+    }
+    return true;
+  }
 
   const matches = [...item.sinkMatches, ...item.leads];
   if (!matches.length) fail(`No matching sink or lead for observation ${id}.`);
@@ -229,7 +242,8 @@ export function verifyAttribution(
     if (issue) errors.push(`Sink ${sinkId}, frame ${rawIndex}: ${issue}`);
   }
   if (errors.length) fail(`Observation ${id}. ${errors.join(". ")}`);
-  return matches.every(
-    ({ rawIndex }) => !!stack.frames[rawIndex]!.package?.version,
+  return (
+    use.versionVerified ||
+    matches.every(({ rawIndex }) => stack.frames[rawIndex]!.package?.version)
   );
 }

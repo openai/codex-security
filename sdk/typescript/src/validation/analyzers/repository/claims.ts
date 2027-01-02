@@ -108,16 +108,20 @@ export const investigationSchema = z.strictObject({
 export type Proposal = z.infer<typeof investigationSchema>;
 
 /** Only returned content can support a claim. Requests and protocol metadata never do. */
-function containsReplyQuote(record: DependencyEvidenceRecord, quote: string) {
+function containsReplyQuote(
+  record: DependencyEvidenceRecord,
+  matches: (text: string) => boolean,
+) {
   const { result } = record;
-  if (isCommandEvidence(record)) return record.result.output?.includes(quote);
+  if (isCommandEvidence(record))
+    return record.result.output && matches(record.result.output);
   // Caller-imported replies have not passed through the live MCP success check.
   if (result["isError"] === true || result["is_error"] === true) return false;
-  if (containsJsonQuote(readReceiptPayload(result, null), quote)) return true;
+  if (containsJsonQuote(readReceiptPayload(result, null), matches)) return true;
   const matchesText = (block: unknown) =>
     isRecord(block) &&
     typeof block["text"] === "string" &&
-    block["text"].includes(quote);
+    matches(block["text"]);
   const matchesResource = (reply: unknown) =>
     isRecord(reply) &&
     Array.isArray(reply["contents"]) &&
@@ -139,20 +143,18 @@ function containsReplyQuote(record: DependencyEvidenceRecord, quote: string) {
   });
 }
 
-function containsJsonQuote(data: unknown, quote: string) {
+function containsJsonQuote(data: unknown, matches: (text: string) => boolean) {
   if (data == null) return false;
   // A string value can contain quotes or newlines escaped by its JSON encoding.
   function hasString(value: unknown): boolean {
-    if (typeof value === "string") return value.includes(quote);
+    if (typeof value === "string") return matches(value);
     if (Array.isArray(value) || isRecord(value))
       return Object.values(value).some(hasString);
     return false;
   }
   return (
     hasString(data) ||
-    [JSON.stringify(data), JSON.stringify(data, null, 2)].some((encoded) =>
-      encoded.includes(quote),
-    )
+    [JSON.stringify(data), JSON.stringify(data, null, 2)].some(matches)
   );
 }
 
@@ -288,7 +290,8 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
       const label = value["package"] ?? value["name"];
       if (
         typeof version === "string" &&
-        (named || (typeof label === "string" && exact.test(label)))
+        // npm aliases install a different package under the requested key.
+        (typeof label === "string" ? exact.test(label) : named)
       )
         resolved.push(version);
       for (const [field, child] of Object.entries(value)) collect(child, field);
@@ -346,6 +349,26 @@ async function bindFindingEvidence<T extends FindingInput>(
     fail(
       "A coverage disposition requires original source, recorded evidence, or a current approved premise.",
     );
+  // A quoted version used to rule out a finding must be a complete token
+  // in the returned content, including within any selected receipt row.
+  function matchQuote({
+    quote,
+    supports,
+  }: FindingInput["observations"][number]) {
+    if (
+      "verdict" in use &&
+      use.verdict === "ruled_out" &&
+      use.version &&
+      quote.includes(use.version) &&
+      supports.some(
+        (s) => s === "running" || s === "affected_copy" || s === "exclusion",
+      )
+    ) {
+      const token = identifier(quote);
+      return (text: string) => token.test(text);
+    }
+    return (text: string) => text.includes(quote);
+  }
   const observations = use.observations.map((ref) => {
     if (
       ref.server === investigationServer &&
@@ -359,7 +382,7 @@ async function bindFindingEvidence<T extends FindingInput>(
       !record ||
       record.server !== ref.server ||
       record.tool !== ref.tool ||
-      !containsReplyQuote(record, ref.quote)
+      !containsReplyQuote(record, matchQuote(ref))
     )
       fail(
         `Cite a quote from the recorded reply for ${ref.server}/${ref.tool}.`,
@@ -522,7 +545,7 @@ async function bindFindingEvidence<T extends FindingInput>(
           records.get(row.receiptId)!,
           row.selection,
         );
-        return containsJsonQuote(selected, observation.quote);
+        return containsJsonQuote(selected, matchQuote(observation));
       })
       .map(selectedReceiptKey);
     if (!evidenceKeys.length)
@@ -667,7 +690,7 @@ export async function validateDraftFinding(
     // An exclusion can cite the pin itself, but cannot override a selected build.
     const refs = [...evidence, ...observations];
     const support =
-      running.length ||
+      use.verdict !== "ruled_out" ||
       refs.some((ref) => ref.supports.includes("affected_copy"))
         ? "affected_copy"
         : "exclusion";
@@ -688,15 +711,15 @@ export async function validateDraftFinding(
     // Ruling out this use by version requires an unambiguous selection.
     versionVerified = copies.length > 0 && copies.every(matches);
   }
-  const observed =
-    capture &&
-    verifyAttribution(capture, boundReceipts, {
-      ...use,
-      pkg,
-      revision,
-      evidence,
-      versionVerified,
-    });
+  const verified = capture
+    ? verifyAttribution(capture, boundReceipts, {
+        ...use,
+        pkg,
+        revision,
+        evidence,
+        versionVerified,
+      })
+    : versionVerified;
   const facts = new Set(evidence.flatMap((ref) => ref.supports));
   if (
     use.verdict !== "ruled_out" &&
@@ -762,7 +785,8 @@ export async function validateDraftFinding(
     const fixed =
       !embedded &&
       affectedVersion === false &&
-      (versionVerified || (!running.length && observed));
+      verified &&
+      (!running.length || versionVerified);
     if (!facts.has("exclusion") || !(supported || fixed))
       fail(
         "Ruling out a use needs a verified fixed dependency selection or an exclusion citation for a disproved advisory condition.",

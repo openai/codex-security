@@ -441,10 +441,17 @@ test("frozen advisories match Python distribution aliases only in their ecosyste
   ).toBeUndefined();
 });
 
+test("a SemVer list cannot rule out a requested range or tag", () => {
+  const entry = { versions: ["1.2.3"] };
+  for (const ecosystem of ["npm", "crates.io", "Go", "Hex"]) {
+    expect(affectedByOsvEntry(ecosystem, "^1.2.3", entry)).toBeUndefined();
+    expect(affectedByOsvEntry(ecosystem, "latest", entry)).toBeUndefined();
+    expect(affectedByOsvEntry(ecosystem, "v1.2.3", entry)).toBe(true);
+    expect(affectedByOsvEntry(ecosystem, "1.2.4", entry)).toBe(false);
+  }
+});
+
 test("npm version lists and ranges agree with or without a leading v", () => {
-  expect(
-    affectedByOsvEntry("npm", "^1.2.3", { versions: ["1.2.3"] }),
-  ).toBeUndefined();
   const range = {
     type: "SEMVER",
     events: [{ introduced: "1.2.3" }, { last_affected: "1.2.3" }],
