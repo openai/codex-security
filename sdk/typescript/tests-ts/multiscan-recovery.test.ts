@@ -31,7 +31,15 @@ import { Database } from "bun:sqlite";
 import { resolving } from "./support/promises.js";
 import commonJsFilesystem, * as filesystem from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import {
+  afterEach,
+  describe,
+  expect,
+  mock,
+  onTestFinished,
+  spyOn,
+  test,
+} from "bun:test";
 import { CodexSecurity } from "../src/api.js";
 import { snykSarif } from "./support/snyk-import-fixtures.js";
 import { BATCH_COST_EXHAUSTED } from "../src/batch-cost.js";
@@ -1213,7 +1221,7 @@ describe("multiscan", () => {
         if (outcome !== "success") throw failure;
       };
       const open = filesystem.open;
-      using _open = spyOn(filesystem, "open").mockImplementation(
+      const openSpy = spyOn(filesystem, "open").mockImplementation(
         async (...args: Parameters<typeof open>) => {
           const first = String(args[0]) === ledger && ++opens === 1;
           if (first && outcome === "open failure") await hold();
@@ -1232,8 +1240,14 @@ describe("multiscan", () => {
           return file;
         },
       );
-      const closing = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
+      // A test timeout can leave a worker waiting at a fixture barrier.
+      onTestFinished(async () => {
+        openSpy.mockRestore();
+        expect(filesystem.open).toBe(open);
+        const file = await filesystem.open(fileURLToPath(import.meta.url), "r");
+        await file.close();
+      });
+      let contender: unknown;
       let closes = 0;
       const security = client(
         async (checkout, scan = {}) => {
@@ -1253,54 +1267,38 @@ describe("multiscan", () => {
         },
         async () => {
           if (++closes === 2) {
-            closing.resolve();
-            await release.promise;
+            contender = await runMultiscan(
+              options(paths, client(completeRun)),
+            ).catch((error: unknown) => error);
           }
         },
       );
       const operation = runMultiscan(
         options(paths, security, { workers: 2, signal }),
       );
-      try {
-        await Promise.race([
-          closing.promise,
-          operation.then(
-            throwing("Multiscan finished before both workers closed"),
-          ),
+      if (outcome === "success") {
+        expect(await operation).toMatchObject({ completed: 2, failed: 0 });
+        expect(await results(ledger)).toMatchObject([
+          { id: "first", status: "completed" },
+          { id: "second", status: "completed" },
         ]);
-        expect(opensBeforeRelease).toBe(1);
-        await expect(
-          runMultiscan(options(paths, client(completeRun))),
-        ).rejects.toThrow("supervisor is already running");
-        release.resolve();
-        if (outcome === "success") {
-          expect(await operation).toMatchObject({ completed: 2, failed: 0 });
+      } else {
+        await expect(operation).rejects.toBe(failure);
+        expect(opens).toBe(1);
+        if (outcome === "open failure")
+          await expect(lstat(ledger)).rejects.toHaveProperty("code", "ENOENT");
+        else if (outcome === "write failure")
+          expect(await readFile(ledger, "utf8")).toBe("");
+        else
           expect(await results(ledger)).toMatchObject([
             { id: "first", status: "completed" },
-            { id: "second", status: "completed" },
           ]);
-        } else {
-          await expect(operation).rejects.toBe(failure);
-          expect(opens).toBe(1);
-          if (outcome === "open failure")
-            await expect(lstat(ledger)).rejects.toHaveProperty(
-              "code",
-              "ENOENT",
-            );
-          else if (outcome === "write failure")
-            expect(await readFile(ledger, "utf8")).toBe("");
-          else
-            expect(await results(ledger)).toMatchObject([
-              { id: "first", status: "completed" },
-            ]);
-        }
-        await expectCleanup(paths.output);
-      } finally {
-        firstPaused.resolve();
-        secondSerialized.resolve();
-        release.resolve();
-        await operation.catch(() => {});
       }
+      expect(opensBeforeRelease).toBe(1);
+      expect(contender).toMatchObject({
+        message: expect.stringContaining("supervisor is already running"),
+      });
+      await expectCleanup(paths.output);
     }
 
     test.each([
@@ -1315,14 +1313,10 @@ describe("multiscan", () => {
     );
 
     test("restores open when a queued append run aborts before worker startup", async () => {
-      const open = filesystem.open;
       const failure = new Error("Stopped before startup");
       await expect(
         checkQueuedAppend("success", AbortSignal.abort(failure)),
       ).rejects.toBe(failure);
-      expect(filesystem.open).toBe(open);
-      const file = await filesystem.open(fileURLToPath(import.meta.url), "r");
-      await file.close();
     });
   });
 
