@@ -5,17 +5,15 @@ import { lockfileParser } from "../src/locked-packages.js";
 
 function expectTarball(name: string, resolved: string, matches: boolean) {
   const version = "1.0.0";
-  const expected: PackagePin[] = matches
-    ? [{ ecosystem: "npm", name, version }]
-    : [];
   const npm = JSON.stringify({
     lockfileVersion: 3,
     packages: { [`node_modules/${name}`]: { version, resolved } },
   });
   const pnpm = `packages:\n  '${name}@${version}': {resolution: {tarball: '${resolved}'}}`;
-  expect(lockfileParser("package-lock.json")!(npm), resolved).toEqual(expected);
-  expect(pnpmPackages(pnpm), resolved).toEqual(expected);
-  expect(pnpmVersions(name, pnpm), resolved).toEqual(matches ? [version] : []);
+  expect(lockfileParser("package-lock.json")!(npm), resolved).toEqual(
+    matches ? [{ ecosystem: "npm", name, version }] : [],
+  );
+  checkPnpmReleases(pnpm, name, matches ? [version] : []);
 }
 
 test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
@@ -249,6 +247,7 @@ test.each(["codec", "@lib/codec"])(
   "pnpm accepts only matching registry-relative tarballs for %s",
   (name) => {
     const encoded = name.replace("@", "%40");
+    const encodedScope = encoded.replace("/", "%2F");
     const lock = `packages:
   '${name}@1.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
   '${name}@2.0.0': {resolution: {tarball: '${name}/-/codec-1.0.0.tgz'}}
@@ -257,8 +256,12 @@ test.each(["codec", "@lib/codec"])(
   '${name}@5.0.0': {resolution: {tarball: '${name}/download/${name}-5.0.0.tgz'}}
   '${name}@6.0.0': {resolution: {tarball: '${encoded}/download/${encoded}-6.0.0.tgz?cache=0'}}
   '${name}@7.0.0': {resolution: {tarball: '${name}/download/${name}-6.0.0.tgz'}}
+  '${name}@9.0.0': {resolution: {tarball: '${encodedScope}/-/${encodedScope}-9.0.0.tgz'}}
+  '${name}@10.0.0': {resolution: {tarball: '${encodedScope}/download/${encodedScope}-10.0.0.tgz'}}
+  '${name}@11.0.0': {resolution: {tarball: '${encodedScope}/-/@fork%2fcodec-11.0.0.tgz'}}
 `;
-    checkPnpmReleases(lock, name, ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0"], {
+    const valid = ["1.0.0", "4.0.0+build", "5.0.0", "6.0.0", "9.0.0", "10.0.0"];
+    checkPnpmReleases(lock, name, valid, {
       unverifiedPnpmRegistry: true,
     });
   },
