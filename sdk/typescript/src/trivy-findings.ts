@@ -97,8 +97,11 @@ function comparableHostedRemote(
   const githubUrl =
     cloudRepositoryUrl ??
     (isGitHubCloudHost(host) ? `https://${host}` : undefined);
+  const azure = azureReposHttpsUrl(parsed.url, parsed.path);
+  // Git passes SSH dot segments to upload-pack, but URL.pathname resolves them.
+  if (azure && /\/(?:\.|%2e){1,2}(?:\/|$)/iu.test(remote)) return undefined;
   const normalized =
-    azureReposHttpsUrl(parsed.url, parsed.path) ??
+    azure ??
     normalizeHostedGitRepositoryUrl(remote, githubUrl, githubUrl !== undefined);
   if (!/^https?:\/\//iu.test(normalized)) return undefined;
   const { hostname } = new URL(normalized);

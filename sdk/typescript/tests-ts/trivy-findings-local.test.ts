@@ -401,6 +401,24 @@ test.each([
   );
 });
 
+test("Azure SSH checkout paths retain dot segments and repository suffixes", async () => {
+  const ssh = "ssh://git@ssh.dev.azure.com/v3/example/";
+  await using checkout = await trivyCheckout(ssh + "project/app");
+  const prepare = () =>
+    checkout.fromFile(
+      repositoryReport(".", "https://dev.azure.com/example/project/_git/app"),
+    );
+  expect((await prepare()).matchesRepositoryRemote).toBe(true);
+  for (const path of [
+    "other/../project/app",
+    "other/%2e%2e/project/app",
+    "project/app.git",
+  ]) {
+    checkout.git("remote", "set-url", "origin", ssh + path);
+    await expect(prepare()).rejects.toThrow(mismatch);
+  }
+});
+
 test("a single-letter fetch host is a drive on Windows", async () => {
   await using checkout = await trivyCheckout("g:/srv/other.git");
   const prepare = () => checkout.fromFile(trivyReport());
