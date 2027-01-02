@@ -1326,6 +1326,11 @@ test("a headless standard scan joins with its owner, resumes its budget and conv
   assert.equal((await readJson(feedbackPath))[0].sourceScanId, scanId);
 
   const ownerScan = await complete(second, "security_scan");
+  await server.reject(
+    shareFinding,
+    { scanId, occurrenceId: ownerScan.findings[0].occurrenceId },
+    /not found/,
+  );
   assert.deepEqual(ownerScan.usage.completion, {
     threadId: owner,
     turnId,
@@ -1918,11 +1923,6 @@ test("sharing reads only the selected sealed finding without publishing artifact
     findings: [selected],
   };
   assert.deepEqual(await server.read(shareFinding, input), expected);
-  await server.reject(
-    shareFinding,
-    { scanId, occurrenceId: "missing" },
-    /not found/,
-  );
 
   // An older scan can have a valid seal without a digest recorded in SQLite.
   withDatabase(stateDir, (db) =>
