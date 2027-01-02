@@ -1,5 +1,4 @@
 import { lstatSync } from "node:fs";
-import { withReadOnlyDatabase } from "./database";
 import { hash, randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -12,7 +11,7 @@ import {
   stringifyJson,
 } from "../helpers/json";
 import { iterateRows } from "./sqlite-rows";
-import { requireSqliteText } from "./database";
+import { requireSqliteText, withReadOnlyDatabase } from "./database";
 import { findingRepository, importTransaction } from "./external-checkout";
 import { transaction, type SyncValue } from "./transaction";
 
@@ -129,13 +128,17 @@ function sourceId(input: Group, key: string) {
   );
 }
 
+function aliasKey(input: Group, id: string) {
+  return input.provider === "tenzai" ? id.toLowerCase() : id;
+}
+
 function resolveAliases(
   database: DatabaseSync,
   input: Group,
   sourceIds: Set<string>,
 ) {
   // Older Tenzai previews keyed records by the original UUID spelling.
-  // Resolve the whole batch under the write lock before creating new keys.
+  // Resolve the same aliases in the preview snapshot and under the write lock.
   const storedIds = new Map<string, string>();
   if (input.provider === "tenzai") {
     const existing = database.prepare(
@@ -147,7 +150,7 @@ function resolveAliases(
       input.provider,
       input.sourceKey,
     ])) {
-      const key = String(row.source_finding_id).toLowerCase();
+      const key = aliasKey(input, String(row.source_finding_id));
       if (!sourceIds.has(key)) continue;
       if (storedIds.has(key))
         throw new Error(`Multiple stored Tenzai findings match UUID ${key}.`);
@@ -180,7 +183,7 @@ export function externalVersions(
   requireText(input.sourceKey, "sourceKey");
   const keys = input.sourceIds.map((id) => {
     requireText(id, "source ID");
-    return input.provider === "tenzai" ? id.toLowerCase() : id;
+    return aliasKey(input, id);
   });
   const absent = () => ({
     versions: input.sourceIds.map((key) => ({ key, expected: null })),
@@ -284,10 +287,7 @@ export function storeExternalFindings(
   const sourceIds = new Set<string>();
   const entries = input.findings.map((finding) => {
     requireText(finding?.source_finding_id, "source_finding_id");
-    const key =
-      input.provider === "tenzai"
-        ? finding.source_finding_id.toLowerCase()
-        : finding.source_finding_id;
+    const key = aliasKey(input, finding.source_finding_id);
     if (sourceIds.has(key))
       throw new TypeError(
         "findings must not contain duplicate source_finding_id values.",

@@ -44,7 +44,7 @@ import {
   nullIfMissingFile,
 } from "./targets.js";
 import { errorMessage } from "./errors.js";
-import { canonicalDigest, canonicalJson } from "./record.js";
+import { canonicalDigest } from "./record.js";
 import {
   repositoryUrlKey,
   validateExternalReport,
@@ -237,14 +237,8 @@ export async function prepareSonarImport(
   } catch (error) {
     return recoverLiveSelection(error);
   }
-  const principal = hash(
-    "sha256",
-    canonicalJson([state, process.geteuid?.() ?? null]),
-  );
-  const profile = hash(
-    "sha256",
-    canonicalJson([environment["CODEX_HOME"] ?? null]),
-  );
+  const principal = canonicalDigest([state, process.geteuid?.() ?? null]);
+  const profile = canonicalDigest([environment["CODEX_HOME"] ?? null]);
   const original = retained?.[2];
   let reviewed:
     | { checkout: string; proposal: string; profile: string; versions: unknown }
@@ -360,13 +354,8 @@ export async function prepareSonarImport(
           reviewed?.proposal === proposal &&
           reviewed.checkout === checkout &&
           reviewed.profile === profile
-        ) {
+        )
           replay = original;
-          if (canonicalJson(reviewed.versions) === canonicalJson(observed)) {
-            binding = original;
-            return observed;
-          }
-        }
         const descriptor = {
           principal,
           profile,
@@ -376,7 +365,9 @@ export async function prepareSonarImport(
           versions: observed,
         };
         binding = "r" + hash("sha256", JSON.stringify(descriptor));
-        await writeAtomicJson(join(approvals, binding), descriptor);
+        // The approval name already covers the observed versions.
+        if (binding !== replay)
+          await writeAtomicJson(join(approvals, binding), descriptor);
         return observed;
       },
     );

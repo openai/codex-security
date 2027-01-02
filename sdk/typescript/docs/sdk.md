@@ -1068,6 +1068,12 @@ identical evidence and provenance leaves the version unchanged. Once you save
 a checked import, older clients may need an upgrade to write findings for
 that repository, provider and source key.
 
+When upgrading a shared workbench, apply migrations 97–99 before resuming
+writes. Migration 97 guards deduplication decisions and 98 guards import
+records. Verify that migration 99 installed both `require_checked_evidence_insert`
+and `require_checked_evidence_update` on `external_source_reports`. Without
+them, older writers can still change the evidence directly.
+
 A local SDK import with only excluded records returns the exclusions and zero
 writes. The CLI exits 2 in that case. When Cloud preparation throws
 `NoPublishableFindingsError`, inspect its `selection` for the read count,
