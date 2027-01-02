@@ -11,7 +11,6 @@ import {
   stat,
   symlink,
   unlink,
-  writeFile,
 } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { buildNodeModule } from "./support/test-subprocess.js";
@@ -52,7 +51,7 @@ import {
   sdkNodeSearchPath,
 } from "../src/runtime.js";
 import { readSavedScanLifecycle } from "../src/saved-scan-bootstrap.js";
-import { git, initGitFixture } from "./git-fixture.js";
+import { git, initGitFixture, otherOwnerGit } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import {
   useTestDirectory,
@@ -1136,8 +1135,8 @@ test("a changed checkout cannot produce accepted completed output", async () => 
   expect(result.severityRubric).toEqual(severityRubric);
 });
 
-test.skipIf(process.platform === "win32").each(["paths", "diff"])(
-  "a hosted scan accepts a checkout of another account that safe.directory trusts (%s)",
+test.skipIf(process.platform === "win32").each(["paths", "diff", "reset"])(
+  "a hosted scan follows safe.directory for a checkout of another account (%s)",
   async (scope) => {
     const input = await fixture();
     if (scope === "diff") {
@@ -1148,16 +1147,16 @@ test.skipIf(process.platform === "win32").each(["paths", "diff"])(
       input.revision = git(input.repository, "rev-parse", "HEAD");
     }
     const home = await temporaryDirectory();
-    // CI images can trust every directory in the system configuration.
-    await writeFile(
-      join(home, "git"),
-      `#!/bin/sh
-export GIT_CONFIG_NOSYSTEM=1 GIT_TEST_ASSUME_DIFFERENT_OWNER=1
-exec "${Bun.which("git")}" "$@"
-`,
-      { mode: 0o755 },
-    );
-    await writeFile(join(home, ".gitconfig"), "[safe]\n\tdirectory = *\n");
+    await otherOwnerGit(home, input.repository);
+    if (scope !== "diff")
+      git(
+        home,
+        "config",
+        "--file",
+        join(home, ".gitconfig"),
+        "safe.directory",
+        input.repository,
+      );
     const { messages, code, stderr } = await runHostCli(
       process.execPath,
       [join(import.meta.dirname, "../src/cli.ts"), "scan", "--host"],
@@ -1165,18 +1164,36 @@ exec "${Bun.which("git")}" "$@"
       async (message, send) => {
         if (message.method !== "execution.run") return;
         // The executor keeps its own home directory and Git configuration.
-        expect(message.params.runtime.environment).not.toHaveProperty("HOME");
+        for (const key of [
+          "HOME",
+          "GIT_CONFIG_COUNT",
+          "GIT_CONFIG_VALUE_0",
+          "GIT_CONFIG_VALUE_1",
+        ])
+          expect(message.params.runtime.environment).not.toHaveProperty(key);
         await writeDraft(message.params);
         send({ id: message.id, result: receipt(message.params) });
       },
       {
         env: {
+          GIT_CONFIG_COUNT: scope === "paths" ? "1" : "2",
+          GIT_CONFIG_KEY_0: "http.extraHeader",
+          GIT_CONFIG_VALUE_0: "synthetic-header",
+          GIT_CONFIG_KEY_1: "safe.directory",
+          GIT_CONFIG_VALUE_1: scope === "reset" ? "" : input.repository,
           HOME: home,
           PATH: [home, process.env["PATH"]].join(delimiter),
           TMPDIR: process.env["TMPDIR"],
         },
       },
     );
+    if (scope === "reset") {
+      expect(code).not.toBe(0);
+      expect(
+        messages.some((message) => message.method === "execution.run"),
+      ).toBe(false);
+      return;
+    }
     expect(code, stderr || JSON.stringify(messages.at(-1))).toBe(0);
     expect(messages.at(-1).result.status).toBe("completed");
   },

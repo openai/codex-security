@@ -1,4 +1,52 @@
 import { isUtf8 } from "node:buffer";
+import { execFile } from "node:child_process";
+import { parse } from "node:path";
+import { promisify } from "node:util";
+import { localToolEnvironment } from "./multi-pass/environment.js";
+import { executablePathForSpawn } from "./executable-path.js";
+
+// Only Git reads the caller's config. Do not copy unrelated settings such as
+// http.extraHeader, filters or hooks into a private checkout or helper.
+export async function safeDirectories(
+  git: string,
+  environment: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+) {
+  const env = localToolEnvironment(environment);
+  for (const key of Object.keys(env))
+    if (/^GIT_(?!CONFIG_)/iu.test(key)) delete env[key];
+  const { stdout } = await promisify(execFile)(
+    executablePathForSpawn(git),
+    [
+      "config",
+      "--show-scope",
+      "--null",
+      "--path",
+      "--get-all",
+      "safe.directory",
+    ],
+    {
+      // Avoid repository-specific includes and resolve ~/ while HOME is available.
+      cwd: parse(process.cwd()).root,
+      env: { ...env, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1" },
+      signal,
+      encoding: "buffer",
+      maxBuffer: Infinity,
+    },
+  ).catch((error) => {
+    if (error.code === 1) return { stdout: Buffer.alloc(0) }; // No entries.
+    throw error;
+  });
+  const fields = new TextDecoder("utf-8", { fatal: true })
+    .decode(stdout)
+    .split("\0");
+  const directories: string[] = [];
+  // Git treats an empty value as a reset. Keep the protected scopes in order.
+  for (let i = 0; i + 1 < fields.length; i += 2)
+    if (["system", "global", "command"].includes(fields[i]!))
+      directories.push(fields[i + 1]!);
+  return directories;
+}
 
 const worktreeCommands = new Set([
   "add",

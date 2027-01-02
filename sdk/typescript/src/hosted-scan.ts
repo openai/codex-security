@@ -38,6 +38,8 @@ import {
   nullIfMissingPath,
   repositoryRevision,
   resolveGitRef,
+  safeDirectoryEnvironment,
+  trustedGitCommand,
 } from "./targets.js";
 import { relativeWithin } from "./trusted-executable.js";
 
@@ -245,18 +247,6 @@ function hostedScanEnvironment(stateDirectory: string): Record<string, string> {
   return environment;
 }
 
-/**
- * Variables that tell Git which user configuration to read. On Windows,
- * Node.js passes the profile folders to child processes by itself.
- */
-function gitConfigurationEnvironment() {
-  return Object.fromEntries(
-    Object.entries(process.env).filter(([name]) =>
-      /^(?:HOME|XDG_CONFIG_HOME|GIT_CONFIG_\w+)$/iu.test(name),
-    ),
-  );
-}
-
 export interface HostedScanOptions extends ScanExecutionOptions {
   executor: ScanExecutor;
   /** @deprecated Automatic owner reports validate scan hints without additional inference. */
@@ -366,6 +356,18 @@ export async function runHostedScanInternal(
   }
   const onEvent = (event: ScanExecutionEvent) =>
     queueMicrotask(() => notify(() => options.onEvent?.(event)));
+  const git = await trustedGitCommand(
+    context.repository,
+    true,
+    process.env,
+    [],
+    options.signal,
+  );
+  const ownership = await safeDirectoryEnvironment(
+    git.executable,
+    git.environment,
+    options.signal,
+  );
   const client = new CodexSecurity(
     {
       codexOverrides: {
@@ -401,7 +403,7 @@ export async function runHostedScanInternal(
           {
             ...command,
             environment: {
-              ...gitConfigurationEnvironment(),
+              ...ownership,
               ...command.environment,
             },
           },
