@@ -6,11 +6,7 @@ import type {
   ScanStartName,
 } from "./src/workbench/cli-options.js";
 import { CodexSecurityStdioTransport } from "./src/stdio-transport.js";
-import {
-  readingAnnotations,
-  toolsFor,
-  writingAnnotations,
-} from "./src/server/tool-annotations.js";
+import { readingAnnotations, toolsFor } from "./src/server/tool-annotations.js";
 import type { JsonObject } from "./src/types.js";
 import { asRecord, isNonEmptyString, isRecord } from "./src/record.js";
 import { randomUUID } from "node:crypto";
@@ -548,7 +544,8 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  modelTools.write(
+  // Only a matching running scan can be rejoined. A later retry can create another scan.
+  modelTools.nonIdempotentWrite(
     "start_codex_security_standard_scan",
     startHeadlessStandardScanSchema,
     "Start or Join Codex Security Standard Scan",
@@ -611,7 +608,7 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  modelTools.write(
+  modelTools.nonIdempotentWrite(
     "start_codex_security_prompt_only_scan",
     startPromptOnlyScanSchema,
     "Start Codex Security Prompt-Only Scan",
@@ -786,20 +783,15 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  server.registerTool(
+  const registerScanStart =
+    prepareDependencyReview !== undefined
+      ? appTools.openWorldWrite
+      : appTools.nonIdempotentWrite;
+  registerScanStart(
     "start_codex_security_scan",
-    {
-      title: "Start Codex Security Scan",
-      description:
-        "App-only. Create a scan record and its local artifact directory before Codex analysis begins.",
-      inputSchema: startScanSchema,
-      annotations: {
-        ...writingAnnotations,
-        idempotentHint: false,
-        openWorldHint: !!prepareDependencyReview,
-      },
-      _meta: appTools.meta(),
-    },
+    startScanSchema,
+    "Start Codex Security Scan",
+    "App-only. Create a scan record and its local artifact directory before Codex analysis begins.",
     async (
       {
         sessionId,
@@ -896,7 +888,7 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  modelTools.write(
+  modelTools.openWorldWrite(
     "start_codex_security_deep_scan",
     startDeepScanSchema,
     "Start or Join Codex Security Deep Scan",
@@ -1509,7 +1501,7 @@ export function createCodexSecurityServer(): McpServer {
     },
   );
 
-  modelTools.write(
+  modelTools.openWorldWrite(
     "complete_codex_security_scan",
     scanMutationSchema,
     "Complete Codex Security Scan",

@@ -11,9 +11,14 @@ export const readingAnnotations = {
   openWorldHint: false,
 };
 
-export const writingAnnotations = {
+const writingAnnotations = {
   ...readingAnnotations,
   readOnlyHint: false,
+};
+
+const nonIdempotentWritingAnnotations = {
+  ...writingAnnotations,
+  idempotentHint: false,
 };
 
 type Audience = "model" | "app";
@@ -48,9 +53,10 @@ export function toolsFor<A extends Audience>(
     }),
     write: register(writingAnnotations),
     destructive: register({ ...writingAnnotations, destructiveHint: true }),
-    nonIdempotentWrite: register({
-      ...writingAnnotations,
-      idempotentHint: false,
+    nonIdempotentWrite: register(nonIdempotentWritingAnnotations),
+    openWorldWrite: register({
+      ...nonIdempotentWritingAnnotations,
+      openWorldHint: true,
     }),
   };
 }

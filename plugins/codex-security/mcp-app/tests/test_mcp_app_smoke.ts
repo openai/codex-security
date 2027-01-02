@@ -490,10 +490,31 @@ test("the managed launcher exposes the intended stdio catalog without a system r
     assert.equal(tool(name).annotations.readOnlyHint, true, name);
   for (const name of [getScan, getContext, listFindings, recover])
     assert.equal(tool(name).annotations.readOnlyHint, false, name);
-  for (const name of [recover, startDeep, cancelScan])
+  for (const name of [recover, cancelScan])
     assert.equal(tool(name).annotations.idempotentHint, true, name);
-  for (const name of [openWorkspace, startScan, setRemediation, requestInput])
+  for (const name of [openWorkspace, setRemediation, requestInput])
     assert.equal(tool(name).annotations.idempotentHint, false, name);
+  for (const [name, openWorldHint] of [
+    [startStandard, false],
+    [startPromptOnly, false],
+    [startScan, "includeDependencies" in fields(startScan)],
+    [startDeep, true],
+    [completeScan, true],
+  ] as const)
+    assert.deepEqual(
+      tool(name).annotations,
+      {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint,
+      },
+      name,
+    );
+  assert.equal(
+    tool("get_codex_security_completed_scan").annotations.openWorldHint,
+    false,
+  );
   for (const name of [recover, cancelScan, failScan])
     assert.equal(tool(name).annotations.destructiveHint, true, name);
   for (const name of [startStandard, startPromptOnly, getContext])
@@ -1906,6 +1927,7 @@ test("native indexes filter before paging and exports point to the selected scan
   const { read } = server;
   const [primary, secondary] = scan.findings;
   const repeat = await read(startStandard, { targetPath: target }, owner);
+  assert.notEqual(repeat.scanId, scanId);
   await read(
     startStandard,
     { targetPath: await repository("unrelated") },

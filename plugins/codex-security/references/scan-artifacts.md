@@ -110,7 +110,7 @@ Standard scans with a bound draft tool and workbench-backed diff scans submit dr
 Observers can read `list_codex_security_finding_updates` with the scan ID. Standard and Diff publish accepted review checkpoints. Deep publishes the coordinator's merged findings after each committed batch. Completion reconciles the feed with the sealed findings.
 
 For Deep, workbench-backed diff, or explicitly requested Standard completed results, call `get_codex_security_completed_scan({ scanId, handoffClaimToken? })`.
-Its optional `validation` field returns the last supplemental assessment from host state, including individual findings in `items`. When `validation.retryable` is true and the user asks to resume validation, call `complete_codex_security_scan` with the same scan identity. Continuum reuses accepted submissions from the same host.
+Its optional `validation` field returns the last supplemental assessment from host state, including individual findings in `items`. When `validation.retryable` is true and the user asks to resume validation, call `complete_codex_security_scan` with the same scan identity. Continuum reuses submissions with a matching receipt on this host. Without the receipt, a retry can submit the finding again.
 
 ## Fix Finding Paths
 
