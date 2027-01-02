@@ -301,6 +301,9 @@ export type ArchivedDraft = NamedDraft & { source: string };
 const findingIdentitySchema = draftDefinitions.identity;
 const findingProvenanceSchema = draftDefinitions.finding.shape.provenance;
 
+export const splitFindingAdvice =
+  "Keep one finding unchanged per group. On the first correction, give each distinct sibling a new identity.instance and put full copies of all its saved versions directly in provenance.previousFindings, omitting nested previousFindings. If a checkpoint already saved that sibling under both identities, report the conflict instead.";
+
 /** Stage a parent draft, then publish it under the workbench completion lock. */
 export async function recordCodexSecurityScanDraftViaWorkbench(
   context: ArtifactContext,
@@ -3885,9 +3888,6 @@ function buildScope(
     excludePaths: requireTextArray(requiredExcludePaths, "excluded scope"),
   };
 }
-
-export const splitFindingAdvice =
-  "Keep one finding unchanged per group. On the first correction, give each distinct sibling a new identity.instance and put full copies of all its saved versions directly in provenance.previousFindings, omitting nested previousFindings. If a checkpoint already saved that sibling under both identities, report the conflict instead.";
 
 export function buildFindings<Row extends JsonObject>(
   findings: Row[],
