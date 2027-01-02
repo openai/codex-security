@@ -67,12 +67,15 @@ describe("live scan dashboard", () => {
           packagesCompleted: 4,
           packagesCached: 2,
           packagesFailed: 1,
+          packagesPartial: 2,
           packagesActive: 1,
           activePhases: [{ phase: "history", count: 1 }],
         },
       });
       const frame = lastFrame(stderr);
-      expect(frame).toContain("PACKAGES 4 / 11 reviewed · 1 failed");
+      expect(frame).toContain(
+        "PACKAGES 4 / 11 reviewed · 1 failed · 2 partial",
+      );
       expect(frame).toContain("analyzing dependency history");
       expect(frame.includes("FILES")).toBe(!dependencyOnly);
       expect(frame.trimEnd().split("\n")).toHaveLength(18);

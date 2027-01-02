@@ -799,9 +799,11 @@ transitive package analysis. Both commands support:
 - `--calculate-dependencies` to calculate dependency counts by depth and save
   native resolver output without running advisory checks, first-party scans,
   or package security jobs. This runs Codex with read-only local
-  package-manager resolution; unlike `--dry-run`, it requires model access.
+  package-manager resolution. It requires model access and cannot run with
+  `--mock`.
 - `--dependency-graph PATH` to reuse saved resolver output in a scan or another
-  calculation for the same repository, scope, and snapshot.
+  calculation for the same repository, scope, and snapshot. Keep the graph
+  and its `.setup.json` file together. A changed graph triggers recalculation.
 
 Calculate the graph first, then use the printed graph path to scan that same
 scope at all depths:

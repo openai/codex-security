@@ -626,11 +626,12 @@ export class ScanDashboard {
       scrollStatus = `Esc components · ${scrollStatus}`;
     const model = this.#options.model;
     const dependencyProgress = this.#dependencyProgress;
+    const partial = dependencyProgress?.packagesPartial;
     const dependencyLines =
       dependencyProgress === null
         ? []
         : [
-            `  PACKAGES ${formatCount(dependencyProgress.packagesCompleted)} / ${formatCount(dependencyProgress.packagesTotal)} reviewed${dependencyProgress.packagesFailed === 0 ? "" : ` · ${formatCount(dependencyProgress.packagesFailed)} failed`}`,
+            `  PACKAGES ${formatCount(dependencyProgress.packagesCompleted)} / ${formatCount(dependencyProgress.packagesTotal)} reviewed${dependencyProgress.packagesFailed === 0 ? "" : ` · ${formatCount(dependencyProgress.packagesFailed)} failed`}${partial ? ` · ${formatCount(partial)} partial` : ""}`,
           ];
 
     const lines = [

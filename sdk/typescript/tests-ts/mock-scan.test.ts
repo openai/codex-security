@@ -301,7 +301,7 @@ test("aborting mock generation leaves a terminal scan record", async () => {
   }
 });
 
-test.each(["--dry-run", "--patch"])(
+test.each(["--dry-run", "--patch", "--calculate-dependencies"])(
   "mock scan CLI rejects %s",
   async (flag) => {
     const stderr = capture();
