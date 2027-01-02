@@ -789,10 +789,21 @@ export async function requireMatchingRepository(
     azureKey(url) ??
     remoteRepository(url, provider, false, platformFor?.({ url }, true))?.key;
   const strictMatches = new Map<string, string>();
-  let aliasKeys: Set<string> | undefined;
+  let checkoutKeys: Set<string> | undefined;
   for (const source of sources) {
     const strict = options.strictSources?.get(source.url);
     const bound = boundProvider || strict !== undefined;
+    // Azure repository names are literal on both transports. A generic Git
+    // match would also accept an HTTPS sibling whose name ends in .git.
+    const azure = !bound && azureSourcePath(source.url);
+    if (azure) {
+      checkoutKeys ??= new Set(
+        comparable.flatMap((remote) => checkoutKey(remote) ?? []),
+      );
+      if (!checkoutKeys.size) allSourcesMatched = false;
+      else if (!checkoutKeys.has(azure)) throw mismatch(source.url);
+      continue;
+    }
     const platform = strict ?? platformFor?.(source, bound) ?? provider;
     const sourceProvider = remoteProvider(isCheckmarxSource?.(source.url));
     const identity = (url: string, fallbackHost?: string) =>
@@ -807,13 +818,6 @@ export async function requireMatchingRepository(
       }
       continue;
     }
-    const azure = !bound && azureSourcePath(source.url);
-    if (azure) {
-      aliasKeys ??= new Set(
-        comparable.flatMap((remote) => checkoutKey(remote) ?? []),
-      );
-      if (aliasKeys.has(azure)) continue;
-    }
     allSourcesMatched = false;
     // A custom SSH upstream can agree with a manual mapping even when a
     // recognized HTTPS remote points at a fork. It cannot prove a Cloud binding.
@@ -826,7 +830,7 @@ export async function requireMatchingRepository(
   }
   // A finding can name one repository from a multi-repository SARIF run.
   // The checkout must still account for every independent source.
-  if (aliasKeys?.size) {
+  if (checkoutKeys?.size) {
     for (const [urls, declared] of options.azureClaims ?? []) {
       const expected =
         declared && checkoutKey(projectedRepositoryUrl(declared));
@@ -835,7 +839,7 @@ export async function requireMatchingRepository(
         const strict = strictMatches.get(url);
         if (strict) return !declared || strict === strictMatches.get(declared);
         const key = checkoutKey(url);
-        return key && aliasKeys.has(key) && (!declared || key === expected);
+        return key && checkoutKeys.has(key) && (!declared || key === expected);
       });
       if (!matches) throw new CodexSecurityError(sourceMismatch);
     }
