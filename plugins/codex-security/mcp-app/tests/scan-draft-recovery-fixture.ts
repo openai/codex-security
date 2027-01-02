@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 import { readJson } from "./support/json.ts";
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { TestContext } from "node:test";
 import type { ScanDraftInput } from "../src/artifact-scan-draft.js";
@@ -15,14 +15,16 @@ const {
   artifactDestination,
   replaceArtifactJson,
   replaceArtifactText,
-  saveThreatModelDocument,
+  openScanReadRoot,
+  publishScanModel,
 } = await importModule({
   define: { "import.meta.url": JSON.stringify(bundledMcpServerUrl) },
   stdin: {
     contents: `
       export * as draftApi from "./artifact-scan-draft.ts";
       export * from "./artifact-io.ts";
-      export * from "./threat-model-document.ts";
+      export { openScanReadRoot } from "./scan-read-root.ts";
+      export { publishScanModel } from "./scan-finalization.ts";
     `,
     resolveDir: path.join(import.meta.dirname, "../src"),
   },
@@ -43,6 +45,19 @@ async function publication(root: string) {
     previousCheckpoint: head?.checkpoint ?? null,
     previousInputCheckpoint: head?.inputCheckpoint ?? null,
   };
+}
+
+// Capture what Workbench receives when a test does not need a saved legacy draft.
+export async function submittedDraft(context: ArtifactContext, input: unknown) {
+  let draft: Awaited<ReturnType<typeof readJson>>;
+  const result = await draftApi.recordCodexSecurityScanDraftViaWorkbench(
+    context,
+    input,
+    async (args: string[]) => {
+      draft = await readJson(args[args.indexOf("--draft-path") + 1]);
+    },
+  );
+  return { draft, result };
 }
 
 // Unit publication boundary; real lock/binding behavior is covered by the workbench integration suite.
@@ -98,8 +113,15 @@ export async function recordCodexSecurityScanDraft(
       ]) {
         await replaceArtifactJson(await destination(name), draft[key]);
       }
-      const warning = await saveThreatModelDocument(context, threatModel);
-      return warning === undefined ? {} : { warnings: [warning] };
+      if (!context.pluginRoot) return {};
+      const root = openScanReadRoot(context.root, true);
+      try {
+        const warnings: string[] = [];
+        publishScanModel(root, draft.manifest, warnings);
+        return warnings.length ? { warnings } : {};
+      } finally {
+        root.close();
+      }
     },
   );
 }
@@ -135,8 +157,11 @@ export function draftFixture(root: string, layout: Layout) {
         allowedKinds: [layout === "diff" ? "git_diff" : "git_worktree"],
         targetId: "target_example",
         displayName: "example",
-        requiredSnapshotDigest:
-          "codex-security-snapshot/v1:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ...(layout === "diff"
+          ? {}
+          : {
+              requiredSnapshotDigest: `codex-security-snapshot/v1:sha256:${"a".repeat(64)}`,
+            }),
       },
       scope: { requiredIncludePaths: ["."], requiredExcludePaths: [] },
       diffTarget:
@@ -212,8 +237,7 @@ export function draftFixture(root: string, layout: Layout) {
 }
 
 export async function fixture(t: TestContext, layout: Layout) {
-  const directory = await temporaryDirectory("draft-recovery-", true);
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await testDirectories(t).create("draft-recovery-");
   const root = path.join(directory, "output");
   await mkdir(root);
   return draftFixture(root, layout);

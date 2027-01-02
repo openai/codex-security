@@ -48,11 +48,13 @@ The canonical findings, scan-manifest, and coverage exports are in `mcp-app/scri
 
 After changing a contract, run `node plugins/codex-security/mcp-app/scripts/generate-artifact-schemas.mjs`. MCP `typecheck` verifies that generated resources are current. SDK models are generated from the canonical JSON exports.
 
-`pnpm --dir sdk/typescript run generate:models` also copies workbench argument
-encoding and executable path handling from the plugin source into the SDK. Edit the
-plugin helper, then regenerate its SDK copy. The plugin normalizes historical
-findings in `mcp-app/src/finding-normalization.ts`.
-`pnpm --dir sdk/typescript run types` checks freshness.
+`pnpm --dir sdk/typescript run generate:models` updates the plugin's
+`mcp-app/src/models.ts` and stages the shared sources for the SDK.
+Edit shared helpers in the plugin. SDK prepare, build and test copy them
+via `sdk/typescript/scripts/sync-patchflow.mjs`. The GitHub Action reads the
+plugin's model types directly. The plugin normalizes historical findings in
+`mcp-app/src/finding-normalization.ts`. Run `pnpm --dir sdk/typescript run types`
+to check the generated models and helper contracts.
 
 The SDK build reads Deep Scan setting names from
 `plugins/codex-security/mcp-app/src/deep-scan-settings.ts`. If you build the
@@ -173,15 +175,36 @@ even minor updates can change CLI parsing.
 Give each shared action a named group with one exact pattern so workflow and
 composite pins update together and Dependabot can find the group on rebase.
 
-Workflow and composite-action changes run `workflow-quality` through
-`node-ci`. actionlint validates workflow syntax, and ShellCheck
-checks shell scripts in workflow `run` steps for warnings and errors. zizmor's
-offline checks at medium severity and above cover workflows and composite
-actions. The pinned tool versions are in `.github/workflows/workflow-quality.yml`;
-run these checks locally with:
+The [Oxlint rules](.oxlintrc.json) check promise and thenable handling, import
+cycles, control flow, and expressions that can fail or silently lose precision.
+A `default` branch counts as exhaustive for a switch over a union.
+Install the pinned tools from the repository root with
+`pnpm install --frozen-lockfile --ignore-scripts`. After
+[installing the SDK and MCP dependencies](sdk/typescript/TESTING.md#install-dependencies),
+return to the repository root and run `pnpm run lint`. For the GitHub Action, use Node 24, run
+`npm ci --prefix github-action --ignore-scripts`, then run `pnpm run lint:action`.
+
+Run `pnpm run knip` from the repository root. Unused production files and
+value exports in the SDK, MCP app, or GitHub Action fail CI. The
+[configuration](knip.ts) counts tests and build scripts as callers and
+lists public and dynamically loaded entry points. Check for indirect callers
+before removing an export. Keep declarations used within their own module
+and remove only the `export` keyword.
+
+Changes to workflows, composite actions, and operational shell scripts run
+`workflow-quality` through `node-ci`. actionlint validates workflow syntax.
+ShellCheck flags warnings and errors in workflow `run` steps. For tracked
+operational scripts, CI also blocks informational diagnostics, including
+command substitutions that hide a failed command's exit status (SC2312).
+zizmor checks workflows and composite actions offline at
+medium severity and above. To run these checks locally, use the versions in
+`.github/workflows/workflow-quality.yml`.
 
 ```bash
 SHELLCHECK_OPTS=--severity=warning actionlint
+SHELLCHECK_OPTS=--severity=warning actionlint github-action/examples/*.yml
+git ls-files -z -- '.devcontainer/*.sh' '.github/*.sh' 'docker/*.sh' 'github-action/*.sh' |
+  xargs -0 shellcheck --severity=info --enable=check-extra-masked-returns
 zizmor --offline --strict-collection --min-severity medium --config .github/zizmor.yml .github
 ```
 

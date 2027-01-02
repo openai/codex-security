@@ -28,8 +28,18 @@ const entry = windows
       "--helper",
       "collect-checkmarx",
     ];
+// Run the same packaged collector without loading the full helper dispatcher for
+// report and path matrices. Keep the real launcher for credentials, argv and signals.
+const collector = [
+  node,
+  "--input-type=module",
+  "-e",
+  `const mod = await import(process.argv[1]);
+process.exitCode = await (mod.default ?? mod).collectCheckmarxCommand(process.argv.slice(2));`,
+  pathToFileURL(join(PLUGIN_ROOT, "mcp", "collect-checkmarx.mjs")).href,
+];
 const uuid = "abcdef12-0000-4000-8000-123456789abc";
-const json = JSON.stringify({ scanID: uuid });
+const json = JSON.stringify({ scanID: uuid, totalCount: 0, results: null });
 const xml =
   '<CxXMLResults ScanId="1234" ProjectId="2" ProjectName="Projet 東京" TeamFullPathOnReportDate="CXSERVER\\Masse Team"/>';
 const className = "com.checkmarx.flow.CxFlowApplication";
@@ -59,7 +69,7 @@ writeFileSync('../../../invocation.json',JSON.stringify({
   login:profile?.endsWith('env-auth.yaml')?readFileSync(profile,'utf8'):undefined
 }));
 console.log('vendor message');
-writeFileSync("log.txt","temporary");
+writeFileSync("log.txt",config.link ? config.data : "temporary");
 if (config.link) symlinkSync("log.txt",path);
 else if(config.data!==null) writeFileSync(path,config.data,config.encoding);
 if(config.ignored)process.kill(process.ppid,config.ignored);
@@ -93,7 +103,7 @@ function makeJar(path: string, version = "1.6.37", start = className) {
   );
 }
 
-function fixture() {
+function fixture(command = entry) {
   const root = roots.create("collector ");
   const temp = join(root, "exports 東京"),
     source = join(root, "source");
@@ -134,7 +144,7 @@ function fixture() {
   }
   plan({ data: json });
   function run(args: string[], prefix: string[] = []) {
-    const [exe, ...params] = [...prefix, ...entry, ...args];
+    const [exe, ...params] = [...prefix, ...command, ...args];
     const result = spawnSync(exe!, params, opts);
     if (result.error) throw result.error;
     return result;
@@ -188,15 +198,13 @@ function fixture() {
   };
 }
 
-test("the packaged collector accepts an explicit source root", () => {
-  const { one, opts, source } = fixture();
-  const result = spawnSync(
-    node,
-    [helper, "collect-checkmarx", "--source-root", source, ...one],
-    opts,
-  );
-  expect(result.status, result.stderr).toBe(0);
-  expect(readFileSync(result.stdout.trimEnd(), "utf8")).toBe(json);
+const read = (path: string) =>
+  readCheckmarxFindings(path, "https://github.com/example/project", "local");
+
+test("the packaged collector accepts an explicit source root", async () => {
+  const { one, ok, source } = fixture([node, helper, "collect-checkmarx"]);
+  const { path } = ok(["--source-root", source, ...one]);
+  expect((await read(path)).report?.["scanId"]).toBe(uuid);
 });
 
 test("collects each selected One export in a fresh directory with a pinned launcher name", () => {
@@ -329,13 +337,14 @@ test.each([false, true])(
 );
 
 test.each([
+  { data: json.replace("abcdef12", "abcdef13") },
   { data: '{"scanID":"wrong"}' },
   { data: '{"partial":' },
   { data: null },
   { data: json, code: 8 },
-  { link: true },
+  { link: true, data: json },
 ])("removes an invalid One export %j", (output) => {
-  const { one, plan, fail } = fixture();
+  const { one, plan, fail } = fixture(collector);
   plan(output);
   fail(one, "vendor message");
 });
@@ -349,7 +358,7 @@ test.each([
   ["/>", ""],
   ["ProjectId", "missing"],
 ])("removes invalid CxSAST XML after replacing %s with %s", (from, to) => {
-  const { sast, plan, fail } = fixture();
+  const { sast, plan, fail } = fixture(collector);
   plan({ data: xml.replace(from, to) });
   fail(sast, "vendor message");
 });
@@ -370,8 +379,17 @@ test("requires an explicitly selected product and scope before invocation", () =
   reject(["cxsast", "0", ...sast.slice(2)], "positive", 2);
 });
 
+test("preserves exact CxSAST IDs while normalizing their decimal spelling", () => {
+  const { sast, reject, ok } = fixture();
+  sast[1] = "1__2";
+  reject(sast, "positive", 2);
+  sast[1] = " +009_007199254740993 ";
+  const id = "9007199254740993";
+  expect(ok(sast, xml.replace("1234", id)).args).toContain("--scanId=" + id);
+});
+
 test("requires CxFlow release metadata for selected-scan support", () => {
-  const { sast, jar, reject } = fixture();
+  const { sast, jar, reject } = fixture(collector);
   for (const [version, start] of [
     ["1.6.36", className],
     ["unknown", className],
@@ -390,7 +408,7 @@ function link(dir: string, target: string) {
 }
 
 test("protects vendor inputs inside enclosing checkouts, nested repositories and aliases", () => {
-  const { root, source, one, sast, reject } = fixture();
+  const { root, source, one, sast, reject } = fixture(collector);
   const nested = join(source, "nested");
   mkdirSync(nested);
   mkdirSync(join(source, ".git"));
@@ -510,7 +528,7 @@ test.each([
 ] as const)(
   "imports the same project from a collected %s report",
   async (label, rawName, projectName, encoding) => {
-    const { sast, ok } = fixture();
+    const { sast, ok } = fixture(collector);
     sast[sast.indexOf("--project") + 1] = projectName;
     // Place the encoding attribute in the second chunk of the streamed read.
     const header =
@@ -524,17 +542,12 @@ test.each([
       header + xml.replace("Projet 東京", rawName),
       encoding,
     );
-    const { report } = await readCheckmarxFindings(
-      path,
-      "https://github.com/example/project",
-      "local",
-    );
-    expect(report?.["projectName"]).toBe(projectName);
+    expect((await read(path)).report?.["projectName"]).toBe(projectName);
   },
 );
 
 test("binds XML declarations to exact characters and byte order", () => {
-  const { sast, plan, fail, ok } = fixture();
+  const { sast, plan, fail, ok } = fixture(collector);
   const declared = (label: string) =>
     '<?xml version="1.0" encoding="' + label + '"?>' + xml;
   plan({ data: declared("ASCII") });

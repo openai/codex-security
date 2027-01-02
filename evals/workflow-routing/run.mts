@@ -7,7 +7,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
-import { Codex } from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
+import { Codex } from "../../sdk/typescript/scripts/eval-sdk.mjs";
 import { resolveCodexCommand } from "../../sdk/typescript/dist/runtime.js";
 import { preflightEval } from "../secret-discovery/harness.mts";
 import {

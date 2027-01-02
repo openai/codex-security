@@ -496,7 +496,7 @@ export async function writeArtifactOutput(
   const stream = output instanceof Writable ? output : undefined;
   let writePending = false;
   const destination = new Writable({
-    write(chunk, _encoding, callback) {
+    write(chunk: Buffer, _encoding, callback) {
       try {
         if (stream) {
           writePending = true;
