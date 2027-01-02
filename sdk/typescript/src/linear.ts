@@ -1,11 +1,19 @@
-import {
-  AuthenticationLinearError,
-  ForbiddenLinearError,
-  LinearClient,
-  RatelimitedLinearError,
-} from "@linear/sdk";
-import type { JsonObject } from "./config.js";
-import { CodexSecurityError, safeErrorMessage } from "./errors.js";
+import { loadLinearSdk } from "./integration-clients.js";
+import { isRecord } from "./record.js";
+import { parseJson } from "./value.js";
+import type { webcrypto } from "node:crypto";
+import type { LinearClient } from "@linear/sdk";
+import { CodexSecurityError, errorMessage } from "./errors.js";
+
+// Linear's DPoP declarations use these global types even for Node-only clients.
+type NodeOnlyWebCrypto<T> = typeof globalThis extends { onmessage: unknown }
+  ? {}
+  : T;
+
+declare global {
+  interface JsonWebKey extends NodeOnlyWebCrypto<webcrypto.JsonWebKey> {}
+  interface CryptoKeyPair extends NodeOnlyWebCrypto<webcrypto.CryptoKeyPair> {}
+}
 
 export type LinearClientFactory<
   Method extends keyof LinearClient = "issue" | "projects",
@@ -24,12 +32,14 @@ export function resolveLinearApiKey(
   );
 }
 
-export function createLinearClient<Method extends keyof LinearClient>(
+export async function createLinearClient<Method extends keyof LinearClient>(
   options: ConstructorParameters<typeof LinearClient>[0],
   factory?: LinearClientFactory<Method>,
-): Pick<LinearClient, Method> {
+): Promise<Pick<LinearClient, Method>> {
   const configuration = { ...options, redirect: "error" as const };
-  return factory ? factory(configuration) : new LinearClient(configuration);
+  if (factory) return factory(configuration);
+  const { LinearClient: Client } = await loadLinearSdk();
+  return new Client(configuration);
 }
 
 export interface ImportedIssue {
@@ -58,7 +68,7 @@ export async function importLinearIssues(options: {
     );
   }
 
-  const client = createLinearClient(
+  const client = await createLinearClient(
     apiKey ? { apiKey } : { accessToken },
     options.linearClient,
   );
@@ -66,13 +76,10 @@ export async function importLinearIssues(options: {
   try {
     const issues: Awaited<ReturnType<LinearClient["issue"]>>[] = [];
     if (options.project !== undefined) {
-      const suppliedFilter = linearIssueFilter(options.filter);
-      const filter = Object.hasOwn(suppliedFilter, "state")
-        ? suppliedFilter
-        : {
-            state: { type: { nin: ["completed", "canceled"] } },
-            ...suppliedFilter,
-          };
+      const filter = {
+        state: { type: { nin: ["completed", "canceled", "duplicate"] } },
+        ...linearIssueFilter(options.filter),
+      };
       const projects = await client.projects({
         filter: { name: { eqIgnoreCase: options.project } },
         first: 2,
@@ -88,7 +95,7 @@ export async function importLinearIssues(options: {
       issues.push(...page.nodes);
       if (issues.length === 0) {
         throw new CodexSecurityError(
-          `No open Linear issues matched project "${options.project}" and its filter.`,
+          `No Linear issues matched project "${options.project}" and its filter.`,
         );
       }
     } else {
@@ -132,35 +139,28 @@ export async function importLinearIssues(options: {
     return imports;
   } catch (error) {
     if (error instanceof CodexSecurityError) throw error;
+    const linear = await loadLinearSdk();
     if (
-      error instanceof AuthenticationLinearError ||
-      error instanceof ForbiddenLinearError
+      error instanceof linear.AuthenticationLinearError ||
+      error instanceof linear.ForbiddenLinearError
     ) {
       throw new CodexSecurityError("Linear authentication failed.");
     }
-    if (error instanceof RatelimitedLinearError) {
+    if (error instanceof linear.RatelimitedLinearError) {
       throw new CodexSecurityError(
         "Linear request was rate limited. Wait and retry.",
       );
     }
-    const message = safeErrorMessage(error);
     throw new CodexSecurityError(
-      `Linear request failed: ${message.includes(credential) ? "[redacted]" : message}`,
+      `Linear request failed: ${errorMessage(error)}`,
     );
   }
 }
 
-function linearIssueFilter(input: string | undefined): JsonObject {
+function linearIssueFilter(input: string | undefined) {
   if (input === undefined) return {};
-  let filter: unknown;
-  try {
-    filter = JSON.parse(input);
-  } catch {
-    filter = null;
-  }
-  if (typeof filter === "object" && filter !== null && !Array.isArray(filter)) {
-    return filter as JsonObject;
-  }
+  const filter = parseJson(() => input);
+  if (isRecord(filter)) return filter;
   throw new CodexSecurityError(
     "--linear-filter must be a JSON Linear issue filter.",
   );
@@ -170,19 +170,20 @@ export function isLinearIssueIdentifier(input: string): boolean {
   return /^[A-Za-z][A-Za-z0-9_-]*-\d+$/u.test(input);
 }
 
-export function linearIssueReference(input: string): {
+function linearIssueReference(input: string): {
   id: string;
   workspace?: string;
 } {
   if (!/^https?:\/\//iu.test(input)) return { id: input };
   const url = new URL(input);
-  const match = /^\/([^/]+)\/issue\/([^/]+)(?:\/|$)/iu.exec(url.pathname);
-  if (
-    url.hostname !== "linear.app" ||
-    match === null ||
-    !isLinearIssueIdentifier(match[2]!)
-  ) {
+  const reference = linearIssuePath(url);
+  if (url.hostname !== "linear.app" || !reference)
     throw new CodexSecurityError("Linear issue URL is invalid.");
-  }
+  return reference;
+}
+
+export function linearIssuePath(url: URL) {
+  const match = /^\/([^/]+)\/issue\/([^/]+)(?:\/|$)/iu.exec(url.pathname);
+  if (!match || !isLinearIssueIdentifier(match[2]!)) return undefined;
   return { id: match[2]!, workspace: match[1]!.toLowerCase() };
 }
