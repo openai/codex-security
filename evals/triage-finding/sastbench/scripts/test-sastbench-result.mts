@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ResultFailureReason } from "promptfoo";
-import { parseCaseOutcome } from "./sastbench-result.mts";
+import { extractTriageResult, parseCaseOutcome } from "./sastbench-result.mts";
 import { afterEach } from "../assertions/sastbench-metrics.mts";
 import triageIo from "../../assertions/triage-io.mts";
 import grade from "../assertions/sastbench-verdict.mts";
@@ -26,6 +26,17 @@ const needsReview = {
   fix_finding_handoff: null,
 };
 
+const dismissed = {
+  ...needsReview,
+  verdict: "not_actionable",
+  exploitability_stack_rank: {
+    ...needsReview.exploitability_stack_rank,
+    rank_queue: null,
+    rank: null,
+    drivers: [],
+  },
+};
+
 test("the boundary assessment accepts explicit unknowns for unresolved cases", () => {
   const output = answer({
     ...needsReview,
@@ -43,17 +54,74 @@ test("SastBench accepts plain JSON or complete line-delimited blocks after malfo
   for (const output of [
     json,
     fenced.replaceAll("\n", "\r\n"),
+    fenced.replaceAll("```", "````"),
+    JSON.stringify(Array(32_000).fill({})) + "\n" + fenced,
+    '{"schema_version":"other","nested":\n'.repeat(4000) +
+      "{}" +
+      "\n}".repeat(4000) +
+      "\n" +
+      fenced,
+    '{"schema_version":"triage-finding/v0","example":{bad}}\n' + fenced,
+    "Example: " + json + "\n" + fenced,
+    "```sample```\n" + fenced,
+    fenced + "\n" + json + " (example)",
     "```typescript\n{}\n```\n" + fenced.replace("```json", "```"),
     truncated + "\n```\n" + fenced,
   ])
     assert.equal(verdict(output), "confirmed");
   for (const output of [
     "Summary: " + json,
+    fenced.replace("```json", "````json"),
     "```json " + json + "```",
     "```json\ninvalid\n```\n" + json,
     "```json\ntruncated output\n".repeat(16_000),
   ])
     assert.throws(() => verdict(output), /parseable triage-finding/);
+});
+
+test("only SastBench accepts a longer closing fence", () => {
+  const output = fenced + "`";
+  assert.equal(verdict(output), "confirmed");
+  assert.throws(() => extractTriageResult(output), /parseable triage-finding/);
+});
+
+test("multiple verdict blocks earn no decision, even if identical", () => {
+  const dismissal = answer(dismissed);
+  const closed = fenced.replace(json, dismissal);
+  const multiline = JSON.stringify(JSON.parse(dismissal), null, 2);
+  assert.equal(verdict(closed), "not_actionable");
+  assert.deepEqual(
+    extractTriageResult(fenced + "\n" + closed),
+    JSON.parse(json),
+  );
+  for (const output of [
+    fenced + "\n" + fenced,
+    "```sample```\n" + closed + "\n" + fenced,
+    fenced + "\n" + closed,
+    closed + "\n" + fenced,
+    fenced + "\n" + closed + "`",
+    closed + "`\n" + fenced,
+    closed + "\n" + fenced + "`",
+    fenced + "`\n" + closed,
+    ...["The template starts with {.", 'The template starts with ".'].flatMap(
+      (prose) => [
+        prose + "\n" + dismissal + "\n" + fenced,
+        fenced + "\n" + prose + "\n" + dismissal,
+      ],
+    ),
+    dismissal + "\n" + fenced,
+    fenced + "\n" + dismissal,
+    fenced + "\r" + dismissal + "\rSummary",
+    "Summary\r" + dismissal + "\r" + fenced,
+    fenced + "\n" + dismissal.replace("schema_version", "schema\\u005fversion"),
+    json + "\n" + closed,
+    closed + "\n" + json,
+    fenced + "\n" + answer({ ...dismissed, evidence: ["line\u2028```sample"] }),
+    fenced + "\n" + multiline,
+    multiline + "\n" + fenced,
+    fenced + "\nSummary\n" + multiline,
+  ])
+    assertInvalid(output, /multiple result blocks/);
 });
 
 test("a benchmark row requires exactly one matching scanner finding and a supported verdict", () => {
@@ -102,6 +170,7 @@ function assertInvalid(output: string, reason: RegExp, positive = true) {
     result: { vars, response: { output } },
   }).result;
   assert.equal(metadata.sastbench.status, "invalid_output");
+  assert.equal(namedScores.strict_tp, 0);
   assert.equal(namedScores.strict_fn, positive ? 2.5 : 0);
   assert.equal(namedScores.strict_fp, positive ? 0 : 2.5);
   assert.equal(namedScores.decided_cases, 0);
@@ -111,17 +180,7 @@ function assertInvalid(output: string, reason: RegExp, positive = true) {
 }
 
 test("a verdict with a conflicting fix handoff gets no decision or abstention credit", () => {
-  const closed = {
-    ...needsReview,
-    verdict: "not_actionable",
-    exploitability_stack_rank: {
-      ...needsReview.exploitability_stack_rank,
-      rank_queue: null,
-      rank: null,
-      drivers: [],
-    },
-  };
-  for (const valid of [finding, needsReview, closed]) {
+  for (const valid of [finding, needsReview, dismissed]) {
     assert.equal(verdict(answer(valid)), valid.verdict);
     const conflicting =
       valid.verdict === "confirmed" ? null : finding.fix_finding_handoff;
