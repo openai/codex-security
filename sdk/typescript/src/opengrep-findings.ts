@@ -5,7 +5,11 @@ import {
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import { canonicalJson, isRecord } from "./record.js";
-import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
+import {
+  scannerSourcePositions,
+  type ExternalFinding,
+  type ExternalFindings,
+} from "./external-findings.js";
 import {
   messageText,
   parseNativeJsonResult,
@@ -18,7 +22,6 @@ import {
   scannerJsonReader,
   record,
   requiredText,
-  scannerSourcePositions,
   stableId,
 } from "./scanner-import.js";
 

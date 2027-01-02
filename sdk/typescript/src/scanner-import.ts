@@ -11,7 +11,11 @@ import {
   validateExternalEvidence,
   type ExternalImportTarget,
 } from "./external-import-contract.js";
-import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
+import {
+  scannerSourcePositions,
+  type ExternalFinding,
+  type ExternalFindings,
+} from "./external-findings.js";
 import { REPORTABLE_SEVERITIES, SCAN_SEVERITIES } from "./scan-settings.js";
 import { asRecord, isRecord } from "./record.js";
 import { abortable } from "./targets.js";
@@ -766,7 +770,7 @@ export function exclusionReason(error: unknown): string {
 /** Append one finding or report its exclusion at every original position. */
 export function appendFinding(
   result: ExternalFindings,
-  positions: number | readonly number[],
+  positions: readonly number[],
   id: string,
   project: () => ExternalFinding["evidence"],
 ) {
@@ -774,18 +778,10 @@ export function appendFinding(
     result.findings.push({ source_finding_id: id, evidence: project() });
   } catch (error) {
     const reason = exclusionReason(error);
-    for (const position of typeof positions === "number"
-      ? [positions]
-      : positions)
+    for (const position of positions)
       result.excluded.push({ position, source_finding_id: id, reason });
   }
 }
-
-// A reader can group nonadjacent input rows into one finding.
-export const scannerSourcePositions = new WeakMap<
-  readonly unknown[],
-  ReadonlyMap<string, readonly number[]>
->();
 
 type RecordOptions<T> = Pick<ExternalFindings, "report"> & {
   sameOccurrence?: (first: T, other: T) => boolean;

@@ -4,7 +4,7 @@ import {
   prepareCrowdStrikeCloudReport,
   type StoredFindingVersion,
 } from "./external-findings-local.js";
-import { readScannerJson, scannerSourcePositions } from "./scanner-import.js";
+import { readScannerJson } from "./scanner-import.js";
 import { z } from "zod";
 import { hash, randomUUID } from "node:crypto";
 import {
@@ -15,7 +15,6 @@ export { writeAtomicJson } from "./publication-state.js";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { nullIfMissingFile } from "./targets.js";
-import { isProxy } from "node:util/types";
 import {
   continuumRowErrors,
   privateImportClient,
@@ -120,6 +119,7 @@ import {
 import {
   NoPublishableFindingsError,
   reportForJson,
+  scannerSourcePositions,
   snapshotSourceRepositories,
   type ExternalSourceRepository,
   snapshotImportOptions,
@@ -431,7 +431,6 @@ function repositoryFindings(
 function repositorySelection(
   report: ExternalFindings,
   severities: readonly string[] | undefined,
-  sourcePositions: PublicationSelection["sourcePositions"],
   localSourceIds?: ReadonlyMap<string, string>,
 ): ExternalFindings {
   const findings = repositoryFindings(report, severities);
@@ -445,6 +444,7 @@ function repositorySelection(
       reason: `The repository publisher does not accept severity ${JSON.stringify(severity)}. A local import or an available private inbox can retain this finding.`,
     });
   }
+  const sourcePositions = scannerSourcePositions.get(report.findings);
   // Serialized OpenGrep selections retain every trace but lose the reader's
   // position map. All these traces have unknown severity, so the remaining
   // source rows are provably excluded even when their individual IDs are lost.
@@ -609,7 +609,8 @@ function acknowledgedReceipts(
   );
 }
 
-type ResolvedPublicationInput = PublicationSelection & {
+type ResolvedPublicationInput = {
+  current: ExternalFindings;
   recheckFileRepository?: (
     approvedUrl: string,
     platform?: "other",
@@ -908,17 +909,6 @@ function hostedRepositoryMatcher(
   return { github: platform === "github", matches };
 }
 
-interface PublicationSelection {
-  current: ExternalFindings;
-  sourcePositions?: ReadonlyMap<string, readonly number[]>;
-}
-
-function ownData(value: unknown, key: string): unknown {
-  return isRecord(value) && !isProxy(value)
-    ? Object.getOwnPropertyDescriptor(value, key)?.value
-    : undefined;
-}
-
 function publicationIdentity(
   parsed: ExternalFindings,
   provider?: NormalizedExternalPublicationOptions["provider"],
@@ -954,7 +944,7 @@ function validatePublicationFindings(parsed: ExternalFindings) {
 function normalizedPublicationInput(
   input: ExternalFindings & Partial<SnykIssuesFindings>,
   provider: NormalizedExternalPublicationOptions["provider"],
-): PublicationSelection {
+): ResolvedPublicationInput {
   const current = snapshotNormalizedFindings(
     input,
     undefined,
@@ -983,13 +973,7 @@ function normalizedPublicationInput(
   validatePublicationFindings(current);
   validateSourceRecords(current, "reader");
   checkFindingProvider(current, provider);
-  const findings = ownData(input, "findings");
-  return {
-    current,
-    sourcePositions: Array.isArray(findings)
-      ? scannerSourcePositions.get(findings)
-      : undefined,
-  };
+  return { current };
 }
 
 // A normalized hosted input can omit native fields that the authenticated
@@ -1174,8 +1158,7 @@ async function preparePublicationInput(
     ? (url: string) => cloudSourceKey(url, "github")
     : cloudRepositoryUrlKey;
   const state = externalPublicationStateDirectory(environment);
-  function checkSelection(input: PublicationSelection) {
-    const parsed = input.current;
+  function checkSelection({ current: parsed }: ResolvedPublicationInput) {
     checkTrivyReportProvider(provider, parsed.report);
     for (const finding of parsed.findings)
       checkRetainedTrivyProvider(provider, finding);
@@ -2098,7 +2081,6 @@ async function preparePublicationInput(
     const direct = repositorySelection(
       parsed,
       severities,
-      resolved.sourcePositions,
       crowdstrike?.localSourceIds,
     );
     const ready = direct.findings.length;

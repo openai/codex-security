@@ -58,6 +58,12 @@ export interface ExternalFindings {
   excluded: z.infer<typeof excludedRecord>[];
 }
 
+// A reader can group nonadjacent input rows into one finding.
+export const scannerSourcePositions = new WeakMap<
+  readonly unknown[],
+  ReadonlyMap<string, readonly number[]>
+>();
+
 /** Reader totals retained by both local import and Cloud publication results. */
 export interface ExternalImportSummary extends Pick<
   ExternalFindings,
@@ -280,9 +286,15 @@ export function snapshotNormalizedFindings(
         root = value;
         return value;
       }
+      const positions =
+        field === "findings" && Array.isArray(value)
+          ? scannerSourcePositions.get(value)
+          : undefined;
       const json = captureField(field, value);
       if (json === undefined) return undefined;
-      fields.set(field, JSON.parse(json));
+      const copy = JSON.parse(json);
+      fields.set(field, copy);
+      if (positions) scannerSourcePositions.set(copy, positions);
       return null;
     },
   );

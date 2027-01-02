@@ -380,9 +380,9 @@ test("findings shared by .NET target frameworks are imported once", () => {
     packageManager: "nuget",
     displayTargetFile: "obj/project.assets.json",
   };
-  const [shared] = project.vulnerabilities;
-  const specific = { ...shared!, id: "SNYK-EXAMPLE-2" };
-  const license = { ...shared!, id: "snyk:lic:nuget:example", type: "license" };
+  const shared = project.vulnerabilities[0]!;
+  const specific = { ...shared, id: "SNYK-EXAMPLE-2" };
+  const license = { ...shared, id: "snyk:lic:nuget:example", type: "license" };
   const other = { ...license, id: "snyk:lic:nuget:other" };
   const scan = (dependencyCount: number, ...vulnerabilities: object[]) => ({
     ...project,
@@ -390,13 +390,12 @@ test("findings shared by .NET target frameworks are imported once", () => {
     vulnerabilities,
   });
   const result = normalizeSnykJson([
-    scan(1, shared!, license, other),
-    scan(2, license, specific, shared!),
+    scan(1, shared, license, other),
+    scan(2, license, specific, shared),
   ]);
   expect(result.read).toBe(6);
-  expect(ids(result)).toEqual(
-    ids(normalizeSnykJson(scan(1, shared!, specific))),
-  );
+  const single = normalizeSnykJson(scan(1, shared, specific));
+  expect(ids(result)).toEqual(ids(single));
   expect(result.findings.map((f) => f.evidence.source_data)).toMatchObject([
     { project: { dependencyCount: 1 } },
     { project: { dependencyCount: 2 } },
@@ -409,29 +408,20 @@ test("findings shared by .NET target frameworks are imported once", () => {
     })),
   );
 
-  const changed = scan(2, { ...shared!, fixedIn: ["2.0.0"] });
-  for (const last of [changed, { ...project, path: "/work/another" }]) {
-    const conflict = normalizeSnykJson([project, project, last]);
-    expect(conflict.findings).toEqual([]);
-    expect(conflict.excluded.map(({ position }) => position)).toEqual([
-      1, 2, 3,
-    ]);
+  function expectConflict(input: unknown, positions: number[]) {
+    const { findings, excluded } = normalizeSnykJson(input);
+    expect(findings).toEqual([]);
+    expect(excluded.map((item) => item.position)).toEqual(positions);
   }
-});
+  const changed = scan(2, { ...shared, fixedIn: ["2.0.0"] });
+  for (const last of [changed, { ...project, path: "/work/another" }])
+    expectConflict([project, project, last], [1, 2, 3]);
 
-test("a nonfinite number cannot match null in a repeated Snyk record", () => {
-  const project = snykJson();
-  const row = project.vulnerabilities[0]!;
-  const unscored = { ...row, score: null };
-  const overflow = { ...row, score: JSON.parse("1e400") };
-  for (const vulnerabilities of [
-    [unscored, overflow],
-    [overflow, unscored],
-  ]) {
-    const result = normalizeSnykJson({ ...project, vulnerabilities });
-    expect(result.findings).toEqual([]);
-    expect(result.excluded.map((item) => item.position)).toEqual([1, 2]);
-  }
+  // JSON serialization would turn the overflowing number into null.
+  const unscored = { ...shared, score: null };
+  const overflow = { ...shared, score: JSON.parse("1e400") };
+  expectConflict(scan(1, unscored, overflow), [1, 2]);
+  expectConflict(scan(1, overflow, unscored), [1, 2]);
 });
 
 test("native SCA JSON excludes license records and preserves the clean empty-result distinction", () => {

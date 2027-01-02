@@ -6167,18 +6167,25 @@ test("repository severity exclusions identify every original OpenGrep trace", as
 
 test("repository severity exclusions identify every copy of a Snyk record", async () => {
   const project = { ...snykJson(), packageManager: "nuget" };
-  const [high] = project.vulnerabilities;
-  const low = { ...high!, id: "SNYK-EXAMPLE-2", severity: "low" };
-  const f = await fixture([
+  const high = project.vulnerabilities[0]!;
+  const low = { ...high, id: "SNYK-EXAMPLE-2", severity: "low" };
+  const input = [
     { ...project, vulnerabilities: [low, high] },
     { ...project, vulnerabilities: [high, low] },
-  ]);
+  ];
+  const f = await hostedFixture("snyk", input);
   f.state.catalogHeaders["Codex-Security-Repository-Import-Severities"] =
     "high";
-  const { preview } = await f.prepareFile({ ...options, provider: "snyk" });
-  expect(preview.read).toBe(4);
-  expect(preview.findings.map((f) => f.evidence.severity)).toEqual(["high"]);
-  expect(preview.excluded.map(({ position }) => position)).toEqual([1, 4]);
+  const reversed = normalizeSnykJson(input.toReversed());
+  const reader = { ...normalizeSnykJson(input), toJSON: () => reversed };
+  for (const [{ preview }, rows] of [
+    [await f.prepareFile(), [1, 4]],
+    [await f.prepareNormalized(reader), [2, 3]],
+  ] as const) {
+    expect(preview.read).toBe(4);
+    expect(preview.findings.map((f) => f.evidence.severity)).toEqual(["high"]);
+    expect(preview.excluded.map(({ position }) => position)).toEqual([...rows]);
+  }
 });
 
 test("empty OpenGrep Cloud imports retain scanner diagnostics without uploading", async () => {
