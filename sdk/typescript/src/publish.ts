@@ -255,15 +255,13 @@ export async function publishScanInternal(
 ): Promise<PublishScanResult> {
   const options = linearSelection(selection);
   return recordPublication("linear", options, async (telemetry) => {
-    options.signal?.throwIfAborted();
-    const environment = dependencies.environment ?? process.env;
-    const linearApiKey = publicationApiKey(options, environment);
-    const prepared = await (dependencies.prepare ?? prepareScanPublication)(
-      scanDirectory,
-      { ...options, environment },
-    );
-    telemetry.counts.selected = prepared.issues.length;
-    options.signal?.throwIfAborted();
+    const { prepared, environment, linearApiKey } =
+      await prepareLinearPublication(
+        scanDirectory,
+        options,
+        dependencies,
+        telemetry,
+      );
     const publish = () =>
       publishScanAttempt(
         prepared,
@@ -301,13 +299,11 @@ async function publishScanAttempt(
   telemetry: PublicationTelemetryRecorder,
 ): Promise<PublishScanResult> {
   const { environment, linearApiKey } = options;
-  const pending = await linearAcknowledgments(preparedScan, environment);
-  const { inspectHistory } = linearHistory(
+  const { pending, inspectHistory } = await linearHistory(
     preparedScan,
     environment,
     options,
     dependencies,
-    pending,
   );
   let prepared = preparedScan;
   const result: PublishScanResult = {
@@ -695,21 +691,13 @@ export async function checkScanPublicationInternal(
   dependencies: CheckScanPublicationDependencies = {},
 ): Promise<CheckScanPublicationResult> {
   const options = linearSelection(selection);
-  options.signal?.throwIfAborted();
-  const environment = dependencies.environment ?? process.env;
-  const linearApiKey = publicationApiKey(options, environment);
-  const prepared = await (dependencies.prepare ?? prepareScanPublication)(
-    scanDirectory,
-    { ...options, environment },
-  );
-  options.signal?.throwIfAborted();
-  const pending = await linearAcknowledgments(prepared, environment);
-  const { inspectHistory } = linearHistory(
+  const { prepared, environment, linearApiKey } =
+    await prepareLinearPublication(scanDirectory, options, dependencies);
+  const { inspectHistory } = await linearHistory(
     prepared,
     environment,
     options,
     dependencies,
-    pending,
   );
   const recorded = await inspectHistory();
   options.signal?.throwIfAborted();
@@ -823,10 +811,14 @@ async function assigneeCanAccessTeam(
   return members.nodes.some(({ id }) => id === assignee.id);
 }
 
-function publicationApiKey(
+async function prepareLinearPublication(
+  scanDirectory: string,
   options: CheckScanPublicationOptions,
-  environment: NodeJS.ProcessEnv,
-): string | undefined {
+  dependencies: LinearPreparationDependencies,
+  telemetry?: PublicationTelemetryRecorder,
+) {
+  options.signal?.throwIfAborted();
+  const environment = { ...(dependencies.environment ?? process.env) };
   if (options.destination !== "linear") {
     throw new ConfigurationError("The publication destination must be linear.");
   }
@@ -844,17 +836,24 @@ function publicationApiKey(
       "A Linear API key is required to select a publication assignee.",
     );
   }
-  return linearApiKey;
+  const prepared = await (dependencies.prepare ?? prepareScanPublication)(
+    scanDirectory,
+    { ...options, environment },
+  );
+  if (telemetry) telemetry.counts.selected = prepared.issues.length;
+  options.signal?.throwIfAborted();
+  return { prepared, environment, linearApiKey };
 }
 
-function linearHistory(
+// Retrying publishers read acknowledgments and history under the same lock.
+async function linearHistory(
   preparedScan: PreparedScanPublication,
   environment: NodeJS.ProcessEnv,
   options: CheckScanPublicationOptions,
   dependencies: LinearPreparationDependencies,
-  pending: Map<string, LinearAcknowledgment>,
 ) {
-  return { inspectHistory };
+  const pending = await linearAcknowledgments(preparedScan, environment);
+  return { pending, inspectHistory };
 
   // Ordinary previews do not require a scan-history database.
   async function inspectHistory(handoffKeys?: Set<string>) {

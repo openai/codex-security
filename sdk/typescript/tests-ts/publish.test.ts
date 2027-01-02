@@ -525,6 +525,31 @@ async function publicationEventsFile(handoffFile: string): Promise<string> {
 }
 
 describe("skip-recorded publication", () => {
+  test("a progress callback cannot redirect Linear history outside the locked store", async () => {
+    let recordedIn: string | undefined;
+    const injected = dependencies(preparedPublication(), {
+      inspectPublicationStore: async () => [],
+      recordPublishedIssues: async (_scan, issues, environment) => {
+        recordedIn = environment["CODEX_SECURITY_STATE_DIR"];
+        return [...issues];
+      },
+    });
+    const environment = injected.environment!;
+    const selected = environment["CODEX_SECURITY_STATE_DIR"]!;
+    await publishScanInternal(
+      "scan",
+      {
+        ...OPTIONS,
+        skipExisting: true,
+        onProgress() {
+          environment["CODEX_SECURITY_STATE_DIR"] = join(selected, "other");
+        },
+      },
+      injected,
+    );
+    expect(recordedIn).toBe(selected);
+  });
+
   test("forwards cancellation into read-only history inspection", async () => {
     const publication = preparedPublication();
     const controller = new AbortController();
