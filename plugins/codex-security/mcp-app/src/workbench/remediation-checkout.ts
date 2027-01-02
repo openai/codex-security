@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { resolvedPathText } from "../helpers/helper-files";
+import { parseJson } from "../helpers/json";
+import { isStringList } from "../record";
 import { checkoutFailure, savedVolume } from "./scan-target";
 import {
   openScanReadRoot,
@@ -27,6 +29,14 @@ const changed =
   "Repository HEAD changed. Regenerate the remediation patch against the current checkout.";
 const patchError = "Patch path must identify a scan-local regular file.";
 const patchMismatch = "Patch digest does not match the scan-local patch file.";
+
+export function storedReplayPaths(saved: string | null) {
+  if (saved === null) return [];
+  const paths = parseJson(saved);
+  if (!isStringList(paths))
+    throw new Error("Invalid saved remediation replay paths.");
+  return paths;
+}
 
 export function readScan(database: DatabaseSync, scanId: string) {
   const query = database.prepare(`
@@ -140,12 +150,12 @@ export function prepareCheckoutSnapshot(
     let reviewed: string | undefined;
     if (
       git &&
-      validation?.replayPaths &&
+      validation?.replayPaths != null &&
       (scope?.checkout ||
         checkoutGit(git, scan.path, ["rev-parse", "--show-toplevel"]).status ===
           0)
     ) {
-      const paths: string[] = JSON.parse(validation.replayPaths);
+      const paths = storedReplayPaths(validation.replayPaths);
       const visible = gitSelection(git, scan.path);
       const retained = paths.filter(
         (name) => !visible.names.has(name.replace(/\/$/u, "")),

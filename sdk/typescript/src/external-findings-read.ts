@@ -21,6 +21,11 @@ import {
   tenzaiReportFormat,
   tenzaiSourceRepository,
 } from "./tenzai-findings.js";
+import {
+  readApiiroFindings,
+  apiiroReportFormat,
+  apiiroSourceRepository,
+} from "./apiiro-findings.js";
 import type { ExternalImportTarget } from "./external-import-contract.js";
 import { dependabotRepository } from "./github-dependabot-findings.js";
 import {
@@ -48,7 +53,8 @@ import { normalizeContinuumFindings } from "./continuum-findings.js";
 import { readCheckmarxFindings } from "./checkmarx-findings.js";
 import { normalizeInspectorFindings } from "./inspector-findings.js";
 import { asRecord, isRecord } from "./record.js";
-import { readWizSelection, wizFindingRepository } from "./wiz-findings.js";
+import { readWizSelection } from "./wiz-findings.js";
+import { wizFindingRepository } from "./wiz-repository.js";
 import { normalizeArmorCodeFindings } from "./armorcode-findings.js";
 
 export interface LocalReaderContext {
@@ -73,6 +79,12 @@ export const LOCAL_ONLY_PROVIDERS = {
     format: tenzaiReportFormat,
     read: (path: string, url = "") => readTenzaiFindings(path, url),
     checkout: tenzaiSourceRepository,
+  },
+  apiiro: {
+    name: "Apiiro",
+    format: apiiroReportFormat,
+    read: (path: string, url = "") => readApiiroFindings(path, url),
+    checkout: apiiroSourceRepository,
   },
 } as const;
 type LocalOnlyProvider = keyof typeof LOCAL_ONLY_PROVIDERS;
@@ -103,6 +115,7 @@ export const EXTERNAL_FINDINGS_PROVIDERS = {
   tenable: "tenable",
   crowdstrike: "crowdstrike",
   tenzai: "tenzai",
+  apiiro: "apiiro",
   modelscan: "modelscan",
 } as const satisfies Record<string, LocalFindingProvider>;
 
@@ -284,16 +297,7 @@ export async function readExternalFindings(
   }
   if (provider === "github")
     return { findings: await readGitHubFindings(path, target) };
-  if (provider === "wiz") {
-    const wiz = await readWizSelection(path, target);
-    const sourceRepositories = wiz.findings.findings.flatMap((finding) =>
-      localFindingRepositories("wiz", finding),
-    );
-    return {
-      findings: wiz.findings,
-      sourceRepositories: [...wiz.sourceRepositories, ...sourceRepositories],
-    };
-  }
+  if (provider === "wiz") return readWizSelection(path, target);
   const input = await readScannerJson(path);
   if (provider === "snyk") {
     const findings = await normalizeSnykFile(input, target, references);

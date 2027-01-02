@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -232,6 +233,93 @@ test("rejects parent substitution, permission changes and racing writers", async
   expect(readdirSync(reports)).toEqual(["selection.json"]);
   expect(readFileSync(output, "utf8")).toBe("keep");
 });
+
+for (const failure of [false, true]) {
+  test.skipIf(process.platform === "win32")(
+    failure
+      ? "keeps Tenable linking and failed export cleanup in the selected directory"
+      : "keeps Tenable staging in the selected directory during an ancestor swap",
+    () => {
+      const dir = temporary.create("tenable-");
+      const reports = join(dir, "selected", "reports");
+      const outside = join(dir, "other", "reports");
+      for (const path of [reports, outside])
+        mkdirSync(path, { recursive: true, mode: 0o700 });
+      const output = join(reports, "selection.json");
+      const operations = failure ? ["linkSync", "unlinkSync"] : ["openSync"];
+      // Intercept the real filesystem call in whichever Node process writes.
+      const preload = `
+        import fs from "node:fs";
+        import { syncBuiltinESMExports } from "node:module";
+        import { basename } from "node:path";
+        if (process.platform === "linux")
+          Object.defineProperty(process, "platform", { value: "darwin" });
+        const root = ${JSON.stringify(dir)};
+        const selected = root + "/selected";
+        for (const operation of ${JSON.stringify(operations)}) {
+          const original = fs[operation];
+          fs[operation] = (path, ...args) => {
+            if (typeof path !== "string" || !basename(path).startsWith(".tenable-"))
+              return original(path, ...args);
+            fs.appendFileSync(root + "/calls", operation + "\\n");
+            fs.renameSync(selected, root + "/moved");
+            fs.symlinkSync(root + "/other", selected);
+            try {
+              return original(path, ...args);
+            } finally {
+              fs.unlinkSync(selected);
+              fs.renameSync(root + "/moved", selected);
+            }
+          };
+        }
+        syncBuiltinESMExports();
+      `;
+      const selection = new URL(
+        "../../../examples/tenable-one/selection.mts",
+        import.meta.url,
+      );
+      execFileSync(
+        "node",
+        [
+          "--input-type=module",
+          "-e",
+          `
+        import assert from "node:assert/strict";
+        import { writeFileSync } from "node:fs";
+        import { saveSelection } from ${JSON.stringify(selection.href)};
+        const cwd = process.cwd();
+        const output = ${JSON.stringify(output)};
+        const saved = saveSelection(output, ${JSON.stringify(repositoryUrl)}, async () => {
+          if (${failure}) writeFileSync(output, "keep");
+          return { asset: {}, findings: [{ name: "sample" }] };
+        });
+        if (${failure}) await assert.rejects(saved, /EEXIST/);
+        else assert.equal(await saved, 1);
+        assert.equal(process.cwd(), cwd);
+      `,
+        ],
+        {
+          env: {
+            ...process.env,
+            NODE_OPTIONS:
+              "--import=data:text/javascript," + encodeURIComponent(preload),
+          },
+        },
+      );
+      expect(readdirSync(outside)).toEqual([]);
+      expect(
+        readFileSync(join(dir, "calls"), "utf8").trim().split("\n"),
+      ).toEqual(operations);
+      expect(readdirSync(reports)).toEqual(["selection.json"]);
+      const contents = readFileSync(output, "utf8");
+      if (failure) expect(contents).toBe("keep");
+      else {
+        expect(JSON.parse(contents).findings).toEqual([{ name: "sample" }]);
+        expect(statSync(output).mode & 0o777).toBe(0o600);
+      }
+    },
+  );
+}
 
 test("names the timed-out export and stops after 60 polls", async () => {
   const output = join(temporary.create("tenable-"), "selection.json");

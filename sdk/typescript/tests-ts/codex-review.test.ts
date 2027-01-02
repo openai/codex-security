@@ -1,8 +1,10 @@
+import { windowsCredentialDenials } from "./support/windows-acl.js";
+import { shouldScheduleNativeSandboxTests } from "./support/native-sandbox.js";
 import { expect, mock, test, afterEach } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { existsSync, readFileSync, symlinkSync } from "node:fs";
+import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join, relative, win32 } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { fileURLToPath } from "node:url";
@@ -17,15 +19,26 @@ import type {
   DeduplicationDiagnosticObserver,
 } from "../src/deduplication/diagnostics.js";
 import { isReviewRefusal } from "../src/deduplication/refusal.js";
+import { deduplicateScanDirectoryInternal } from "../src/deduplication/scan.js";
 import { waitForRetry } from "../src/deduplication/retry.js";
 import { FindingWorkflow } from "../src/finding-workflow.js";
-import { resolveCodexCommand } from "../src/runtime.js";
+import { privateLaunchRoot } from "../src/launch-profile-files.js";
+import {
+  canonicalConfigPath,
+  codexExecutableReadPaths,
+  resolveCodexCommand,
+} from "../src/runtime.js";
 import { environmentEntry } from "../src/scan-comparison.js";
 import { VERSION } from "../src/version.js";
 import { parseJsonLines } from "./support/json.js";
+import {
+  loopbackCodexEnvironment,
+  loopbackModel,
+  responseStream,
+} from "./support/loopback-model.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 import { runTestInSubprocess } from "./support/test-subprocess.js";
-import { storedReviews } from "./support/workflow-fixture.js";
+import { storedReviews, workflowFixture } from "./support/workflow-fixture.js";
 import { legacyFindings } from "./plugin-root.js";
 
 const fixture = fileURLToPath(
@@ -205,7 +218,7 @@ function thread(messages: Message[]) {
   return messages.find((m) => m.method === "thread/start")?.params;
 }
 function login(messages: Message[]) {
-  return messages.find((m) => m.method === "account/login/start")?.params;
+  return messages.find((m) => m.method === "account/login/start");
 }
 const literalDeny = { ".": "deny" };
 const policyReason = "The model refused the deduplication review.";
@@ -680,29 +693,64 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
   expect(session.cwd).not.toBe(server.root);
   expect(existsSync(session.cwd)).toBe(false);
   expect(session.args).toContain('cli_auth_credentials_store="ephemeral"');
-  expect(session.args.join(" ")).not.toContain(apiKey);
   expect(session.env["CODEX_SECURITY_EMBEDDINGS_API_KEY"]).toBeUndefined();
   expect(configArg(session.args, "windows")).toEqual({
     sandbox: "elevated",
   });
   expect(configArg(session.args, "permissions.codex_security_review")).toEqual({
-    extends: ":read-only",
+    network: { enabled: false },
     filesystem: {
+      ...(process.platform === "win32"
+        ? { ":root": "read", [server.root]: { ".": "read" } }
+        : {
+            ":minimal": "read",
+            ":workspace_roots": "read",
+            ...Object.fromEntries(
+              (await codexExecutableReadPaths(command)).map((path) => [
+                path,
+                { ".": "read" },
+              ]),
+            ),
+          }),
       [server.home]: literalDeny,
       [server.gh]: literalDeny,
-      [session.cwd]: literalDeny,
-      [join(homedir(), ".ssh")]: literalDeny,
+      [await canonicalConfigPath(session.cwd)]: literalDeny,
+      [await canonicalConfigPath(join(homedir(), ".ssh"))]: literalDeny,
       [join(server.root, "state", "codex-home")]: literalDeny,
-      [join(server.root, "state", "workbench.sqlite3")]: literalDeny,
-      [join(server.root, "state", "workbench.sqlite3-wal")]: literalDeny,
-      [join(server.root, "state", "workbench.sqlite3-shm")]: literalDeny,
+      ...(process.platform === "win32"
+        ? {
+            ...windowsCredentialDenials(),
+            [join(server.home, "config.toml")]: literalDeny,
+            [join(
+              (await canonicalConfigPath(tmpdir())).replace(
+                /[*?[\]{}]/gu,
+                "[$&]",
+              ),
+              "**",
+              "{auth.json,config.toml,*.config.toml,*.config.json}",
+            )]: "deny",
+            [join(
+              server.root,
+              "state",
+              "{workbench.sqlite3,workbench.sqlite3-wal,workbench.sqlite3-shm}",
+            )]: "deny",
+          }
+        : {
+            [join(server.root, "state", "workbench.sqlite3")]: literalDeny,
+            [join(server.root, "state", "workbench.sqlite3-wal")]: literalDeny,
+            [join(server.root, "state", "workbench.sqlite3-shm")]: literalDeny,
+          }),
+      [await canonicalConfigPath(privateLaunchRoot())]: literalDeny,
     },
   });
   const messages = session.messages();
   expect(messages.find((m) => m.method === "initialize")?.params).toMatchObject(
     { capabilities: { experimentalApi: true } },
   );
-  expect(login(messages)).toEqual({ type: "apiKey", apiKey });
+  const auth = login(messages);
+  expect(auth?.params).toEqual({ type: "apiKey", apiKey });
+  const otherRequests = messages.filter((m) => m !== auth);
+  expect(JSON.stringify([session.args, otherRequests])).not.toContain(apiKey);
   expect(thread(messages)).toMatchObject({
     cwd: server.root,
     ephemeral: true,
@@ -710,6 +758,16 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
     permissions: "codex_security_review",
     config: {
       mcp_servers: { synthetic: { enabled: false } },
+      shell_environment_policy: {
+        inherit: "core",
+        ignore_default_excludes: false,
+        exclude: expect.arrayContaining([
+          "CODEX_HOME",
+          "*KEY*",
+          "*SECRET*",
+          "*TOKEN*",
+        ]),
+      },
       features: {
         code_mode: { direct_only_tool_namespaces: ["review_validator"] },
       },
@@ -735,6 +793,175 @@ test("starts an isolated read-only review with ephemeral credentials", async () 
     ],
   });
 });
+
+test.each(["override", "xdg", "platform"] as const)(
+  "denies the active GitHub CLI directory (%s)",
+  async (location) => {
+    const server = await reviewServer();
+    const xdg = join(server.root, "config[1]");
+    const appData = join(server.root, "AppData", "Roaming");
+    Object.assign(server.env, {
+      HOME: server.root,
+      USERPROFILE: server.root,
+      APPDATA: appData,
+      XDG_CONFIG_HOME: location === "platform" ? "" : xdg,
+    });
+    if (location !== "override") delete server.env["GH_CONFIG_DIR"];
+    const active = {
+      override: server.gh,
+      xdg: join(xdg, "gh"),
+      platform:
+        process.platform === "win32"
+          ? join(appData, "GitHub CLI")
+          : join(server.root, ".config", "gh"),
+    }[location];
+    await mkdir(active, { recursive: true });
+    await writeFile(
+      join(active, "hosts.yml"),
+      "github.com:\n  oauth_token: synthetic\n",
+    );
+    expect(await server.run()).toEqual(distinct);
+    const session = server.sessions[0]!;
+    expect(thread(session.messages())?.["permissions"]).toBe(
+      "codex_security_review",
+    );
+    const policy = configArg(session.args, "permissions.codex_security_review");
+    const paths = [active, join(server.root, ".ssh")];
+    if (location !== "override")
+      paths.push(await canonicalConfigPath(join(homedir(), ".config", "gh")));
+    for (const path of paths)
+      expect(policy).toMatchObject({ filesystem: { [path]: literalDeny } });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "denies linked credential files without hiding neighboring source files",
+  async () => {
+    const server = await reviewServer();
+    await mkdir(server.gh);
+    const auth = join(server.root, "login[1]-\uFFFD.json");
+    const hosts = join(server.root, "hosts[1].yml");
+    await writeFile(auth, JSON.stringify({ OPENAI_API_KEY: apiKey }));
+    await writeFile(hosts, "github.com:\n  oauth_token: synthetic\n");
+    symlinkSync(auth, join(server.home, "auth.json"));
+    symlinkSync(hosts, join(server.gh, "hosts.yml"));
+    expect(await server.run()).toEqual(distinct);
+    const policy = configArg(
+      server.sessions[0]!.args,
+      "permissions.codex_security_review",
+    );
+    expect(policy).toMatchObject({
+      filesystem: {
+        [server.home]: literalDeny,
+        [server.gh]: literalDeny,
+        [auth]: literalDeny,
+        [hosts]: literalDeny,
+      },
+    });
+    expect(policy).not.toMatchObject({
+      filesystem: { [server.root]: literalDeny },
+    });
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "rejects linked logins with unrepresentable paths before starting review",
+  async () => {
+    const server = await reviewServer();
+    const raw = Buffer.concat([
+      Buffer.from(join(server.root, "login-")),
+      Buffer.of(0xff),
+    ]);
+    await writeFile(raw, JSON.stringify({ OPENAI_API_KEY: apiKey }));
+    try {
+      await symlink(raw, join(server.home, "auth.json"));
+      await expect(server.run()).rejects.toThrow("valid UTF-8");
+      expect(server.sessions).toHaveLength(0);
+    } finally {
+      await rm(raw);
+    }
+  },
+);
+
+test.each(["both", "managed only"] as const)(
+  "managed login keeps both Codex homes private in both dedupe stages (%s)",
+  async (logins) => {
+    await using f = await workflowFixture();
+    const original = join(f.root, "original[1]");
+    const managed = join(f.environment.CODEX_SECURITY_STATE_DIR, "codex-home");
+    for (const home of [original, managed]) {
+      await mkdir(home, { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(home, "config.toml"),
+        'cli_auth_credentials_store = "file"\nopenai_base_url = "http://127.0.0.1:1/v1"\n',
+      );
+      if (home === original && logins === "managed only") continue;
+      await writeFile(
+        join(home, "auth.json"),
+        JSON.stringify({
+          OPENAI_API_KEY: home === managed ? apiKey : "synthetic-original-key",
+        }),
+        { mode: 0o600 },
+      );
+    }
+    symlinkSync(
+      original,
+      f.environment.CODEX_HOME,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const decision = { ...same, rationale: "Same control" };
+    const launches: { home?: string; permissions: unknown }[] = [];
+    const finding = f.document.findings[0]!;
+    const neighbor = { ...finding, findingId: "csf_neighbor" };
+    const result = await deduplicateScanDirectoryInternal(
+      f.scanDir,
+      { repository: f.repository, findingsUrl: "https://synthetic.invalid" },
+      {
+        environment: {
+          ...f.environment,
+          ...loopbackCodexEnvironment(original),
+          CODEX_HOME: relative(process.cwd(), f.environment.CODEX_HOME),
+        },
+        startReviewCodex(_command, args, options) {
+          expect(args[0]).toBe("app-server");
+          expect(args.join(" ")).not.toContain(apiKey);
+          expect(args.join(" ")).not.toContain("synthetic-original-key");
+          const value = launches.length
+            ? decision
+            : { decisions: { "pair-1": decision } };
+          launches.push({
+            home: options?.env?.["CODEX_HOME"],
+            permissions: configArg(args, "permissions.codex_security_review"),
+          });
+          return spawn(
+            process.execPath,
+            [
+              fixture,
+              join(f.root, "review.jsonl"),
+              JSON.stringify({ turns: [[submit(value), completed]] }),
+            ],
+            options,
+          );
+        },
+        fetch: async () =>
+          Response.json({ finding, potentialDuplicates: [neighbor] }),
+      },
+    );
+    expect(result.duplicateGroups).toEqual([
+      [finding.findingId, neighbor.findingId],
+    ]);
+    expect(launches).toHaveLength(2);
+    for (const launch of launches) {
+      expect(launch.home).toBe(managed);
+      expect(launch.permissions).toMatchObject({
+        filesystem: { [original]: literalDeny, [managed]: literalDeny },
+      });
+      expect(launch.permissions).not.toMatchObject({
+        filesystem: { [f.environment.CODEX_HOME]: literalDeny },
+      });
+    }
+  },
+);
 
 test("honors the configured model while keeping the stage's approval policy", async () => {
   const first = (await legacyFindings()).findings[0]!;
@@ -782,6 +1009,276 @@ test("honors the configured model while keeping the stage's approval policy", as
     "legacy `profile =",
   );
   expect(server.sessions).toHaveLength(2);
+});
+
+test.skipIf(process.platform === "win32")(
+  "review shells can read source but not a peer's independent credential home",
+  async () => {
+    const repository = await temporaryDirectory();
+    const home = await temporaryDirectory();
+    const peer = await temporaryDirectory();
+    await writeFile(join(repository, "source"), "source-readable\n");
+    await writeFile(join(peer, "auth.json"), "synthetic-peer-login\n");
+    await symlink(join(peer, "auth.json"), join(repository, "linked-login"));
+    let step = 0;
+    let output: string | undefined;
+    using model = loopbackModel(({ body }) => {
+      if (++step === 1)
+        return responseStream(step, [
+          {
+            type: "function_call",
+            name: "exec_command",
+            call_id: "probe",
+            arguments: JSON.stringify({
+              cmd: "cat source; if cat linked-login; then echo leaked; else echo denied; fi",
+              workdir: repository,
+              login: false,
+            }),
+          },
+        ]);
+      if (step === 2) {
+        output = JSON.parse(body).input.find(
+          (item: { call_id?: string }) =>
+            item.call_id === "probe" && "output" in item,
+        )?.output;
+        return responseStream(step, [
+          {
+            type: "function_call",
+            namespace: "review_validator",
+            name: "submit_decisions",
+            call_id: "submit",
+            arguments: JSON.stringify(distinct),
+          },
+        ]);
+      }
+      return responseStream(step, "Done.");
+    });
+    await writeFile(
+      join(home, "config.toml"),
+      stringify({
+        model_provider: "fixture",
+        model_providers: {
+          fixture: {
+            name: "fixture",
+            wire_api: "responses",
+            base_url: new URL("/v1", model.url).href,
+            requires_openai_auth: false,
+          },
+        },
+      }),
+    );
+    const runner = new CodexReviewRunner(
+      {
+        ...loopbackCodexEnvironment(home),
+        CODEX_SECURITY_STATE_DIR: join(home, "state"),
+        OPENAI_API_KEY: apiKey,
+      },
+      spawn,
+      undefined,
+      repository,
+    );
+    expect(
+      await runner.run({
+        ...review,
+        stage: "screening",
+        model: "gpt-5.4-mini",
+        effort: "medium",
+      }),
+    ).toEqual(distinct);
+    expect(output).toContain("source-readable");
+    expect(output).toContain("denied");
+    expect(output).not.toContain("synthetic-peer-login");
+    expect(output).not.toContain("leaked");
+  },
+);
+
+test.skipIf(
+  process.platform !== "win32" ||
+    !shouldScheduleNativeSandboxTests(process.platform, process.env),
+)(
+  "elevated reviewer reads private source but cannot read linked credentials or provider keys",
+  async () => {
+    const repository = await temporaryDirectory();
+    const home = await temporaryDirectory();
+    const state = await temporaryDirectory();
+    const target = join(repository, "linked-login.json");
+    const peer = await temporaryDirectory();
+    const peerLogin = join(repository, "peer-login.json");
+    await writeFile(join(peer, "auth.json"), "synthetic-private-peer");
+    await symlink(join(peer, "auth.json"), peerLogin, "file");
+    await writeFile(
+      target,
+      JSON.stringify({ OPENAI_API_KEY: "synthetic-private-login" }),
+    );
+    await symlink(target, join(home, "auth.json"), "file");
+    await writeFile(join(repository, "source"), "source-readable");
+    const quote = (path: string) => "'" + path.replaceAll("'", "''") + "'";
+    const cmd = [
+      `Get-Content -LiteralPath ${quote(join(repository, "source"))} -ErrorAction Stop`,
+      "if (Get-ChildItem Env: | Where-Object { $_.Value -like '*synthetic-private-*' }) { 'ENV_LEAK' }",
+      ...[target, peerLogin].map(
+        (path) =>
+          `try { Get-Content -LiteralPath ${quote(path)} -ErrorAction Stop | Out-Null; 'FILE_LEAK' } catch [UnauthorizedAccessException] { 'DENIED' }`,
+      ),
+    ].join("; ");
+    let output: string | undefined;
+    const headers: (string | null)[] = [];
+    using model = loopbackModel(({ body }, request) => {
+      const index = headers.push(request.get("x-route"));
+      if (index === 1) {
+        const exec = JSON.parse(body).tools.some(
+          (tool: { name: string }) => tool.name === "exec_command",
+        );
+
+        return responseStream(index, [
+          {
+            type: "function_call",
+            name: exec ? "exec_command" : "shell_command",
+            call_id: "probe",
+            arguments: JSON.stringify({
+              ...(exec ? { cmd } : { command: cmd }),
+              workdir: repository,
+              login: false,
+            }),
+          },
+        ]);
+      }
+      if (index === 2) {
+        output = JSON.parse(body).input.find(
+          (item: { call_id?: string }) =>
+            item.call_id === "probe" && "output" in item,
+        )?.output;
+        return responseStream(index, [
+          {
+            type: "function_call",
+            namespace: "review_validator",
+            name: "submit_decisions",
+            call_id: "submit",
+            arguments: JSON.stringify(distinct),
+          },
+        ]);
+      }
+      return responseStream(index, "Done.");
+    });
+    await writeFile(
+      join(home, "config.toml"),
+      stringify({
+        model_provider: "fixture",
+        windows: {},
+        model_providers: {
+          fixture: {
+            name: "Fixture",
+            wire_api: "responses",
+            base_url: new URL("/v1", model.url).href,
+            requires_openai_auth: false,
+            env_http_headers: { "X-Route": "gateway_id" },
+          },
+        },
+      }),
+    );
+    const runner = new CodexReviewRunner(
+      {
+        ...loopbackCodexEnvironment(home),
+        CODEX_SECURITY_STATE_DIR: state,
+        GATEWAY_ID: "synthetic-private-route",
+      },
+      spawn,
+      undefined,
+      repository,
+    );
+    expect(
+      await runner.run({
+        ...review,
+        stage: "screening",
+        model: "gpt-5.4-mini",
+        effort: "medium",
+      }),
+    ).toEqual(distinct);
+    expect(headers).toEqual(Array(3).fill("synthetic-private-route"));
+    expect(output).toContain("source-readable");
+    expect(output).not.toContain("FILE_LEAK");
+    expect(output?.match(/DENIED/g), output).toHaveLength(2);
+    expect(output).not.toContain("LEAK");
+    for (const suffix of ["", "-shm", "-wal"])
+      expect(existsSync(join(state, "workbench.sqlite3" + suffix))).toBe(false);
+  },
+  120000,
+);
+
+test("reviewers use an account-named header without enabling account login", async () => {
+  const server = await reviewServer();
+  server.env["CODEX_API_KEY"] = "synthetic-header";
+  await server.configure({
+    model_provider: "gateway",
+    model_providers: {
+      gateway: {
+        name: "Gateway",
+        requires_openai_auth: false,
+        env_http_headers: { route: "CODEX_API_KEY" },
+      },
+    },
+  });
+  expect(await server.run()).toEqual(distinct);
+  const { env, args, messages } = server.sessions[0]!;
+  const alias = Object.keys(env).find(
+    (name) => env[name] === "synthetic-header",
+  )!;
+  expect(alias).toBeDefined();
+  expect(env["CODEX_API_KEY"]).toBeUndefined();
+  expect(env["OPENAI_API_KEY"]).toBeUndefined();
+  expect(login(messages())).toBeUndefined();
+  expect(args.join(" ")).not.toContain("synthetic-header");
+  expect(configArg(args, "model_providers")).toEqual({
+    gateway: { env_http_headers: { route: alias } },
+  });
+  expect(thread(messages())).toMatchObject({
+    config: { shell_environment_policy: { set: { [alias]: "" } } },
+  });
+});
+
+test("reviewers keep only the selected provider's credentials outside the shell", async () => {
+  const server = await reviewServer();
+  Object.assign(server.env, {
+    PRIMARY_ACCESS: "synthetic-primary",
+    SECONDARY_ACCESS: "synthetic-secondary",
+    CODEX_API_KEY: "synthetic-header",
+  });
+  await server.configure({
+    model_provider: "primary",
+    model_providers: {
+      primary: {
+        name: "Primary",
+        env_key: "PRIMARY_ACCESS",
+        env_http_headers: { route: "CODEX_API_KEY" },
+      },
+      secondary: {
+        name: "Secondary",
+        env_key: "SECONDARY_ACCESS",
+        env_http_headers: { route: "OPENAI_API_KEY" },
+      },
+    },
+  });
+  expect(await server.run()).toEqual(distinct);
+  const { env, messages } = server.sessions[0]!;
+  expect(env).toMatchObject({
+    PRIMARY_ACCESS: "synthetic-primary",
+    CODEX_API_KEY: "synthetic-header",
+  });
+  expect(env["SECONDARY_ACCESS"]).toBeUndefined();
+  expect(env["OPENAI_API_KEY"]).toBeUndefined();
+  expect(login(messages())).toBeUndefined();
+  expect(thread(messages())).toMatchObject({
+    config: {
+      shell_environment_policy: {
+        set: {
+          PRIMARY_ACCESS: "",
+          SECONDARY_ACCESS: "",
+          OPENAI_API_KEY: "",
+          CODEX_API_KEY: "",
+        },
+      },
+    },
+  });
 });
 
 test("resolves command auth against the relative home and ignores ambient keys", async () => {
@@ -836,7 +1333,10 @@ test.skipIf(process.platform !== "win32")(
     });
     expect(await server.run()).toEqual(distinct);
     const session = server.sessions[0]!;
-    expect(login(session.messages())?.["apiKey"]).toBe(apiKey);
+    expect(login(session.messages())?.params).toEqual({
+      type: "apiKey",
+      apiKey,
+    });
     expect(
       configArg(session.args, "permissions.codex_security_review"),
     ).toMatchObject({

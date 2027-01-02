@@ -14,11 +14,13 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { asRecord, isRecord } from "./record.js";
+import { asRecord, isRecord, nodeErrorCode } from "./record.js";
 import { errorMessage } from "./errors.js";
 import type { ActivityObservations } from "./observed-activities.js";
 import { writeAtomicJson } from "./publication-state.js";
-import { sessionLines } from "./session-lines.js";
+import { retryWindowsRename } from "./retry-windows-rename.js";
+import { nullIfMissingFile } from "./targets.js";
+import { sessionFiles, sessionLines } from "./session-lines.js";
 import {
   addTokenUsage,
   estimateScanCost,
@@ -68,6 +70,7 @@ export type {
   ScanAccountRateLimit,
 } from "./session-usage.js";
 
+export { sessionFiles };
 export {
   addTokenUsage,
   estimateScanCost,
@@ -172,6 +175,7 @@ interface SessionReceipt {
   threadId: string;
   attemptId: string;
   startedAt: string;
+  observedAt: string;
   usage: ScanTokenUsage | null;
 }
 
@@ -307,8 +311,8 @@ export class ScanCostTracker {
     string,
     { indexes: number[]; next: number }
   >();
-  readonly #parentItemKeys = new Map<string, number>();
-  readonly #pendingParentMatches = new Set<string>();
+  readonly #lastParentItem = new Map<string, number>();
+  readonly #matchingParentKeys = new Set<string>();
   #parentSession: SessionUsage | null = null;
   #parentTurnStartKnown = true;
   #parentFrontier = { position: 0, markerIndex: -1 };
@@ -382,8 +386,8 @@ export class ScanCostTracker {
     this.#indexedParentCompletions = 0;
     this.#indexedParentItems = 0;
     this.#parentCompletionKeys.clear();
-    this.#parentItemKeys.clear();
-    this.#pendingParentMatches.clear();
+    this.#lastParentItem.clear();
+    this.#matchingParentKeys.clear();
     this.#liveParentProgress.clear();
   }
 
@@ -1191,10 +1195,11 @@ export class ScanCostTracker {
     // Match ordered signatures, not list indexes. Identical output signatures
     // remain ambiguous; use the earliest compatible occurrence after our anchor.
     const items = this.#liveParentItems;
-    // Keep unmatched candidates across polls if a partial replay fails.
-    const pending = this.#pendingParentMatches;
+    // Walk live items in order only while a saved match exists. For each
+    // signature the last live index tells us when we've consumed every copy.
     const recorded = this.#parentCompletionKeys;
-    const streamed = this.#parentItemKeys;
+    const streamed = this.#lastParentItem;
+    const matching = this.#matchingParentKeys;
     while (this.#indexedParentCompletions < completions.length) {
       const index = this.#indexedParentCompletions++;
       const item = completions[index]!.item;
@@ -1203,7 +1208,7 @@ export class ScanCostTracker {
       const queue = recorded.get(key);
       if (queue) queue.indexes.push(index);
       else recorded.set(key, { indexes: [index], next: 0 });
-      if (streamed.has(key)) pending.add(key);
+      if (streamed.has(key)) matching.add(key);
     }
     while (this.#indexedParentItems < items.length) {
       const index = this.#indexedParentItems++;
@@ -1211,13 +1216,14 @@ export class ScanCostTracker {
       if (item === null) continue;
       for (const key of progressItemKeys(item)) {
         streamed.set(key, index);
-        if (recorded.has(key)) pending.add(key);
+        if (recorded.has(key)) matching.add(key);
       }
     }
-    // A shared signature guarantees a match ahead. The matched prefix is
-    // retired in order, so only the last live index for each key is needed.
-    const first = this.#matchedParentItems;
-    for (let index = first; pending.size && index < items.length; index++) {
+    for (
+      let index = this.#matchedParentItems;
+      matching.size && index < items.length;
+      index++
+    ) {
       const live = items[index]!;
       if (live.item === null) continue;
       let matched = Infinity;
@@ -1241,15 +1247,15 @@ export class ScanCostTracker {
       // or native persistence can fail and later retry. Neither blocks other
       // compatible signatures, and each occurrence is indexed/consumed once.
       while (this.#matchedParentItems <= index) {
-        const retired = this.#matchedParentItems++;
-        const previous = items[retired]!;
+        const consumed = this.#matchedParentItems++;
+        const previous = items[consumed]!;
         if (previous.position === null && previous.item?.kind !== "command")
           previous.after = Math.min(previous.after ?? Infinity, live.position);
         if (previous.item === null) continue;
         for (const key of progressItemKeys(previous.item)) {
-          if (streamed.get(key) !== retired) continue;
+          if (streamed.get(key) !== consumed) continue;
           streamed.delete(key);
-          pending.delete(key);
+          matching.delete(key);
         }
         if (previous.position !== null) previous.item = null;
       }
@@ -1260,7 +1266,7 @@ export class ScanCostTracker {
         const queue = recorded.get(key)!;
         if (++queue.next === queue.indexes.length) {
           recorded.delete(key);
-          pending.delete(key);
+          matching.delete(key);
         }
         if (saved.position === live.position) saved.item = null;
       }
@@ -1839,19 +1845,22 @@ export class ScanCostTracker {
       (!normalized || !shouldReplaceUsage(previous.usage, normalized, true))
     )
       return;
+    const observedAt = new Date().toISOString();
     const receipt = {
       kind,
       threadId,
-      startedAt: previous?.startedAt ?? new Date().toISOString(),
+      observedAt,
+      startedAt: previous?.startedAt ?? observedAt,
       attemptId: previous?.attemptId ?? `session-${randomUUID()}`,
       usage: normalized,
     };
     this.#receipts.set(threadId, receipt);
     const store = this.#options.workerReceipts;
-    if (store)
-      this.#pendingUsage = this.#pendingUsage
-        .then(() => writeSessionReceipt(store, receipt))
-        .catch((error) => this.#options.onError?.(error));
+    if (!store) return;
+    const write = () => writeSessionReceipt(store, receipt);
+    this.#pendingUsage = this.#pendingUsage
+      .then(() => retryWindowsRename(write))
+      .catch((error) => this.#options.onError?.(error));
   }
 
   // Inventory can start polling before Standard supplies its session ID.
@@ -1908,13 +1917,13 @@ export class ScanCostTracker {
         await this.#refreshUsage(polling);
       } catch (error) {
         const previous = this.#measurement;
-        this.#setSnapshot(
+        this.#updateCost(
           {
             ...previous,
             complete: false,
             missingThreadCount: Math.max(1, previous.missingThreadCount),
           },
-          previous.cost,
+          false,
         );
         throw error;
       }
@@ -1976,28 +1985,27 @@ export class ScanCostTracker {
     }
     // Either more tokens or more spending exposes a stale index. The two
     // snapshots can overlap, so use the higher price without adding them.
-    if (subtotal === undefined) return this.#updateCost(measured);
-    const receiptUsd = this.#estimateCost(subtotal)?.estimatedUsd ?? 0;
-    const indexedUsd = this.#estimateCost(measured.usage)?.estimatedUsd ?? 0;
+    const indexed = { ...measured, ...this.#price(measured.usage) };
+    if (subtotal === undefined) return this.#updateCost(indexed);
+    const receipt = { ...this.#price(subtotal), threadCount };
+    const receiptUsd = receipt.cost?.estimatedUsd ?? 0;
+    const indexedUsd = indexed.cost?.estimatedUsd ?? 0;
     if (
-      subtotal === null ||
-      subtotal.total_tokens > (measured.usage?.total_tokens ?? 0) ||
-      receiptUsd > indexedUsd
-    ) {
-      const useIndex = subtotal === null || indexedUsd > receiptUsd;
-      this.#updateCost({
-        usage: useIndex ? measured.usage : subtotal,
-        complete: false,
-        threadCount: useIndex ? measured.threadCount : threadCount,
-        missingThreadCount: measured.missingThreadCount,
-        warnings: [
-          ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
-        ],
-        coverageScope: [...scope].sort(),
-      });
-      return;
-    }
-    this.#updateCost(measured);
+      subtotal !== null &&
+      subtotal.total_tokens <= (indexed.usage?.total_tokens ?? 0) &&
+      receiptUsd <= indexedUsd
+    )
+      return this.#updateCost(indexed);
+
+    this.#updateCost({
+      ...(subtotal === null || indexedUsd > receiptUsd ? indexed : receipt),
+      complete: false,
+      missingThreadCount: measured.missingThreadCount,
+      warnings: [
+        ...new Set([...(measured.warnings ?? []), "usage_scope_incomplete"]),
+      ],
+      coverageScope: [...scope].sort(),
+    });
   }
 
   public async stop(fallbackUsage?: unknown): Promise<ScanCostSnapshot> {
@@ -2018,7 +2026,7 @@ export class ScanCostTracker {
       return this.#snapshot;
     const usage = tokenUsage(fallbackUsage);
     this.#updateCost({
-      usage,
+      ...this.#price(usage),
       complete: usage !== null,
       missingThreadCount: 0,
     });
@@ -2171,7 +2179,7 @@ export class ScanCostTracker {
           collectionErrors.push(error);
         }
         if (
-          archive.headerDigest === tracked.headerDigest &&
+          tracked.checkReplayOwner(archive) &&
           archive.eventPosition >= tracked.eventPosition
         ) {
           session = archive;
@@ -2188,8 +2196,8 @@ export class ScanCostTracker {
           // usage and decoder so a failed read cannot replace authoritative state.
           await readSessionUsage(path, replay, undefined, session.offset);
           if (
-            replay.offset === session.offset &&
-            replay.headerDigest === session.headerDigest
+            session.checkReplayOwner(replay) &&
+            replay.offset === session.offset
           ) {
             session.events = replay.events;
             if (this.#timer === null)
@@ -2366,7 +2374,7 @@ export class ScanCostTracker {
     if (this.#options.readBudgetUsage === undefined)
       this.#updateCost(
         {
-          usage: usage ?? null,
+          ...this.#price(usage ?? null),
           complete,
           threadCount,
           missingThreadCount,
@@ -2396,36 +2404,16 @@ export class ScanCostTracker {
       );
   }
 
-  #estimateCost(usage: ScanTokenUsage | null): ScanCost | null {
-    return estimateScanCost(
-      this.#options.model,
-      usage,
-      this.#options.pricingContext,
-    );
+  #price(usage: ScanTokenUsage | null) {
+    const { model, pricingContext } = this.#options;
+    return { usage, cost: estimateScanCost(model, usage, pricingContext) };
   }
 
-  #updateCost(measured: MeasuredUsage, reportCost = true): void {
-    const { usage, complete } = measured;
-    const cost = this.#estimateCost(usage);
-    this.#setSnapshot(measured, cost);
-    if (complete && usage !== null) {
-      const signature = JSON.stringify(usage);
-      if (signature !== this.#lastUsage) {
-        this.#lastUsage = signature;
-        this.#options.onUsage?.(usage);
-      }
-    }
-    if (reportCost && cost !== null) {
-      const signature = JSON.stringify([cost, complete]);
-      if (signature !== this.#lastCost) {
-        this.#lastCost = signature;
-        this.#options.onCost?.(cost, complete);
-      }
-    }
-  }
-
-  #setSnapshot(measured: MeasuredUsage, cost: ScanCost | null): void {
-    const { usage, complete, coverageScope, warnings } = measured;
+  #updateCost(
+    measured: MeasuredUsage & { cost: ScanCost | null },
+    reportCost = true,
+  ): void {
+    const { usage, cost, complete, coverageScope, warnings } = measured;
     const tokens: MeasuredTokens =
       usage === null
         ? { usage, cost: null, coverage: "unavailable" }
@@ -2441,9 +2429,24 @@ export class ScanCostTracker {
     const measurement = { ...data, observedAt: new Date().toISOString() };
     this.#measurement = measurement;
     const signature = JSON.stringify(data);
-    if (signature === this.#lastMeasurement) return;
-    this.#lastMeasurement = signature;
-    this.#options.onMeasurement?.(measurement);
+    if (signature !== this.#lastMeasurement) {
+      this.#lastMeasurement = signature;
+      this.#options.onMeasurement?.(measurement);
+    }
+    if (complete && usage !== null) {
+      const signature = JSON.stringify(usage);
+      if (signature !== this.#lastUsage) {
+        this.#lastUsage = signature;
+        this.#options.onUsage?.(usage);
+      }
+    }
+    if (reportCost && cost !== null) {
+      const signature = JSON.stringify([cost, complete]);
+      if (signature !== this.#lastCost) {
+        this.#lastCost = signature;
+        this.#options.onCost?.(cost, complete);
+      }
+    }
   }
 
   #reportUsageObservation(
@@ -2761,10 +2764,14 @@ async function writeSessionReceipt(
   if (basename(directory) !== scanId)
     throw new Error("Invalid scan usage directory.");
   for (const path of [dirname(directory), directory]) {
-    await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error;
-    });
-    if (!(await lstat(path)).isDirectory())
+    let entry = await lstat(path).catch(nullIfMissingFile);
+    if (!entry) {
+      await mkdir(path, { mode: 0o700 }).catch((error) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+      entry = await lstat(path);
+    }
+    if (!entry.isDirectory())
       throw new Error(`Expected a real usage directory: ${path}`);
   }
   await writeAtomicJson(join(directory, `${receipt.attemptId}.json`), {
@@ -2773,7 +2780,6 @@ async function writeSessionReceipt(
     usageScope: "thread_cumulative",
     scanId,
     ...receipt,
-    observedAt: new Date().toISOString(),
   });
 }
 
@@ -2827,7 +2833,7 @@ async function readWorkerReceipts(
           await readFile(join(directory, entry.name), "utf8"),
         );
       } catch (error) {
-        if (!isMissingFile(error)) errors.push(error);
+        if (nodeErrorCode(error) !== "ENOENT") errors.push(error);
         continue;
       }
       if (
@@ -2852,28 +2858,7 @@ async function readWorkerReceipts(
       retained.set(receipt["attemptId"], { threadId, usage });
     }
   } catch (error) {
-    if (!isMissingFile(error)) errors.push(error);
-  }
-}
-
-export async function* sessionFiles(directory: string): AsyncGenerator<string> {
-  let entries;
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (isMissingFile(error)) return;
-    throw error;
-  }
-  for (const entry of entries) {
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      yield* sessionFiles(path);
-    } else if (
-      entry.isFile() &&
-      (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst"))
-    ) {
-      yield path;
-    }
+    if (nodeErrorCode(error) !== "ENOENT") errors.push(error);
   }
 }
 
@@ -2895,7 +2880,7 @@ async function readSessionUsage(
         if (metadataOnly && session.threadId !== null) return;
       }
     } catch (error) {
-      if (isMissingFile(error)) return;
+      if (nodeErrorCode(error) === "ENOENT") return;
       if (!(error instanceof DuplicateJsonKey)) throw error;
       session.unreadable = true;
     }
@@ -2909,7 +2894,7 @@ async function readSessionUsage(
     if (throughOffset === "file-size") throughOffset = metadata.size;
     file = await open(path, "r");
   } catch (error) {
-    if (isMissingFile(error)) return;
+    if (nodeErrorCode(error) === "ENOENT") return;
     throw error;
   }
   try {
@@ -2978,8 +2963,4 @@ function isBlockedLogRead(error: unknown): boolean {
       error["code"] === "EIO") &&
     (error["syscall"] === "open" || error["syscall"] === "read")
   );
-}
-
-function isMissingFile(error: unknown): boolean {
-  return isRecord(error) && error["code"] === "ENOENT";
 }

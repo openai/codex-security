@@ -159,6 +159,11 @@ function requireValidDiffTarget(target: DiffTarget): void {
 }
 
 export type ScanTarget = "repository" | DiffTarget | readonly string[];
+export function isPathTarget(
+  target: ScanTarget | undefined,
+): target is readonly string[] {
+  return Array.isArray(target);
+}
 export type NormalizedTargetKind =
   "repository" | "paths" | "refs" | "working_tree";
 
@@ -191,22 +196,13 @@ export function normalizeExcludedPaths(
       );
     const path =
       process.platform === "win32" ? value.replaceAll("\\", "/") : value;
-    if (
-      isAbsolute(value) ||
-      path.startsWith("/") ||
-      /^[a-z]:/iu.test(path) ||
-      path.includes("\\") ||
-      path.split("/").includes("..")
-    )
+    const normalized = normalizedScanRelativePath(path, true);
+    // Exclusions also reject Unicode case variants of drive letters.
+    if (!normalized || /^[a-z]:/iu.test(normalized))
       throw new InvalidTargetError(
         `Excluded path must be relative to the repository: ${value}`,
       );
-    paths.add(
-      path
-        .split("/")
-        .filter((part) => part && part !== ".")
-        .join("/") || ".",
-    );
+    paths.add(normalized);
   }
   return [...paths];
 }
@@ -441,7 +437,11 @@ export async function isGitHead(
       (constants.O_NONBLOCK ?? 0) |
       (constants.O_NOFOLLOW ?? 0),
   );
-  await abortable(() => file.read(header), signal).finally(() => file.close());
+  try {
+    await abortable(() => file.read(header), signal);
+  } finally {
+    await file.close();
+  }
   return /^(?:ref:[ \t\r\n]*refs\/|[0-9a-fA-F]{40})/u.test(header.toString());
 }
 

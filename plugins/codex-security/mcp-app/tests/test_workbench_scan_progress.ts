@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { WorkbenchFields } from "../src/workbench-arguments.ts";
 import { pipedWorkbench as native } from "./support/commands.ts";
@@ -15,8 +14,40 @@ import {
   migrationsThrough,
 } from "./workbench-database-fixture.ts";
 
+test("model progress preserves saved warnings and rolls back if they are malformed", async (t) => {
+  const { command, openDatabase, request } = await createWorkbenchFixture(t);
+  const {
+    scan: { scanId },
+  } = await command("start-headless-standard-scan", request);
+  const db = openDatabase();
+  const save = db.prepare(`UPDATE scans SET handoff_claim_token=NULL,
+    continuation_thread_id='owner', completion_warnings_json=? WHERE id=?`);
+  const read = () =>
+    db.prepare("SELECT * FROM scan_progress WHERE scan_id=?").get(scanId);
+  const update = () =>
+    command("update-progress", {
+      scanId,
+      modelUpdate: true,
+      modelThreadId: "owner",
+      phase: "discovery",
+    });
+  save.run('["partial",null]', scanId);
+  const before = read();
+  await assert.rejects(
+    update(),
+    /completion warnings must be a list of strings/u,
+  );
+  assert.deepEqual(read(), before);
+  save.run('["partial","other","partial"]', scanId);
+  assert.deepEqual((await update()).scan.warnings, [
+    "partial",
+    "other",
+    "partial",
+  ]);
+});
+
 test("Standard model progress enforces ownership and monotonic counters", async (t) => {
-  const { state, request, command, openDatabase } =
+  const { state, request, command, openDatabase, inProcess } =
     await createWorkbenchFixture(t);
   const {
     scan: { scanId },
@@ -28,47 +59,37 @@ test("Standard model progress enforces ownership and monotonic counters", async 
     `UPDATE scans SET phase='preflight', handoff_status='delivered', handoff_claim_token=NULL,
     continuation_thread_id='owner', user_context=?, completion_warnings_json='["warning"]' WHERE id=?`,
   ).run("keep\0this", scanId);
-  const copy = join(state, "node");
-  const path = join(copy, "workbench.sqlite3");
-  await mkdir(copy);
-  db.prepare("VACUUM INTO ?").run(path);
-  const change = (sql: string, ...values: string[]) => {
-    const connection = new DatabaseSync(path);
-    try {
-      connection.prepare(sql).run(...values);
-    } finally {
-      connection.close();
-    }
-  };
   const fields = { scanId, modelUpdate: true, modelThreadId: "owner" };
-  const read = () => native(copy, "get-scan-progress", { scanId });
-  const compare = async (args: WorkbenchFields) => {
-    const next = { ...fields, ...args };
-    const result = native(copy, "update-progress", next);
-    assert.deepEqual(read(), { scan: { progress: result.scan.progress } });
-    const expected = await command("update-progress", next);
-    result.scan.progress.updatedAt = expected.scan.progress.updatedAt;
-    assert.deepEqual(result, expected);
-    return result.scan.progress;
+  const read = () => native(state, "get-scan-progress", { scanId });
+  const update = async (args: WorkbenchFields) => {
+    const { scan } = await command("update-progress", { ...fields, ...args });
+    assert.equal(scan.scanId, scanId);
+    assert.equal(scan.userContext, "keep\0this");
+    assert.deepEqual(scan.warnings, ["warning"]);
+    assert.deepEqual(read(), { scan: { progress: scan.progress } });
+    return scan.progress;
   };
   const reject = async (args: WorkbenchFields, error: RegExp) => {
-    const before = read();
-    const next = { ...fields, ...args };
-    assert.throws(() => native(copy, "update-progress", next), error);
-    await assert.rejects(command("update-progress", next), error);
-    assert.deepEqual(read(), before);
+    const progress = () =>
+      inProcess("get-scan", { scanId, progressOnly: true });
+    const before = await progress();
+    await assert.rejects(
+      command("update-progress", { ...fields, ...args }),
+      error,
+    );
+    assert.deepEqual(await progress(), before);
   };
   await reject(
     { modelThreadId: "intruder" },
     /requires its owning Codex thread/,
   );
-  const checks = await compare({
+  const checks = await update({
     phaseItemsTotal: 6,
     phaseItemsCompleted: 2,
     phaseProgressUnit: "checks",
   });
   assert.deepEqual(checks.preflightProgress, { completed: 2, total: 6 });
-  const observed = await compare({
+  const observed = await update({
     phase: "discovery",
     reviewItemsTotal: 3,
     reviewItemsCompleted: 1,
@@ -76,6 +97,7 @@ test("Standard model progress enforces ownership and monotonic counters", async 
     model: " model ",
     reasoningEffort: "provider-defined",
   });
+  assert.equal(observed.candidates.reportable, 7);
   assert.deepEqual(observed.phaseProgress, {
     completed: 0,
     total: 0,
@@ -86,44 +108,36 @@ test("Standard model progress enforces ownership and monotonic counters", async 
   await reject({ phase: "threat_model" }, /cannot move to an earlier phase/);
   const claim = "UPDATE scans SET handoff_claim_token=? WHERE id=?";
   db.prepare(claim).run(token, scanId);
-  change(claim, token, scanId);
   await reject({}, /owned by another continuation/);
   await reject(
     { scanId: scanId.slice(0, 8), claimToken: token },
     /scan-id must be a UUID/,
   );
-  await compare({
+  await update({
     scanId: scanId.replaceAll("-", ""),
     claimToken: "recovery_" + claimId.replaceAll("-", ""),
     phase: "discovery",
   });
-  await compare({
+  await update({
     scanId: "{" + scanId.toUpperCase() + "}",
     claimToken: "recovery_{" + claimId.toUpperCase() + "}",
     phase: "discovery",
   });
-  const validated = await compare({
+  const validated = await update({
     scanId: "urn:uuid:" + scanId,
     phase: "validation",
     claimToken: "recovery_urn:uuid:" + claimId,
   });
   assert.equal(validated.candidates.reportable, 0);
   assert.deepEqual(validated.preflightProgress, checks.preflightProgress);
+  const { scan } = await command("get-scan", { scanId });
+  assert.equal(scan.model, "model");
+  assert.equal(scan.reasoningEffort, "provider-defined");
   // Failure in the second write must roll back the first.
-  change(
+  db.exec(
     "CREATE TRIGGER reject_progress BEFORE UPDATE ON scan_progress BEGIN SELECT RAISE(ABORT, 'busy fixture'); END",
   );
-  const before = read();
-  assert.throws(
-    () =>
-      native(copy, "update-progress", {
-        ...fields,
-        phase: "reporting",
-        claimToken: token,
-      }),
-    /busy fixture/,
-  );
-  assert.deepEqual(read(), before);
+  await reject({ phase: "reporting", claimToken: token }, /busy fixture/);
 });
 
 test("progress-only never returns scan context when combined with other get-scan options", async (t) => {
@@ -360,8 +374,10 @@ test(
     }
     assert.deepEqual(refresh(), { scopeFileCount: 2 });
     assert.deepEqual(refresh(), await command("update-progress", args));
-    await writeFile(receipt, report.replace('"count":2', '"count":3.0'));
-    assert.deepEqual(refresh(), { scopeFileCount: null });
+    for (const count of ["3.0", "3e0", "9007199254740993", "-1", '"3"']) {
+      await writeFile(receipt, report.replace('"count":2', '"count":' + count));
+      assert.deepEqual(refresh(), { scopeFileCount: null });
+    }
     assert.equal(
       db.prepare("SELECT scope_file_count FROM scan_progress").get()!
         .scope_file_count,

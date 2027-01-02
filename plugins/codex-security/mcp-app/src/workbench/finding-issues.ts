@@ -68,13 +68,13 @@ function requireHistory(db: DatabaseSync, source: Source) {
     );
   if (!scan.completed)
     throw new Error("Only completed scans can publish findings to Linear.");
-  const directory: string = JSON.parse(String(scan.directory));
+  const directory = JSON.parse(String(scan.directory)) as string;
   requireScanDirectory(directory);
   if (directory !== source.scanDirectory)
     throw new Error(
       "The selected scan directory does not match its local Codex Security scan history.",
     );
-  const digest: string | null = JSON.parse(String(scan.pin));
+  const digest = JSON.parse(String(scan.pin)) as string | null;
   if (digest !== null) {
     // Bind both the bytes we parsed and the file present under the database lock.
     if (digest !== "sha256:" + source.fileDigests.get("scan-manifest.json"))
@@ -97,7 +97,7 @@ function requireHistory(db: DatabaseSync, source: Source) {
     "SELECT json_array(id, finding_id) AS pair FROM finding_occurrences WHERE scan_id=?",
   );
   for (const row of iterateRows(rows, [scanId])) {
-    const [id, findingId] = JSON.parse(String(row.pair));
+    const [id, findingId] = JSON.parse(String(row.pair)) as [string, string];
     if (expected.get(id) !== findingId) throw new Error(mismatch);
     expected.delete(id);
   }
@@ -113,7 +113,17 @@ function projection(schema: "linear" | "shared" | "handoff") {
 }
 
 function storedReceipt(row: Record<string, SQLOutputValue>) {
-  const { url, readback, handoff, ...fields } = JSON.parse(String(row.receipt));
+  const { url, readback, handoff, ...fields } = JSON.parse(
+    String(row.receipt),
+  ) as Pick<
+    z.infer<typeof receipt>,
+    "findingId" | "occurrenceId" | "issueIdentifier" | "operation"
+  > & {
+    scanId: string;
+    url: string | null;
+    handoff: number;
+    readback: string | null;
+  };
   return {
     ...fields,
     ...(url !== null && { url }),

@@ -138,25 +138,16 @@ interface DashboardActivityLine {
   markup?: InlineMark[];
 }
 
-const ACTIVITY_MARKERS: Record<DashboardActivityKind, string> = {
-  command: "✓",
-  tool: "✓",
-  message: "●",
-  reasoning: "◦",
-  status: "◆",
-  warning: "▲",
-};
-
-const LINE_STYLES: Record<DashboardActivityLine["kind"] | "title", string> = {
-  title: "1",
-  message: "36",
-  reasoning: "35",
-  tool: "36",
-  command: "2",
-  path: "2",
-  code: "2",
-  status: "32",
-  warning: "33",
+const LINE_STYLES = {
+  title: { line: "1" },
+  path: { line: "2" },
+  code: { line: "2" },
+  command: { marker: "✓", line: "2" },
+  tool: { marker: "✓", accent: "36" },
+  message: { marker: "●", accent: "36" },
+  reasoning: { marker: "◦", accent: "35" },
+  status: { marker: "◆", accent: "32" },
+  warning: { marker: "▲", accent: "33" },
 };
 
 // Relative to the top of a list. Scrollback counts from the bottom.
@@ -400,10 +391,10 @@ export class ScanDashboard {
         this.#refresh();
         lines = 0;
       } else if (key === "\u0015" || key === "\u0004") {
-        const halfPage = Math.max(1, Math.floor(this.#activityRows() / 2));
+        const halfPage = Math.max(1, Math.floor(this.#layout().rows / 2));
         lines += key === "\u0015" ? halfPage : -halfPage;
       } else {
-        const change = navigationOffset(key, () => this.#activityRows());
+        const change = navigationOffset(key, () => this.#layout().rows);
         if (Math.abs(change) === Number.MAX_SAFE_INTEGER) {
           if (lines !== 0) this.scroll(lines);
           this.scroll(-change);
@@ -685,7 +676,7 @@ export class ScanDashboard {
         const change = newRows - rows([previous]);
         if (change) {
           const following = this.#activities.slice(existing + 1);
-          const viewportTop = () => this.#scrollOffset + this.#activityRows();
+          const viewportTop = () => this.#scrollOffset + this.#layout().rows;
           const limit = viewportTop();
           let rowsAfter = rows(following, limit);
           // A callback can scroll farther back while measuring the later entries.
@@ -729,14 +720,8 @@ export class ScanDashboard {
     const previousRows = this.#view === "details" && offset ? detailRows() : 0;
     let firstRow = 0;
     if (previousRows) {
-      const { footer, details } = this.#usageLayout();
-      firstRow = Math.max(
-        0,
-        previousRows +
-          details.length -
-          this.#activityRows(footer.length) -
-          offset,
-      );
+      const { details, rows } = this.#layout();
+      firstRow = Math.max(0, previousRows + details.length - rows - offset);
     }
     const index =
       this.#details.findLastIndex(
@@ -765,10 +750,9 @@ export class ScanDashboard {
   }
 
   public scroll(lines: number): void {
-    const { footer, details } = this.#usageLayout();
+    const { width, details, rows } = this.#layout();
     const requested = Math.max(0, this.#scrollOffset + lines);
-    const rows = this.#activityRows(footer.length);
-    const history = this.#activityLines(this.#width(), requested + rows);
+    const history = this.#activityLines(width, requested + rows);
     const maximum = Math.max(0, history.length + details.length - rows);
     this.#scrollOffset = Math.min(maximum, requested);
     this.#refresh();
@@ -803,29 +787,23 @@ export class ScanDashboard {
     }
     const publication = this.#options.presentation === "publication";
     const verification = this.#options.presentation === "verification";
-    const findingProgress = this.#findingProgress;
-    const width = this.#width();
-    const { footer, details } = this.#usageLayout();
-    const availableRows = this.#availableActivityRows(footer.length);
-    const activityRows = Math.max(1, availableRows);
+    const { width, findingProgress, footer, details, availableRows, rows } =
+      this.#layout();
     const divider = `  ${"─".repeat(Math.max(0, width - 4))}`;
     const time = formatElapsed(this.#elapsed(this.#finishedAt));
-    let history = this.#activityLines(width, activityRows + this.#scrollOffset);
+    let history = this.#activityLines(width, rows + this.#scrollOffset);
     if (details.length > 0) history = history.concat(details);
-    const maximumOffset = Math.max(0, history.length - activityRows);
+    const maximumOffset = Math.max(0, history.length - rows);
     this.#scrollOffset = Math.min(this.#scrollOffset, maximumOffset);
-    const first = Math.max(
-      0,
-      history.length - activityRows - this.#scrollOffset,
-    );
-    const activity = history.slice(first, first + activityRows);
+    const first = Math.max(0, history.length - rows - this.#scrollOffset);
+    const activity = history.slice(first, first + rows);
     if (activity.length === 0) {
       activity.push({
         text: `  [${formatLocalTime(this.#options.clock.now())}] · Waiting for ${this.#view === "details" ? "session events" : publication ? "publication activity" : verification ? "verification activity" : "scan activity"}…`,
         kind: "path",
       });
     }
-    while (activity.length < activityRows) {
+    while (activity.length < rows) {
       activity.push({ text: "", kind: "path" });
     }
     let scrollStatus =
@@ -1035,8 +1013,7 @@ export class ScanDashboard {
           `${status} · ${progress}`,
           `Findings: ${receipt.findingCount ?? "—"}`,
         );
-        if (this.#showCost)
-          lines.push(`Cost: ${dashboard.#componentCostLabel()}`);
+        if (this.#showCost) lines.push(`Cost: ${dashboard.#costLabel()}`);
         if (receipt.error) lines.push(receipt.error);
       } else lines.push(this.#stage);
       const scope = selected?.paths.join(", ") ?? "";
@@ -1054,7 +1031,7 @@ export class ScanDashboard {
     }
     // Offscreen prices still determine column widths in the full table.
     const costs = this.#showCost
-      ? this.#components.map(({ dashboard }) => dashboard.#componentCostLabel())
+      ? this.#components.map(({ dashboard }) => dashboard.#costLabel())
       : [];
     const costWidth = Math.max(8, ...costs.map((label) => label.length));
     const nameAndStatusWidth =
@@ -1109,47 +1086,65 @@ export class ScanDashboard {
     );
   }
 
-  #componentCostLabel(): string {
+  get #usagePrefix() {
+    return this.#usageCoverage === "partial" ? "(partial) " : "";
+  }
+
+  #costLabel(): string {
     if (this.#cost === null) return "—";
-    const cost = formatScanCost(this.#cost);
     // Narrow terminals can clip everything after the price range.
-    return this.#usageCoverage === "partial" ? `(partial) ${cost}` : cost;
+    return this.#usagePrefix + formatScanCost(this.#cost);
   }
 
   #width(): number {
     return Math.max(1, Math.min(this.#stream.columns ?? 88, 160));
   }
 
-  #activityRows(usageRows = this.#usageLayout().footer.length): number {
-    return Math.max(1, this.#availableActivityRows(usageRows));
-  }
-
-  #availableActivityRows(usageRows: number): number {
-    const stageRows =
-      this.#options.mode === "deep" && !this.#findingProgress ? 0 : 2;
-    return (
+  #layout() {
+    const width = this.#width();
+    const { mode, presentation } = this.#options;
+    const findingProgress =
+      presentation === "publication" || presentation === "verification";
+    let footer = findingProgress ? [] : this.#usageReadings(width);
+    const stageRows = mode === "deep" && !findingProgress ? 0 : 2;
+    const room =
       (this.#stream.rows ?? 24) -
       FIXED_SCREEN_ROWS -
       stageRows -
-      usageRows -
-      (this.#budget === null ? 0 : 2)
-    );
+      (this.#budget === null ? 0 : 2);
+    // Both dividers can give way, but one activity row must remain.
+    const capacity = Math.max(0, room + 1);
+    let details: DashboardActivityLine[] = [];
+    if (footer.length > capacity) {
+      if (this.#view === "details") {
+        details = footer.map((text) => ({ text, kind: "path" }));
+        footer = [];
+      } else {
+        footer = footer.slice(0, capacity);
+        if (footer.length > 0)
+          footer[footer.length - 1] =
+            this.#options.input?.isTTY === true
+              ? "  … Full readings in details"
+              : "  … Resize for full readings";
+      }
+    }
+    const availableRows = room - footer.length;
+    return {
+      width,
+      findingProgress,
+      footer,
+      details,
+      availableRows,
+      rows: Math.max(1, availableRows),
+    };
   }
 
-  get #findingProgress() {
-    const { presentation } = this.#options;
-    return presentation === "publication" || presentation === "verification";
-  }
-
-  #usageLayout(): { footer: string[]; details: DashboardActivityLine[] } {
-    if (this.#findingProgress) return { footer: [], details: [] };
-    const width = this.#width();
+  #usageReadings(width: number): string[] {
     // Short terminals can move the end of a reading into the details view.
-    const prefix = this.#usageCoverage === "partial" ? "(partial) " : "";
     const tokens =
       this.#usageCoverage === "unavailable"
         ? "usage unavailable"
-        : prefix + (this.#tokens ?? "waiting for usage");
+        : this.#usagePrefix + (this.#tokens ?? "waiting for usage");
     const limits =
       this.#accountLimits ??
       (this.#chatGptAuth ? ACCOUNT_LIMITS_UNAVAILABLE : null);
@@ -1159,34 +1154,22 @@ export class ScanDashboard {
         : (this.#usageFreshness ?? USAGE_TIME_UNAVAILABLE);
     const reading = (label: string, value: string | null) =>
       value === null ? [] : wrapActivity(label, value, width);
-    const lines = [
+    return [
       ...reading("  TOKENS   ", tokens),
-      ...reading("  COST     ", this.#costText(prefix)),
+      ...reading("  COST     ", this.#costText()),
       ...reading("  USAGE    ", freshness),
       ...reading("  LIMITS   ", limits),
     ];
-    // Both dividers can give way, but one activity row must remain.
-    const capacity = Math.max(0, this.#availableActivityRows(0) + 1);
-    if (lines.length <= capacity) return { footer: lines, details: [] };
-    if (this.#view === "details") {
-      return {
-        footer: [],
-        details: lines.map((text) => ({ text, kind: "path" })),
-      };
-    }
-    const footer = lines.slice(0, capacity);
-    if (footer.length > 0)
-      footer[footer.length - 1] =
-        this.#options.input?.isTTY === true
-          ? "  … Full readings in details"
-          : "  … Resize for full readings";
-    return { footer, details: [] };
   }
 
-  #costText(prefix: string): string | null {
+  #costText(): string | null {
     if (!this.#showCost) return null;
     const { maxCostUsd: limit, model, pricingContext } = this.#options;
-    if (this.#cost === null && limit === undefined) {
+    const suffix =
+      this.#usageCoverage === "unavailable" ? " (usage unavailable)" : "";
+    if (this.#cost === null) {
+      if (limit !== undefined)
+        return `${this.#usagePrefix}— / ${formatUsd(limit)}${suffix}`;
       if (
         model?.model === undefined ||
         !providerModelPricing(model.model, pricingContext)
@@ -1194,19 +1177,10 @@ export class ScanDashboard {
         return null;
       return this.#usageCoverage === null ? "waiting for usage" : "unavailable";
     }
-    let cost = this.#cost === null ? "—" : formatScanCost(this.#cost);
-    if (limit !== undefined) {
-      if (this.#cost === null) cost += ` / ${formatUsd(limit)}`;
-      else {
-        const spent = this.#cost.estimatedUsd;
-        cost += `; short-context budget baseline: ${formatUsd(spent)} / ${formatUsd(limit)} · ${budgetBar(spent, limit)}`;
-      }
-    }
-    return (
-      prefix +
-      cost +
-      (this.#usageCoverage === "unavailable" ? " (usage unavailable)" : "")
-    );
+    const cost = this.#costLabel();
+    if (limit === undefined) return cost + suffix;
+    const spent = this.#cost.estimatedUsd;
+    return `${cost}; short-context budget baseline: ${formatUsd(spent)} / ${formatUsd(limit)} · ${budgetBar(spent, limit)}${suffix}`;
   }
 
   #activityLines(width: number, tailRows = Infinity): DashboardActivityLine[] {
@@ -1361,7 +1335,7 @@ export class ScanDashboard {
           ? "×"
           : entry.status === "running"
             ? runningIcon
-            : ACTIVITY_MARKERS[kind];
+            : LINE_STYLES[kind].marker;
       const cached = this.#activityCache.get(entry);
       if (cached?.width === width && cached.icon === icon) return cached.lines;
       const lines: DashboardActivityLine[] = [];
@@ -1717,31 +1691,24 @@ function styleLine(
       );
   }
   if (kind === undefined) return value;
-  const style = LINE_STYLES[kind];
-  if (
-    kind === "message" ||
-    kind === "reasoning" ||
-    kind === "tool" ||
-    kind === "status" ||
-    kind === "warning"
-  ) {
-    const activity = value.match(
-      /^(\s*)(\[\d{2}:\d{2}:\d{2}\])(\s+)(\S+)(\s+)(worker \d+ · )?(.*)$/u,
-    );
-    if (activity === null) {
-      return kind === "message" || kind === "status" || kind === "warning"
-        ? `\u001B[${kind === "message" ? "1" : style}m${value}\u001B[0m`
-        : value;
-    }
-    const [, padding, timestamp, gap, marker, separator, worker, description] =
-      activity;
-    const prefix = `${padding}\u001B[2m${timestamp}\u001B[22m${gap}`;
-    if (kind === "status" || kind === "warning") {
-      return `${prefix}\u001B[${style}m${marker}${separator}${description}\u001B[0m`;
-    }
-    return `${prefix}\u001B[${style}m${marker}\u001B[39m${separator}${worker === undefined ? "" : `\u001B[36m${worker}\u001B[39m`}${kind === "message" ? `\u001B[1m${description}\u001B[22m` : description}`;
+  const format = LINE_STYLES[kind];
+  if ("line" in format) return `\u001B[${format.line}m${value}\u001B[0m`;
+  const style = format.accent;
+  const activity = value.match(
+    /^(\s*)(\[\d{2}:\d{2}:\d{2}\])(\s+)(\S+)(\s+)(worker \d+ · )?(.*)$/u,
+  );
+  if (activity === null) {
+    return kind === "message" || kind === "status" || kind === "warning"
+      ? `\u001B[${kind === "message" ? "1" : style}m${value}\u001B[0m`
+      : value;
   }
-  return `\u001B[${style}m${value}\u001B[0m`;
+  const [, padding, timestamp, gap, marker, separator, worker, description] =
+    activity;
+  const prefix = `${padding}\u001B[2m${timestamp}\u001B[22m${gap}`;
+  if (kind === "status" || kind === "warning") {
+    return `${prefix}\u001B[${style}m${marker}${separator}${description}\u001B[0m`;
+  }
+  return `${prefix}\u001B[${style}m${marker}\u001B[39m${separator}${worker === undefined ? "" : `\u001B[36m${worker}\u001B[39m`}${kind === "message" ? `\u001B[1m${description}\u001B[22m` : description}`;
 }
 
 function ratio({ completed, total }: { completed: number; total: number }) {

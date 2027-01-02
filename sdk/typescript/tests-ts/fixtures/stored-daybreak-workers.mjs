@@ -51,7 +51,7 @@ process.env.OPENAI_BASE_URL = `${server.url}v1`;
 if (process.argv[4] === "--local-provider") {
   await writeFile(
     join(process.env.CODEX_HOME, "config.toml"),
-    `openai_base_url = "${server.url}v1"\nchatgpt_base_url = "${server.url}"\n`,
+    `analytics.enabled = false\nopenai_base_url = "${server.url}v1"\nchatgpt_base_url = "${server.url}"\n`,
   );
 }
 const executor = new CodexSdkWorkerExecutor({

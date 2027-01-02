@@ -1,3 +1,4 @@
+import { providerEnvironmentNames } from "./launch-profile-files.js";
 import { nodeErrorCode } from "./record.js";
 import type { ScanPricingContext } from "./cost-model.js";
 import { randomUUID } from "node:crypto";
@@ -221,7 +222,7 @@ export function validateScanCyberAccessProgram(
     );
 }
 
-function providerEntry(config: Readonly<JsonObject>, id: unknown) {
+export function providerEntry(config: Readonly<JsonObject>, id: unknown) {
   const providers = config["model_providers"];
   const entry =
     typeof id === "string" && isObject(providers) ? providers[id] : undefined;
@@ -325,6 +326,7 @@ export function scanProviderAuth(
     modelProvider,
     providerEnvKey,
     providerManaged,
+    headerKeys: providerManaged ? providerEnvironmentNames({ provider }) : [],
     commandAuth: provider?.["auth"] != null,
   };
 }
@@ -347,11 +349,9 @@ export function resolveCommandAuthConfig(
 }
 
 function resolveCommandDirectory(auth: JsonObject, home: string) {
-  const cwd = auth["cwd"];
-  if (cwd == null || (typeof cwd === "string" && !/^~(?:[/\\]|$)/u.test(cwd))) {
-    return { ...auth, cwd: resolve(home, cwd ?? ".") };
-  }
-  return auth;
+  const resolved = { ...auth, cwd: auth["cwd"] ?? "." };
+  resolveConfigPath(resolved, "cwd", home);
+  return resolved;
 }
 
 /** Only the selected helper needs an override when leaving the user's working directory. */
@@ -777,6 +777,14 @@ export async function loadCodexConfig(
   };
 }
 
+/** @internal A partial Windows table must retain the default sandbox. */
+export function windowsSandboxConfig(value: JsonValue | undefined) {
+  return deepMerge(
+    { windows: DEFAULT_CODEX_CONFIG["windows"]! },
+    { windows: value ?? {} },
+  )["windows"]!;
+}
+
 /** @internal Preserve existing native Windows backend selections. */
 export function normalizeLegacyWindowsSandboxOverride(
   overrides: JsonObject,
@@ -837,10 +845,8 @@ export async function writePrivateConfig(
   const parent = dirname(path);
   await mkdir(parent, { recursive: true, mode: 0o700 });
   const temporary = join(parent, `.${randomUUID()}.config.toml.tmp`);
-  let created = false;
+  const handle = await open(temporary, "wx", 0o600);
   try {
-    const handle = await open(temporary, "wx", 0o600);
-    created = true;
     try {
       await handle.chmod(0o600);
       await handle.writeFile(contents, "utf8");
@@ -849,11 +855,9 @@ export async function writePrivateConfig(
       await handle.close();
     }
     await rename(temporary, path);
-    created = false;
-  } finally {
-    if (created) {
-      await unlink(temporary).catch(() => undefined);
-    }
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined);
+    throw error;
   }
 }
 
@@ -1016,7 +1020,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
-  const prototype = Object.getPrototypeOf(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
 

@@ -17,6 +17,14 @@ const parentUsage = {
   reasoning_output_tokens: 0,
 };
 const childUsage = { ...parentUsage, input_tokens: 90, output_tokens: 7 };
+const completeMeasurement = {
+  coverage: "complete",
+  threadCount: 2,
+  missingThreadCount: 0,
+  usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
+  // At $5 per million uncached input and $30 per million output tokens.
+  cost: { model: "gpt-5.6-sol", estimatedUsdRange: { min: 0.0008 } },
+};
 describe("standalone validation usage", () => {
   const { validationClient, assessment } = createValidationFixtures();
   type ValidationEnding = "completed" | "failed" | "canceled" | "invalid";
@@ -119,19 +127,10 @@ describe("standalone validation usage", () => {
     expect(await client.validate(fixture.options)).toMatchObject(assessment);
     const terminal = fixture.terminal();
     const { events } = await readOperationTelemetry(fixture.stateDirectory);
-    expect(
-      terminal.measurement?.cost?.estimatedUsdRange?.min,
-    ).toBeGreaterThanOrEqual(0);
     expect(events.at(-1)?.measurement).toEqual(terminal.measurement);
     expect(terminal).toMatchObject({
       outcome: "completed",
-      measurement: {
-        cost: { model: "gpt-5.6-sol" },
-        coverage: "complete",
-        threadCount: 2,
-        missingThreadCount: 0,
-        usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
-      },
+      measurement: completeMeasurement,
     });
   });
 
@@ -164,13 +163,7 @@ describe("standalone validation usage", () => {
       );
       expect(fixture.terminal()).toMatchObject({
         outcome: ending === "canceled" ? "canceled" : "failed",
-        measurement: {
-          coverage: "complete",
-          cost: { model: "gpt-5.6-sol" },
-          threadCount: 2,
-          missingThreadCount: 0,
-          usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
-        },
+        measurement: completeMeasurement,
       });
     },
   );

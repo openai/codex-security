@@ -1,4 +1,5 @@
 import type { AgentType, McpServerConfig } from "add-mcp";
+import { z } from "incur";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -29,14 +30,43 @@ const agentAliases: Readonly<Record<string, AgentType>> = {
   "pi-agent": "pi",
 };
 
-type Launcher = {
-  command?: string | undefined;
-  exec?: string | undefined;
-  package?: string | undefined;
-  arg?: string[] | undefined;
-};
+export const mcpRegistrationOptions = z.object({
+  agent: z
+    .array(z.string().min(1))
+    .optional()
+    .describe("Select an agent. Repeat for additional agents."),
+  all: z
+    .boolean()
+    .optional()
+    .describe("Register all compatible clients in the selected scope."),
+  exec: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Executable name or path, passed literally."),
+  package: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Run this npm package with npx."),
+  arg: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Argument passed literally to --exec or --package. Repeat in order; use --arg=VALUE for flags.",
+    ),
+  command: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      "Launcher command line or HTTP(S) URL. For literal arguments use --exec and --arg.",
+    ),
+});
 
-function mcpServerConfig(options: Launcher): McpServerConfig {
+type McpOptions = z.infer<typeof mcpRegistrationOptions>;
+
+function mcpServerConfig(options: McpOptions): McpServerConfig {
   const { command, exec, package: pkg, arg = [] } = options;
   if ([command, exec, pkg].filter((value) => value !== undefined).length > 1)
     throw new Error("Choose one of --exec, --package or --command.");
@@ -104,10 +134,7 @@ async function resolveConfig(file: string, root?: string) {
 
 export async function registerMcp(
   cliName: string,
-  options: Launcher & {
-    agent?: string[] | undefined;
-    all?: boolean | undefined;
-  },
+  options: McpOptions,
   local: boolean,
 ) {
   const requested = options.agent ?? [];

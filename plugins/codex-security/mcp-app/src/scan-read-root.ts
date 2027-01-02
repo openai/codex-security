@@ -28,16 +28,25 @@ import {
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import { portableRelativePath } from "./contract-values.ts";
 import { fsPath } from "./helpers/helper-files.ts";
-import { ancestors } from "./helpers/inventory-paths.ts";
-import { windowsUnsafePathComponent } from "./windows-path.ts";
+import { ancestors, isSourceMetadata } from "./helpers/inventory-paths.ts";
+import {
+  isWindowsUnsafePathComponent,
+  windowsUnsafePathComponent,
+} from "./windows-path.ts";
 
 const linux = process.platform === "linux";
 const windows = process.platform === "win32";
+
+// Report locations can refer to metadata, Windows streams or devices.
+export function unsafeSourceLocation(path: string) {
+  if (isSourceMetadata(path.toLowerCase())) return true;
+  return windows && path.split("/").some(isWindowsUnsafePathComponent);
+}
+
 // Darwin's O_NOFOLLOW_ANY rejects links in every component of the lookup.
 const noFollow =
   process.platform === "darwin" ? 0x20000000 : (constants.O_NOFOLLOW ?? 0);
-export const fileFlags =
-  constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
+const fileFlags = constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
 // Linux O_PATH permits traversal through search-only directories.
 const searchDirectoryFlags =
   (linux ? 0x200000 | noFollow : fileFlags) | constants.O_DIRECTORY;
@@ -224,7 +233,8 @@ function heldFile(descriptor: number) {
     },
     async readAndClose() {
       const chunks: Buffer[] = [];
-      for await (const chunk of this.takeReadStream()) chunks.push(chunk);
+      const stream: AsyncIterable<Buffer> = this.takeReadStream();
+      for await (const chunk of stream) chunks.push(chunk);
       return Buffer.concat(chunks);
     },
   };
@@ -430,12 +440,16 @@ function versionKey(info?: BigIntStats) {
   return info ? versionFields.map((key) => info[key]).join(":") : "";
 }
 
-function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
+export function sameFileMetadata(a?: BigIntStats, b?: BigIntStats) {
   return metadataFields.every((key) => a?.[key] === b?.[key]);
 }
 
 export function sameVersion(a?: BigIntStats, b?: BigIntStats) {
   return versionFields.every((key) => a?.[key] === b?.[key]);
+}
+
+export function changedVersionFields(before: BigIntStats, after: BigIntStats) {
+  return versionFields.filter((key) => before[key] !== after[key]);
 }
 
 export function openScanReadRoot(

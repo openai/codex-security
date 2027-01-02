@@ -46,12 +46,14 @@ async function resolveWindowsExecutable(
   candidate: string,
   path: string,
   repository: string,
-  campaign = false,
+  mode?: "campaign" | "hosted",
 ) {
   const env = { Path: path, KEEP: "ok" };
   if (windows) {
     const select = () => resolveTrustedExecutable(candidate, env, repository);
-    return campaign
+    if (mode === "hosted")
+      return inspectTrustedExecutable(candidate, env, repository, mode);
+    return mode === "campaign"
       ? withProtectedExecutableRoots([repository], select)
       : select();
   }
@@ -62,13 +64,13 @@ async function resolveWindowsExecutable(
       "-e",
       `
     Object.defineProperty(process,"platform",{value:"win32"});
-    const {resolveTrustedExecutable,withProtectedExecutableRoots}=await import(process.argv[1]);
-    const [candidate,env,root,campaign]=JSON.parse(process.argv[2]);
+    const {inspectTrustedExecutable,resolveTrustedExecutable,withProtectedExecutableRoots}=await import(process.argv[1]);
+    const [candidate,env,root,mode]=JSON.parse(process.argv[2]);
     const select=()=>resolveTrustedExecutable(candidate,env,root);
-    console.log(JSON.stringify(await (campaign?withProtectedExecutableRoots([root],select):select())));
+    console.log(JSON.stringify(await (mode==="hosted"?inspectTrustedExecutable(candidate,env,root,mode):mode==="campaign"?withProtectedExecutableRoots([root],select):select())));
     `,
       module,
-      JSON.stringify([candidate, env, repository, campaign]),
+      JSON.stringify([candidate, env, repository, mode]),
     ],
     { encoding: "utf8" },
   );
@@ -317,6 +319,22 @@ posix(
   },
 );
 
+test("hosted Windows Git skips a directory with a checkout-owned batch alias", async () => {
+  const { root, repository, trusted } = await fixture();
+  await binary(join(root, "git.exe"));
+  await binary(join(trusted, "git.exe"));
+  await binary(join(repository, "git.cmd"));
+  await symlink(join(repository, "git.cmd"), join(root, "git.cmd"), "file");
+  const command = await resolveWindowsExecutable(
+    "git",
+    [root, trusted].join(delimiter),
+    repository,
+    "hosted",
+  );
+  expect(command?.environment["PATH"]).toBe(trusted);
+  expect(command?.executable).toBe(join(trusted, "git.exe"));
+});
+
 test("Windows selects only native invocation suffixes and rejects canonical batch targets", async () => {
   const { root, repository, trusted } = await fixture();
   for (const name of ["git", "git.cmd", "git.bat", "git.exe.exe"])
@@ -354,7 +372,7 @@ test.skipIf(!windows)(
     const result = await resolveTrustedExecutable(
       "tool",
       {
-        pAtH: [repository, alias, trusted]
+        pAtH: [repository, alias, "a;" + root + ";b", trusted]
           .map((v) => '"' + v + '"')
           .join(delimiter),
         PATHEXT,
@@ -399,7 +417,7 @@ test("Windows campaign children exclude direct, relayed and linked-parent tool p
     "git",
     [pending, aliases, nodeAliases, tools].join(delimiter),
     source,
-    true,
+    "campaign",
   );
   expect(command).toEqual({
     executable: join(tools, "git.exe"),

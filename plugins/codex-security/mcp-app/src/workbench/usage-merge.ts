@@ -121,40 +121,31 @@ function best(readings: Fields[]) {
     .reduce((a, b) => (time(a.observedAt) > time(b.observedAt) ? a : b));
 }
 
-function priceMatches(cost: Fields, usage: Fields) {
-  const inputs = count(cost.inputTokens),
-    outputs = count(cost.outputTokens);
-  if (
-    inputs + outputs !== usage.totalTokens ||
-    inputs !== usage.inputTokens ||
-    outputs !== usage.outputTokens ||
-    count(cost.cachedInputTokens) !== usage.cachedInputTokens
-  )
-    return false;
-  const writes = count(cost.cacheWriteInputTokens);
-  return usage.cacheWriteInputTokensReported === false
-    ? writes >= count(usage.cacheWriteInputTokens)
-    : writes === usage.cacheWriteInputTokens;
-}
-
 function selectCost(observations: Fields[], usage: Fields) {
   const estimates = observations.flatMap((item) => {
-    if (!isRecord(item.cost)) return [];
+    const { cost } = item;
+    if (!isRecord(cost)) return [];
     const at =
       "costObservedAt" in item
         ? item.costObservedAt
         : isRecord(item.usage)
           ? item.usage.observedAt
           : undefined;
-    const matches = Number(priceMatches(item.cost, usage));
-    const tokens = count(
-      count(item.cost.inputTokens) + count(item.cost.outputTokens),
-    );
-    return [{ cost: item.cost, at, matches, tokens }];
+    const tokens = count(count(cost.inputTokens) + count(cost.outputTokens));
+    const matches =
+      tokens === usage.totalTokens &&
+      cost.inputTokens === usage.inputTokens &&
+      cost.outputTokens === usage.outputTokens &&
+      count(cost.cachedInputTokens) === usage.cachedInputTokens &&
+      (usage.cacheWriteInputTokensReported === false
+        ? count(cost.cacheWriteInputTokens) >=
+          count(usage.cacheWriteInputTokens)
+        : count(cost.cacheWriteInputTokens) === usage.cacheWriteInputTokens);
+    return [{ cost, at, matches, tokens }];
   });
   if (!estimates.length) return;
   return estimates.reduceRight((latest, earlier) => {
-    const match = earlier.matches - latest.matches;
+    const match = Number(earlier.matches) - Number(latest.matches);
     const quality =
       (usage.coverage === "complete" ? match : 0) ||
       earlier.tokens - latest.tokens ||

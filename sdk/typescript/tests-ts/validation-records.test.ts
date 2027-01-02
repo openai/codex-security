@@ -1,5 +1,4 @@
 import { expect, mock, test } from "bun:test";
-import { PassThrough } from "node:stream";
 import { main } from "../src/cli.js";
 import { DEFAULT_CODEX_CONFIG } from "../src/config.js";
 import { bundledPluginRoot } from "../src/runtime.js";
@@ -10,6 +9,7 @@ import {
   type ValidationReviewRequest,
 } from "../src/validation-records.js";
 import { capture, dependencies } from "./cli-fixtures.js";
+import { recordsHost } from "./support/records-host.js";
 import { rejecting, throwing } from "./support/errors.js";
 
 const input: ValidateRecordsInput = {
@@ -75,39 +75,30 @@ test("aborts a stuck host review and passes cancellation to the host", async () 
 test.each([undefined, "", " synthetic-effort "])(
   "validate --records sends effort %p and source context to one host review",
   async (effort) => {
-    const stdin = new PassThrough();
-    const send = (message: unknown) =>
-      stdin.write(JSON.stringify(message) + "\n");
-    const reviews: ValidationReviewRequest[] = [];
-    const replies: unknown[] = [];
-    const stdout = new PassThrough();
-    stdout.on("data", (chunk: Buffer) => {
-      const message = JSON.parse(chunk.toString());
-      if (message.method === "review.run") {
-        expect(message.id).toBe(message.params.requestId);
-        reviews.push(message.params);
-        queueMicrotask(() => send({ jsonrpc: "2.0", id: message.id, result }));
-      } else replies.push(message);
-    });
+    const host = recordsHost<ValidationReviewRequest>(({ id }, send) =>
+      send({ id, result }),
+    );
     const deps = dependencies();
-    deps.recordsInput = stdin;
+    deps.recordsInput = host.input;
     deps.runCodex = mock(throwing("Local execution is forbidden"));
     const stderr = capture(true);
     const completion = main(
       ["validate", "--records=true"],
-      stdout,
+      host.output,
       stderr.stream,
       deps,
     );
-    send({
-      jsonrpc: "2.0",
+    host.send({
       id: "validation",
       method: "run",
       params: { ...input, model: "example-model", effort },
     });
     expect(await completion).toBe(0);
-    expect(reviews).toHaveLength(1);
-    const review = reviews[0]!;
+    expect(host.messages).toHaveLength(2);
+    const request = host.messages[0]!;
+    const review = request.params!;
+    expect(request.method).toBe("review.run");
+    expect(request.id).toBe(review.requestId);
     expect(review).toMatchObject({
       model: "example-model",
       effort: effort ?? DEFAULT_CODEX_CONFIG["model_reasoning_effort"],
@@ -125,16 +116,13 @@ test.each([undefined, "", " synthetic-effort "])(
       expect(review.prompt).toContain(JSON.stringify(value));
       expect(review.trustedInstructions).not.toContain(JSON.stringify(value));
     }
-    expect(replies).toEqual([
-      {
-        jsonrpc: "2.0",
-        id: "validation",
-        result: { status: "completed", result },
-      },
-    ]);
+    expect(host.messages[1]).toEqual({
+      jsonrpc: "2.0",
+      id: "validation",
+      result: { status: "completed", result },
+    });
     expect(deps.runCodex).not.toHaveBeenCalled();
     expect(stderr.text()).toBe("");
-    stdin.destroy();
   },
 );
 
