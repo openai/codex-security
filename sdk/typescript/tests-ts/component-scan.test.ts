@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import type { CodexSecurityConfig } from "../src/config.js";
 import { Thread } from "@openai/codex-sdk";
 import * as cyberAccess from "../src/scan-cyber-access.js";
 import { requestMetadata } from "./support/request-metadata.js";
@@ -2421,6 +2423,70 @@ test("CLI writes a reusable component plan with safe replay options", async () =
   expect(occupied.stderr).toContain(
     "Choose a new or empty directory with --output-dir",
   );
+});
+
+test("one accepted model choice reaches planning, both workers and matching", async () => {
+  const paths = await fixture();
+  const { runCli, stderr } = createCliTest(main, { stderr: true });
+  const seen: string[] = [];
+  const deps = dependencies({ currentDirectory: paths.root });
+  deps.scanInput = Object.assign(new EventEmitter(), {
+    isTTY: true,
+    isRaw: false,
+    setRawMode(value: boolean) {
+      this.isRaw = value;
+    },
+  });
+  const confirm = mock(async () => true);
+  deps.scanModelPrompt = { isInteractive: () => true, confirm };
+  deps.scanModels = async () =>
+    ["scan-old", "scan-new"].map((model, index) => ({
+      id: model,
+      model,
+      hidden: false,
+      upgrade: index ? null : "scan-new",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "high" },
+        { reasoningEffort: "xhigh" },
+      ],
+    }));
+  function check(stage: string, config?: CodexSecurityConfig) {
+    expect(config?.codexOverrides).toMatchObject({
+      model: "scan-new",
+      model_reasoning_effort: "xhigh",
+    });
+    seen.push(stage);
+  }
+  deps.planComponents = async (_repo, options) => {
+    check("plan", options?.config);
+    return { components: pair };
+  };
+  const create = client();
+  deps.createSecurity = (config) => {
+    check("scan", config);
+    return create(config);
+  };
+  deps.matchFindings = async (_input, options) => {
+    check("match", options?.config);
+    return noMatches;
+  };
+  const code = await runCli(
+    [
+      "scan-components",
+      paths.repository,
+      "--auto",
+      "--output-dir",
+      paths.outputDir,
+      "--model",
+      "scan-old",
+      "--effort",
+      "high",
+    ],
+    deps,
+  );
+  expect(code, stderr.text()).toBe(0);
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(seen).toEqual(["plan", "scan", "scan", "match"]);
 });
 
 test.each([

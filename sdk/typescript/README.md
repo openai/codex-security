@@ -56,6 +56,9 @@ to [check installed and locked dependencies](docs/dependency-scans.md).
 cs scan .
 ```
 
+Before a scan, the CLI can [suggest a model or reasoning change](docs/cli.md#scan-model-suggestions).
+Accepting applies it to this command only. The default is to keep your settings.
+
 To scan only committed changes from `origin/main` to `HEAD`, run
 `cs scan . --diff origin/main`. A completed scan exits with code `0` by default,
 even when it finds vulnerabilities. Add `--fail-on-severity high` to exit with

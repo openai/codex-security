@@ -632,6 +632,13 @@ class AppServerPreflightClient {
     });
     this.stdoutLines.on("line", (line) => this.consumeStdoutLine(line));
     this.stdoutLines.on("error", this.onStdioError);
+    // A catalog helper can close stdout without exiting. Leave worker exit
+    // diagnostics to the child close handler, which includes status and signal.
+    if (options.context === "scan-catalog") {
+      this.stdoutLines.on("close", () => {
+        if (!this.closed) this.fail(codexExecutableStdioError(options));
+      });
+    }
     this.child.stdin.on("error", this.onStdioError);
     this.child.on("error", (error) => {
       this.fail(codexExecutableStartError(options, error));
@@ -800,7 +807,7 @@ class AppServerPreflightClient {
       return;
     }
     const id = message.id;
-    if (typeof id !== "number") {
+    if (typeof id !== "number" || typeof message.method === "string") {
       // Notifications and server-initiated requests are irrelevant to this
       // read-only preflight. We never answer them or start a turn.
       return;

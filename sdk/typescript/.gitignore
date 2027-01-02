@@ -34,6 +34,7 @@
 /src/windows-path.ts
 /src/xml-encoding.ts
 /src/cli-daybreak.ts
+/src/scan-model-advice.ts
 /src/codex-prompt.ts
 /src/deep-scan-defaults.ts
 /src/deep-scan/session-schema.ts

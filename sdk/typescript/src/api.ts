@@ -4012,6 +4012,9 @@ export class CodexSecurity {
           lastProgress === undefined
             ? basePrompt
             : `${basePrompt}\nThe SDK's current in-scope file-count estimate is ${lastProgress.filesTotal}; use it for scan progress unless exact scoped-source enumeration establishes a different total before review begins.`;
+        if (this.#surface === "cli")
+          prompt +=
+            "\nThe CLI already handled model and reasoning guidance for this scan.";
         if (hosted && skillName === "security-scan")
           prompt +=
             "\nFinish in this turn. Wait for outstanding reviews and draft saves, then submit the full record_codex_security_scan_draft with complete:true, even with zero findings. Before returning, verify scan-manifest.json and findings.json exist and scan.complete is not false (omitted is valid). If a later save reopened the draft, review the new work and save again. Preserve unresolved items and leave blocked reviews incomplete.";

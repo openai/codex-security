@@ -357,6 +357,23 @@ sign-in recently changed. Otherwise run `codex-security logout`, then
 Some cybersecurity requests and protected findings require
 [Trusted Access for Cyber](https://chatgpt.com/cyber).
 
+### Scan model suggestions
+
+Before a new scan, the CLI can warn about a Cyber model other than Astra,
+suggest a visible upgrade listed by Codex, or suggest `xhigh` when your
+reasoning effort is lower. A single confirmation defaults to **No**. Accepting
+applies the changes to this command, including component planning, workers,
+and matching. Saved settings and the SDK defaults stay unchanged.
+
+Named upgrades require an available native catalog for the selected identity
+and support for the current effort. An explicit Cyber access program keeps
+the selected model. Cost-limited scans keep their model if the upgrade has
+no price. If the catalog is unavailable, check that your model supports
+`xhigh` before accepting an effort change.
+
+Headless, CI, JSON and noninteractive runs can warn on stderr without
+changing settings. Dry runs, mock scans and resumed scans skip the check.
+
 ### Daybreak opt-in
 
 Use `--codex daybreak=true` for native Codex selection. This can choose Red

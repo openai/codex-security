@@ -43,6 +43,8 @@ import {
 import { notify } from "./value.js";
 
 interface ScanCyberAccessOptions {
+  /** Inspect the same policy-approved route without selecting a program. */
+  inspectCatalog?: (request: AppServerRequest) => Promise<void>;
   command: CodexCommand;
   cwd: string;
   environment: Record<string, string>;
@@ -177,7 +179,12 @@ async function catalogProgram(
   request: AppServerRequest,
   warn: ScanCyberAccessOptions["onWarning"],
   workflow: ScanCyberAccessOptions["workflow"] = "scan",
-): Promise<CyberAccessProgram> {
+  inspectCatalog?: ScanCyberAccessOptions["inspectCatalog"],
+): Promise<CyberAccessProgram | undefined> {
+  if (inspectCatalog) {
+    await inspectCatalog(request);
+    return;
+  }
   const lookup = modelCyberAccessPrograms(model, request);
   const programs = await (workflow === "skill"
     ? lookup.catch(() => undefined)
@@ -233,6 +240,7 @@ async function readWorkspaceCatalog(
     environment,
     config,
     workflow,
+    inspectCatalog,
   }: ScanCyberAccessOptions,
   route: {
     apiKey?: string;
@@ -274,7 +282,13 @@ async function readWorkspaceCatalog(
   if (typeof settings["model"] === "string") model = settings["model"];
   if (!apiKey && !masked)
     return {
-      program: await catalogProgram(model, request, onWarning, workflow),
+      program: await catalogProgram(
+        model,
+        request,
+        onWarning,
+        workflow,
+        inspectCatalog,
+      ),
     };
 
   const layers = ((response["layers"] ?? []) as ConfigLayer[]).filter(
@@ -454,6 +468,7 @@ export async function resolveScanCyberAccessProgram(
         request,
         options.onWarning,
         options.workflow,
+        options.inspectCatalog,
       );
     if ("catalogFile" in workspace) {
       if (workspace.catalogFile)

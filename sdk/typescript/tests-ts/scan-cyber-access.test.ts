@@ -13,6 +13,7 @@ import {
   type JsonObject,
 } from "../src/config.js";
 import { restoreProviderProfile } from "../src/provider-profile.js";
+import { readScanModels } from "../src/scan-model-advice.js";
 import { resolveScanCyberAccessProgram } from "../src/scan-cyber-access.js";
 import * as runtime from "../src/runtime.js";
 import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
@@ -82,7 +83,7 @@ function keyEnvironment() {
 
 type SelectorOptions = Pick<
   Parameters<typeof resolveScanCyberAccessProgram>[0],
-  "command" | "environment" | "nativeProfile" | "onWarning"
+  "command" | "environment" | "nativeProfile" | "onWarning" | "inspectCatalog"
 >;
 function select(
   model: string,
@@ -118,6 +119,25 @@ async function scanFixture() {
     resolveScanCyberAccessProgram,
   };
 }
+
+test("scan model guidance reads native picker metadata under the selected identity", async () => {
+  for (const environment of [stored.environment, {}]) {
+    const names: string[] = [];
+    await select(
+      "gpt-test",
+      {},
+      {
+        environment,
+        inspectCatalog: async (request) => {
+          for (const item of await readScanModels(request))
+            names.push(item.model);
+        },
+      },
+    );
+    expect(names).toContain("gpt-test");
+    expect(names.includes("chatgpt-only")).toBe("CODEX_API_KEY" in environment);
+  }
+});
 
 test("bundled scans use available model programs even with remote discovery disabled", async () => {
   const offline = {

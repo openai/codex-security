@@ -1,4 +1,14 @@
 #!/usr/bin/env node
+import {
+  scanModelAdvice,
+  readScanModels,
+  type CatalogModel,
+} from "./scan-model-advice.js";
+import { providerModelPricing } from "./cost-model.js";
+import {
+  environmentApiKey,
+  scanHelperEnvironment,
+} from "./scan-environment.js";
 import { preloadIntegrationClients } from "./integration-clients.js";
 import { windowsSandbox } from "./windows-sandbox.js";
 import { lfsSnapshot, worktreeConfig } from "./git-worktree.js";
@@ -2001,6 +2011,8 @@ interface CliDependencies {
   policyPrompt?: PolicyPrompt;
   environment: NodeJS.ProcessEnv;
   hasStoredChatGPTSignIn?: (signal?: AbortSignal) => Promise<boolean>;
+  scanModelPrompt?: Pick<BulkScanPrompt, "isInteractive" | "confirm">;
+  scanModels?: typeof scanModels;
   scanAuthenticationPrompt?: Pick<BulkScanPrompt, "isInteractive" | "select">;
   scanInput?: ConstructorParameters<typeof ScanDashboard>[1]["input"];
   publishPrompt?: Pick<BulkScanPrompt, "isInteractive" | "select"> &
@@ -2261,6 +2273,7 @@ export function nativeSkillRunner(): CliDependencies["runCodex"] {
 }
 
 const DEFAULT_DEPENDENCIES: Omit<CliDependencies, "runCodex"> = {
+  scanModels,
   createSecurity: (config, onDeepScanDiagnostic) =>
     new CodexSecurity(config, undefined, {
       surface: "cli",
@@ -7811,6 +7824,22 @@ export async function main(
                     ).replace(/^\uFEFF/u, ""),
                   ),
                 ).components;
+          if (!options.planOnly)
+            await chooseScanSettings(
+              config,
+              {
+                repository,
+                auth: settings.auth,
+                signal,
+                interactive: !options.headless && !isJsonFormat(format),
+                costLimited:
+                  settings.maxCostUsd !== undefined ||
+                  options.maxTotalCost !== undefined,
+                cyberAccessProgram: settings.cyberAccessProgram,
+              },
+              errorOutput,
+              dependencies,
+            );
           if (
             !options.headless &&
             !options.planOnly &&
@@ -8005,7 +8034,13 @@ export async function main(
           );
         } catch (error) {
           stopDashboard();
-          failCommand(error, interruptedExitCode(signal));
+          failCommand(
+            error,
+            interruptedExitCode(signal) ??
+              (error instanceof Error && error.name === "ExitPromptError"
+                ? 130
+                : undefined),
+          );
         } finally {
           stopDashboard();
           removeSignals();
@@ -8137,6 +8172,35 @@ export async function main(
                   ]),
                 );
           let matchingNoticePending = options.maxTotalCost !== undefined;
+          const config: CodexSecurityConfig = {
+            codexOverrides: resolveNativeConfig(
+              project?.input.codex,
+              await parseScanCodexOverrides(
+                options,
+                dependencies.environment,
+                project?.input.codex,
+              ),
+            ).codexOverrides,
+            pluginPath: options.pluginPath,
+            // Only needed to verify manifests written before the migration.
+            pythonPath: options.python,
+          };
+          if (!options.recover)
+            await chooseScanSettings(
+              config,
+              {
+                repository: currentDirectory,
+                auth: settings.auth,
+                signal,
+                interactive: !isJsonFormat(format),
+                costLimited:
+                  settings.maxCostUsd !== undefined ||
+                  options.maxTotalCost !== undefined,
+                cyberAccessProgram: settings.cyberAccessProgram,
+              },
+              errorOutput,
+              dependencies,
+            );
           const result = await runMultiscan({
             ...selection,
             environment: dependencies.environment,
@@ -8152,19 +8216,7 @@ export async function main(
             scanPromptFile: settings.scanPromptFile,
             validationPromptFile: settings.validationPromptFile,
             postScanPromptFile: settings.postScanPromptFile,
-            config: {
-              codexOverrides: resolveNativeConfig(
-                project?.input.codex,
-                await parseScanCodexOverrides(
-                  options,
-                  dependencies.environment,
-                  project?.input.codex,
-                ),
-              ).codexOverrides,
-              pluginPath: options.pluginPath,
-              // Only needed to verify manifests written before the migration.
-              pythonPath: options.python,
-            },
+            config,
             createSecurity: dependencies.createSecurity,
             ...(options.recover
               ? {
@@ -15354,6 +15406,171 @@ function diagnosticValue(value: unknown): string {
   );
 }
 
+// Use the native catalog's policy, identity and routing checks. A separate
+// HTTP request with a project key would bypass managed discovery settings.
+async function scanModels(
+  config: JsonObject,
+  environment: NodeJS.ProcessEnv,
+  auth: ScanAuthMode | undefined,
+  repository: string,
+  signal: AbortSignal,
+) {
+  const selected = scanHelperEnvironment(environment, auth, config);
+  const key = environmentApiKey(selected);
+  // Until native login has a dedicated home, let the scan prepare it.
+  if (!existsSync(codexSecurityCredentialHome(selected))) return;
+  const root = await realpath(repository);
+  const protectedRoot =
+    (await gitMarkerRoot(root, signal, "outermost")) ?? root;
+  const home = await prepareCodexSecurityCredentialHome(selected, (path) =>
+    requireOutputOutsideRepositories([protectedRoot], path, "runtime"),
+  );
+  return withCredentialHomeLock(
+    home,
+    async () => {
+      let catalog: CatalogModel[] | undefined;
+      await resolveScanCyberAccessProgram({
+        command: resolveCodexCommand(selected),
+        cwd: NEUTRAL_CODEX_CWD,
+        environment: definedEnvironment({
+          ...withoutProviderKeys(selected),
+          CODEX_HOME: home,
+          ...(key && { CODEX_API_KEY: key }),
+        }),
+        config: resolveCodexProfile(config),
+        model: scanModelConfiguration(config).model,
+        signal,
+        inspectCatalog: async (request) => {
+          catalog = await readScanModels(request);
+        },
+      });
+      return catalog;
+    },
+    signal,
+  );
+}
+
+// Resolve once per command before starting a dashboard, planner or workers.
+// Saved settings and the SDK's noninteractive configuration stay untouched.
+async function chooseScanSettings(
+  config: CodexSecurityConfig,
+  settings: {
+    repository: string;
+    effective?: JsonObject;
+    auth?: ScanAuthMode;
+    interactive: boolean;
+    costLimited: boolean;
+    cyberAccessProgram?: ScanOptions["cyberAccessProgram"];
+    signal: AbortSignal;
+  },
+  output: Writable,
+  dependencies: CliDependencies,
+) {
+  const { environment, scanModels } = dependencies;
+  const { signal, auth, repository } = settings;
+  const effective =
+    settings.effective ??
+    (await mergedCodexConfig(config, configuredCodexHome(environment)));
+  const current = scanModelConfiguration(effective);
+  const resolved = resolveCodexProfile(effective);
+  const provider = scanProviderAuth(effective, resolved);
+  const file = resolved["model_catalog_json"];
+  let catalog: CatalogModel[] | undefined;
+  signal.throwIfAborted();
+  if (
+    scanModels &&
+    !settings.cyberAccessProgram &&
+    // The scan resolves relative catalogs from its future output directory.
+    (typeof file !== "string" || isAbsolute(expandHome(file, environment))) &&
+    (provider.modelProvider ?? "openai") === "openai" &&
+    !provider.commandAuth &&
+    !provider.providerManaged
+  ) {
+    try {
+      catalog = await scanModels(
+        effective,
+        environment,
+        auth,
+        repository,
+        AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof AuthenticationRequiredError) throw error;
+      // Optional discovery must not block scanning with the original settings.
+    }
+  }
+  signal.throwIfAborted();
+  const warnings: string[] = [];
+  let advice = scanModelAdvice(current, catalog);
+  if (
+    advice.upgrade &&
+    settings.costLimited &&
+    !providerModelPricing(
+      advice.upgrade,
+      scanPricingContext(effective, environment),
+    )
+  ) {
+    warnings.push(
+      `Keeping ${current.model} because ${advice.upgrade} has no price for the configured cost limit.`,
+    );
+    advice = scanModelAdvice(
+      current,
+      catalog?.filter(
+        (row) => row.model === current.model || row.id === current.model,
+      ),
+    );
+  }
+  const { warning, upgrade, xhigh } = advice;
+  if (warning) warnings.unshift(warning);
+  if (upgrade)
+    warnings.push(`${upgrade} is available as an upgrade to ${current.model}.`);
+  const qualifier = xhigh === "unknown" ? " if your model supports it" : "";
+  if (xhigh)
+    warnings.push(
+      `The configured reasoning effort is ${current.reasoningEffort}. Consider xhigh reasoning${qualifier}.`,
+    );
+  if (warnings.length)
+    writeOptionalDiagnostic(
+      output,
+      `${CLI_NAME}: warning: ${diagnosticValue(warnings.join(" "))}\n`,
+    );
+  if (
+    (!upgrade && !xhigh) ||
+    !settings.interactive ||
+    environment["CI"] !== undefined ||
+    environment["TERM"] === "dumb" ||
+    output.isTTY !== true ||
+    !(dependencies.scanInput ?? process.stdin).isTTY
+  )
+    return current;
+  const prompt = dependencies.scanModelPrompt ?? createTerminalPrompt(output);
+  if (!prompt.isInteractive()) return current;
+  const suggestion = [upgrade, xhigh && "xhigh reasoning"]
+    .filter(Boolean)
+    .join(" with ");
+  const accepted = await abortable(
+    () =>
+      prompt.confirm(
+        `Use ${diagnosticValue(suggestion)}${qualifier} for this command?`,
+        false,
+        signal,
+      ),
+    signal,
+  );
+  signal.throwIfAborted();
+  if (!accepted) return current;
+  const overrides = structuredClone(config.codexOverrides ?? {});
+  const target = selectedScanProfile(overrides) ?? overrides;
+  if (upgrade) target["model"] = upgrade;
+  if (xhigh) target["model_reasoning_effort"] = "xhigh";
+  config.codexOverrides = overrides;
+  return {
+    model: upgrade ?? current.model,
+    reasoningEffort: xhigh ? "xhigh" : current.reasoningEffort,
+  };
+}
+
 async function chooseInteractiveAuthentication(
   options: {
     auth: ScanAuthMode | undefined;
@@ -15640,6 +15857,31 @@ async function executeScan(
           providerAuth,
           arguments_.dryRun,
         );
+    if (
+      !arguments_.dryRun &&
+      !arguments_.mock &&
+      arguments_.resumeScanId === undefined
+    ) {
+      const selected = await chooseScanSettings(
+        config,
+        {
+          effective: effectiveConfiguration,
+          repository,
+          auth,
+          signal: preparationAbortController.signal,
+          interactive:
+            interactive &&
+            !arguments_.headless &&
+            arguments_.parentScanId === undefined,
+          costLimited: arguments_.maxCostUsd !== undefined,
+          cyberAccessProgram: arguments_.cyberAccessProgram,
+        },
+        errorOutput,
+        dependencies,
+      );
+      explicitScanModel ||= selected.model !== effectiveModel.model;
+      effectiveModel = selected;
+    }
     diagnostic("scan.configuration", {
       cli_version: VERSION,
       bundled_plugin_version: BUNDLED_PLUGIN_VERSION,

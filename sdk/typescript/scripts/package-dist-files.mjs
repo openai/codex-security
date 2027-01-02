@@ -30,6 +30,7 @@ export const stagedModules = [
   "preflight-helpers",
   "repository-origin",
   "scan-archive-path",
+  "scan-model-advice",
   "scan-cost-schema",
   "scan-time-budget",
   "sqlite",
