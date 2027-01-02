@@ -19,8 +19,7 @@ import {
   withCheckout,
   withJudge,
 } from "../src/multi-pass/workspace.js";
-import { git } from "./git-fixture.js";
-import { otherOwnerGit } from "./support/multi-pass.js";
+import { git, otherOwnerGit } from "./git-fixture.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "multi pass role ");
@@ -154,9 +153,11 @@ test.skipIf(process.platform === "win32").each(["file", "environment"])(
       );
     else
       Object.assign(source.environment, {
-        GIT_CONFIG_COUNT: "1",
-        GIT_CONFIG_KEY_0: "safe.directory",
-        GIT_CONFIG_VALUE_0: source.repository,
+        GIT_CONFIG_COUNT: "2",
+        GIT_CONFIG_KEY_0: "http.extraHeader",
+        GIT_CONFIG_VALUE_0: "synthetic-header",
+        GIT_CONFIG_KEY_1: "safe.directory",
+        GIT_CONFIG_VALUE_1: source.repository,
       });
     expect(await proposal(source)).toContain("+new\n");
   },

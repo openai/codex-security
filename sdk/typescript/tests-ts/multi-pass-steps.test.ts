@@ -16,12 +16,11 @@ import { delimiter, join, sep } from "node:path";
 import { flow } from "../src/multi-pass/prompts.js";
 import { runPatchStep } from "../src/multi-pass/steps.js";
 import { main } from "../src/cli.js";
-import { git, initGitFixture } from "./git-fixture.js";
+import { git, initGitFixture, otherOwnerGit } from "./git-fixture.js";
 import { createCliTest } from "./support/cli-run.js";
 import { remediationInput } from "./support/hosted-remediation.mjs";
 import {
   addSubmodule,
-  otherOwnerGit,
   PatchScript,
   patchContext,
 } from "./support/multi-pass.js";

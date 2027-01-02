@@ -22,6 +22,7 @@ import { safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { executablePathForSpawn } from "../executable-path.js";
 import { nullIfMissingFile } from "./host.js";
+import { safeDirectories } from "../git-worktree.js";
 
 // The worker ships beside this module in source, the SDK and the bundled plugin.
 const snapshotPath = join(
@@ -71,18 +72,14 @@ export class CandidateExportError extends CodexSecurityError {}
 const execFile = promisify(execFileCallback);
 
 // Keep the caller's index, hooks, filters and Git configuration out of role checkouts.
-// Reading the caller's own checkout can require their safe.directory setting.
-function gitEnvironment(environment: NodeJS.ProcessEnv, callerConfig = false) {
+function gitEnvironment(environment: NodeJS.ProcessEnv) {
   const env = localToolEnvironment(environment);
-  const isolated = callerConfig ? /^GIT_(?!CONFIG)/iu : /^GIT_/iu;
   for (const name of Object.keys(env))
-    if (isolated.test(name)) delete env[name];
+    if (name.toUpperCase().startsWith("GIT_")) delete env[name];
   Object.assign(env, {
-    ...(!callerConfig && {
-      GIT_CONFIG_NOSYSTEM: "1",
-      // Git for Windows recognizes /dev/null but rejects Node's os.devNull.
-      GIT_CONFIG_GLOBAL: "/dev/null",
-    }),
+    GIT_CONFIG_NOSYSTEM: "1",
+    // Git for Windows recognizes /dev/null but rejects Node's os.devNull.
+    GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_NO_LAZY_FETCH: "1",
     GIT_ALLOW_PROTOCOL: "",
   });
@@ -92,12 +89,9 @@ function gitEnvironment(environment: NodeJS.ProcessEnv, callerConfig = false) {
 export function localGit(
   source: Pick<WorkspaceSource, "git" | "environment" | "signal">,
   cwd: string,
-  {
-    metadata,
-    callerConfig,
-  }: { metadata?: string; callerConfig?: boolean } = {},
+  metadata?: string,
 ) {
-  const env = gitEnvironment(source.environment, callerConfig);
+  const env = gitEnvironment(source.environment);
   return async (...args: string[]) => {
     source.signal.throwIfAborted();
     const { stdout } = await execFile(
@@ -162,11 +156,34 @@ async function readShallowFile(path: string, signal: AbortSignal) {
   }
 }
 
+// Only the two source reads may use the caller's ownership exceptions.
+export async function sourceGit(
+  source: Pick<
+    WorkspaceSource,
+    "git" | "environment" | "signal" | "repository"
+  >,
+  ...args: string[]
+) {
+  const paths = await safeDirectories(
+    source.git,
+    source.environment,
+    source.signal,
+  );
+  return localGit(source, source.repository)(
+    ...paths.flatMap((path) => ["-c", "safe.directory=" + path]),
+    ...args,
+  );
+}
+
 async function gitHistory(source: WorkspaceSource) {
-  const origin = localGit(source, source.repository, { callerConfig: true });
   // Linked worktrees share both the object store and the shallow boundary.
   const common = (
-    await origin("rev-parse", "--path-format=absolute", "--git-common-dir")
+    await sourceGit(
+      source,
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+    )
   ).replace(/\r?\n$/u, "");
   const objects = join(common, "objects");
   const alternates = source.snapshotObjects
@@ -405,7 +422,7 @@ export async function checkout(
 
   async function initializeGit(worktree = repo) {
     const metadata = join(worktree, ".git");
-    const command = localGit(source, worktree, { metadata });
+    const command = localGit(source, worktree, metadata);
     const cache = source.cache ?? {};
     const { alternates, shallow } = await (cache.history ??=
       gitHistory(source));
@@ -571,7 +588,7 @@ export async function checkout(
     exported = undefined;
     const staging = await mkdtemp(join(source.root, "export-git-"));
     const metadata = join(staging, ".git");
-    const capture = localGit(source, repo, { metadata });
+    const capture = localGit(source, repo, metadata);
     const captureIndex = join(metadata, "index");
     try {
       await submodules.verify();
