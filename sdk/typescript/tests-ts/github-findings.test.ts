@@ -3,12 +3,16 @@ import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { importGitHubCodeScanningAlerts } from "../src/github.js";
 import { importGitHubAdvisories } from "../src/github-advisories.js";
-import { validateExternalEvidence } from "../src/external-import-contract.js";
+import {
+  CLOUD_EVIDENCE_BYTES,
+  validateExternalEvidence,
+} from "../src/external-import-contract.js";
 import {
   normalizeGitHubCodeScanningAlerts as alerts,
   normalizeGitHubAdvisories as advisories,
 } from "../src/github-findings.js";
 import type { ImportedGitHubCodeScanningAlert } from "../src/github.js";
+import { projectStoredFinding } from "../src/stored-finding-projection.js";
 
 import {
   githubClient,
@@ -277,6 +281,72 @@ test("maps the selected instance and applies repository-wide dismissal", () => {
     source_finding_id: mainId,
     evidence: { details: { source_status: "dismissed" } },
   });
+});
+
+test("keeps first-seen order when every Semgrep ID also has a CodeQL tag", () => {
+  const row = importedAlert();
+  row.alert.rule.tags = [
+    "CWE-79: XSS",
+    "external/cwe/cwe-089",
+    "external/cwe/cwe-079",
+  ];
+  expect(alerts([row]).findings[0]?.evidence.details?.weakness_ids).toEqual([
+    "CWE-79",
+    "CWE-89",
+  ]);
+});
+
+test("counts each CodeQL and Semgrep CWE once at the Cloud limit", () => {
+  const row = importedAlert();
+  const others = Array.from({ length: 97 }, (_, i) => `CWE-${2000 + i}`);
+  row.alert.rule.tags = [
+    "security",
+    "CWE-089: SQL Injection",
+    "external/cwe/cwe-089",
+    "external/cwe/cwe-1004",
+    "CWE-79: Improper Neutralization of Input",
+    "CWE-89: SQL Injection",
+    "OWASP-A03:2021 - Injection",
+    "LOW CONFIDENCE",
+    ...others,
+  ];
+  const expected = ["CWE-89", "CWE-1004", "CWE-79", ...others];
+  for (const target of ["local", "cloud"] as const) {
+    const { evidence } = alerts([row], target).findings[0]!;
+    expect(evidence.details?.weakness_ids).toEqual(expected);
+  }
+});
+
+test("preserves the original alert and CodeQL IDs when Semgrep IDs exceed the Cloud limit", () => {
+  const extension = { pad: "" };
+  const row = alertWith({ extension });
+  row.alert.rule.tags = ["external/cwe/cwe-089", "CWE-79: XSS"];
+  const base = alerts([row]).findings[0]!.evidence;
+  base.details!.weakness_ids = ["CWE-89"];
+  extension.pad = "x".repeat(
+    CLOUD_EVIDENCE_BYTES - Buffer.byteLength(JSON.stringify(base)),
+  );
+
+  const cloud = alerts([row]);
+  expect(cloud.excluded).toEqual([]);
+  const { evidence } = cloud.findings[0]!;
+  expect(evidence.details?.weakness_ids).toEqual(["CWE-89"]);
+  expect(evidence.source_data).toEqual({ ...row });
+  const local = alerts([row], "local").findings[0]!;
+  expect(local.evidence.details?.weakness_ids).toEqual(["CWE-89", "CWE-79"]);
+  const stored = {
+    provider: "github" as const,
+    sourceFindingId: local.source_finding_id,
+    evidence: local.evidence,
+  };
+  expect(projectStoredFinding(stored, []).findings).toEqual(cloud.findings);
+  // Replay may only remap an exact copy of the original finding.
+  expect(
+    projectStoredFinding({ ...stored, sourceFindingId: "other" }, []).findings,
+  ).toEqual([]);
+
+  extension.pad += "x";
+  expect(alerts([row]).excluded[0]?.reason).toContain("256 KiB");
 });
 
 test("identities distinguish the selected ref and repository across legacy HTML routes", () => {
