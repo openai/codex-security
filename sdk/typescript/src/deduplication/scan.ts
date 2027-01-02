@@ -1,10 +1,11 @@
-import type { Finding } from "../models.js";
+import type { StoredFinding } from "./finding-schema.js";
 import { loadContractWithScanDirectory } from "../contract.js";
 import type { CodexSecuritySurface } from "../api.js";
 import { environmentEntry } from "../auth.js";
 import {
   bundledPluginRoot,
-  runWorkbench,
+  type runWorkbench,
+  type StartCodex,
   codexSecurityStateDirectory,
   canonicalizeModelSafePath,
 } from "../runtime.js";
@@ -27,7 +28,7 @@ import {
 } from "./deduplication-reviewer.js";
 import { FindingsClient, type FindingsRequest } from "../findings-client.js";
 import type { waitForRetry } from "./retry.js";
-import type { FindingSearchScope } from "../finding-retrieval.js";
+import type { FindingSearchScope } from "../finding-store.js";
 import {
   FindingWorkflow,
   scanArtifactDigest,
@@ -111,8 +112,9 @@ export async function deduplicateScanDirectory(
 type DeduplicateScanDependencies = Partial<SavedScanDependencies> & {
   surface?: CodexSecuritySurface;
   environment?: NodeJS.ProcessEnv;
-  reviewer?: DeduplicationReviewer;
+  reviewer?: DeduplicationReviewer<StoredFinding>;
   reviewRunner?: Pick<CodexReviewRunner, "run">;
+  startReviewCodex?: StartCodex;
   resolveReviewEnvironment?: typeof comparisonEnvironment;
   fetch?: FindingsRequest;
   waitForRetry?: typeof waitForRetry;
@@ -281,11 +283,17 @@ async function deduplicateResolvedScan(
     const representatives = new Map(
       Array.from(selectedFindingIds, (id) => [id, id]),
     );
+    // One review partitions findings, even though separate reviews can overlap.
+    const grouped = new Set<string>();
     for (const group of result.duplicateGroups) {
       const representative = group.find((id) => selectedFindingIds.has(id));
       const [canonical] = group;
       if (!canonical || !representative) throw invalid();
-      for (const id of group) representatives.delete(id);
+      for (const id of group) {
+        if (!id || grouped.has(id)) throw invalid();
+        grouped.add(id);
+        representatives.delete(id);
+      }
       representatives.set(canonical, representative);
     }
     const localIds = result.uniqueFindingIds.map((id) => {
@@ -329,14 +337,16 @@ async function deduplicateResolvedScan(
       await client.storeDedupeGroups(groups);
       return result;
     }
-    const reviewEnvironment = dependencies.reviewer
+    const { reviewer } = dependencies;
+    const originalCodexHome = configuredCodexHome(environment);
+    const reviewEnvironment = reviewer
       ? environment
       : await (dependencies.resolveReviewEnvironment ?? comparisonEnvironment)(
           environment,
           undefined,
           options.signal,
         );
-    const reviewConfiguration = dependencies.reviewer
+    const reviewConfiguration = reviewer
       ? {}
       : await modelConfigurationForReview(
           environment,
@@ -347,15 +357,16 @@ async function deduplicateResolvedScan(
       dependencies.reviewRunner ??
       new CodexReviewRunner(
         reviewEnvironment,
-        undefined,
+        dependencies.startReviewCodex,
         options.signal,
         repositoryPath,
         undefined,
         options.onDiagnostic,
         dependencies.surface ?? "sdk",
+        originalCodexHome,
       );
     const privateStatePaths: string[] = [];
-    if (workflow && !dependencies.reviewer) {
+    if (workflow && !reviewer) {
       const root = await canonicalizeModelSafePath(repositoryPath);
       const sqliteHome = await canonicalizeModelSafePath(
         reviewSqliteHome(reviewEnvironment, reviewConfiguration),
@@ -373,18 +384,19 @@ async function deduplicateResolvedScan(
     const source = workflow
       ? await workflow.sourceSnapshot(repositoryPath, { privateStatePaths })
       : undefined;
-    const checkpoints = workflow
-      ? new CheckpointedReviewRunner(
-          workflow,
-          runner,
-          source!,
-          scope,
-          await reviewSettingsDigest(reviewEnvironment, reviewConfiguration),
-          options.onDiagnostic,
-        )
-      : undefined;
+    const checkpoints =
+      workflow && source
+        ? new CheckpointedReviewRunner(
+            workflow,
+            runner,
+            source,
+            scope,
+            await reviewSettingsDigest(reviewEnvironment, reviewConfiguration),
+            options.onDiagnostic,
+          )
+        : undefined;
     // Two queries can return different observations of the same finding ID.
-    const sources = new Map<Finding, FindingSourceContext>();
+    const sources = new Map<StoredFinding, FindingSourceContext>();
     const deduplicator = new FindingDeduplicator(
       {
         potentialDuplicates: async (findingId) => {
@@ -408,12 +420,18 @@ async function deduplicateResolvedScan(
           return neighborhood;
         },
       },
-      dependencies.reviewer ??
-        new CodexGroupingReviewer(
-          checkpoints ?? runner,
-          reviewConfiguration,
-          (findings) => savedSourceContext(repositoryId, findings, sources),
-        ),
+      // Injected callbacks can edit their inputs. Built-in reviews need the
+      // original objects to look up their saved source associations.
+      reviewer
+        ? {
+            screen: (items) => reviewer.screen(structuredClone(items)),
+            reviewPair: (items) => reviewer.reviewPair(structuredClone(items)),
+          }
+        : new CodexGroupingReviewer(
+            checkpoints ?? runner,
+            reviewConfiguration,
+            (findings) => savedSourceContext(repositoryId, findings, sources),
+          ),
       options.signal,
       options.concurrency,
     );
@@ -421,19 +439,20 @@ async function deduplicateResolvedScan(
     await checkpoints?.assertSourceUnchanged();
     options.signal?.throwIfAborted();
     const result = scanResult(reviewed);
-    await workflow?.prepareDedupe(result, {
-      groups: result.duplicateGroups,
-      ...(local
-        ? {
-            local: {
-              inputDigest: local.inputDigest,
-              source: source!,
-              gitDisabled:
-                environmentEntry(environment, "CODEX_SECURITY_GIT") === "",
-            },
-          }
-        : {}),
-    });
+    if (workflow && source)
+      await workflow.prepareDedupe(result, {
+        groups: result.duplicateGroups,
+        ...(local
+          ? {
+              local: {
+                inputDigest: local.inputDigest,
+                source,
+                gitDisabled:
+                  environmentEntry(environment, "CODEX_SECURITY_GIT") === "",
+              },
+            }
+          : {}),
+      });
     await client.storeDedupeGroups(result.duplicateGroups);
     return result;
   };

@@ -1,18 +1,16 @@
-import assert from "node:assert/strict";
 import { materialize } from "./upstream/assets.mts";
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { invokeCli, writeCliLogs } from "./cli.mjs";
-import { commitFixture, jsonFile, sha256 } from "./fixtures.mjs";
+import { invokeCli, runPaths, startRun, writeCliLogs } from "./cli.mjs";
+import {
+  commitFixture,
+  jsonFile,
+  retainCliReport,
+  saveResults,
+  sha256,
+} from "./fixtures.mjs";
 import { cases } from "./upstream/cases.mjs";
 import { gradeSnapshot, validateSnapshot } from "./upstream/grade.mjs";
 
@@ -44,19 +42,16 @@ if (values.help) {
   process.exit(0);
 }
 const jobs = Number(values.jobs);
+const prepare = values["prepare-only"];
+const skill = values["skill-baseline"];
+const existing = values["grade-existing"];
 if (
   !Number.isSafeInteger(jobs) ||
   jobs < 1 ||
-  (separator >= 0 &&
-    (!adapter.length || !values["skill-baseline"] || values.model)) ||
+  (separator >= 0 && (!adapter.length || !skill || values.model)) ||
   !values.cache ||
-  (values.hosted && !values.cli && !values["grade-existing"]) ||
-  [
-    values["prepare-only"],
-    values.cli,
-    values["skill-baseline"],
-    values["grade-existing"],
-  ].filter(Boolean).length !== 1
+  (values.hosted && !values.cli && !existing) ||
+  [prepare, values.cli, skill, existing].filter(Boolean).length !== 1
 )
   throw Error(usage);
 const selected = cases.filter(
@@ -65,21 +60,10 @@ const selected = cases.filter(
     (!values.case || c.id === values.case),
 );
 if (!selected.length) throw Error(usage);
-const cli = values.cli && (await realpath(resolve(values.cli)));
-const cache = resolve(values.cache);
-const out = values.out
-  ? resolve(values.out)
-  : await mkdtemp(join(tmpdir(), "upstream-results-"));
-if (values.out) await mkdir(out, { mode: 0o700 });
-const abort = new AbortController();
-for (const signal of ["SIGINT", "SIGTERM"])
-  process.once(signal, () => {
-    process.exitCode = signal === "SIGINT" ? 130 : 143;
-    abort.abort();
-  });
+const { cli, cache, out } = await runPaths(values, "upstream-results-");
+const signal = startRun(out);
 const results = [];
-let saved = Promise.resolve();
-console.log("Results: " + out);
+
 // Only time the investigator, including its process startup and response.
 // Keep the question identity and duration even when the invocation fails.
 async function timedInvocation(result, question, invoke) {
@@ -92,9 +76,9 @@ async function timedInvocation(result, question, invoke) {
   }
 }
 async function runCase(scenario, runSkill) {
-  const scratch = await mkdtemp(join(tmpdir(), "upstream-eval-"));
   const dest = join(out, scenario.id);
   await mkdir(dest, { mode: 0o700 });
+  const scratch = await mkdtemp(join(tmpdir(), "upstream-eval-"));
   const result = {
     id: scenario.id,
     suite: scenario.suite,
@@ -106,22 +90,17 @@ async function runCase(scenario, runSkill) {
     const sha = commitFixture(repo);
     result.sourceSha = sha;
     result.evidence = validateSnapshot(scenario, repo, sha);
-    result.status = "prepared";
-    if (values["grade-existing"]) {
+    function gradeReport(report) {
       result.status = "grade_error";
-      const original = join(
-        resolve(values["grade-existing"]),
-        scenario.id,
-        "report.json",
-      );
-      const report = JSON.parse(await readFile(original, "utf8"));
       result.grade = gradeSnapshot(report, scenario, repo, sha, {
         hosted: values.hosted,
       });
-      result.status = result.grade.pass ? "passed" : "grade_error";
     }
-    if (runSkill) {
-      result.status = "execution_error";
+    if (existing) {
+      result.status = "grade_error";
+      const original = join(existing, scenario.id, "report.json");
+      gradeReport(JSON.parse(await readFile(original, "utf8")));
+    } else if (runSkill) {
       const { runBaseline } = await import("./upstream/skill-baseline.mjs");
       const { answer, grade, usage } = await runBaseline(
         (cwd, prompt, schema) =>
@@ -136,10 +115,7 @@ async function runCase(scenario, runSkill) {
         evaluator: adapter.length ? "adapter" : "attack-path-analysis",
       });
       await jsonFile(join(dest, "answer.json"), answer);
-      result.status = grade.pass ? "passed" : "grade_error";
-    }
-    if (cli && values.hosted) {
-      result.status = "execution_error";
+    } else if (cli && values.hosted) {
       const { runHosted } = await import("./upstream/hosted.mjs");
       const start = performance.now();
       const { report, usage } = await runHosted({
@@ -148,17 +124,13 @@ async function runCase(scenario, runSkill) {
         scratch,
         cve: scenario.cve,
         callerScope: scenario.callerScope,
-        signal: abort.signal,
+        signal,
         model: values.model,
       });
       result.elapsedMs = Math.round(performance.now() - start);
       result.usage = usage;
       await jsonFile(join(dest, "report.json"), report);
-      result.status = "grade_error";
-      result.grade = gradeSnapshot(report, scenario, repo, sha, {
-        hosted: true,
-      });
-      result.status = result.grade.pass ? "passed" : "grade_error";
+      gradeReport(report);
     } else if (cli) {
       const config = join(scratch, "scope.json");
       await jsonFile(config, {
@@ -181,71 +153,46 @@ async function runCase(scenario, runSkill) {
       const proc = await timedInvocation(
         result,
         JSON.stringify([scenario.cve, scenario.callerScope]),
-        () => invokeCli(cli, repo, args, { signal: abort.signal }),
+        () => invokeCli(cli, repo, args, { signal }),
       );
       await writeCliLogs(dest, proc);
-      if (proc.code !== 0) {
-        result.status = "execution_error";
-        result.exitCode = proc.code;
-        result.signal = proc.signal;
-      } else {
-        result.status = "grade_error";
-        const reportBytes = await readFile(reportFile);
-        await writeFile(join(dest, "report.json"), reportBytes, {
-          mode: 0o600,
-          flag: "wx",
-        });
-        const report = JSON.parse(reportBytes.toString("utf8"));
-        assert.deepEqual(report, JSON.parse(proc.stdout.toString("utf8")));
-        result.grade = gradeSnapshot(report, scenario, repo, sha, {
-          hosted: values.hosted,
-        });
-        result.status = result.grade.pass ? "passed" : "grade_error";
-      }
-    }
+      const report = await retainCliReport(dest, reportFile, proc, result);
+      if (report !== undefined) gradeReport(report);
+    } else result.status = "prepared";
+    if (result.grade)
+      result.status = result.grade.pass ? "passed" : "grade_error";
   } catch (error) {
-    result.status =
-      result.status === "grade_error" ? "grade_error" : "execution_error";
+    result.status ??= "execution_error";
     result.error = error.message;
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
   console.log(scenario.id + ": " + result.status);
-  results.push(result);
-  saved = saved.then(() =>
-    writeFile(
-      join(out, "results.json"),
-      JSON.stringify(
-        {
-          model: values.model ?? null,
-          ...((cli && !values.hosted) || values["skill-baseline"]
-            ? { timing: "invocation" }
-            : {}),
-          mode: values.hosted
-            ? "hosted"
-            : values["skill-baseline"]
-              ? "skill"
-              : values["prepare-only"]
-                ? "prepare"
-                : "cli",
-          results: selected.flatMap((c) =>
-            results.filter((r) => r.id === c.id),
-          ),
-        },
-        null,
-        2,
-      ) + "\n",
-      { mode: 0o600 },
-    ),
-  );
-  await saved;
+  return result;
 }
 async function runSelected(runSkill) {
-  const queue = selected.values();
+  const mode = values.hosted
+    ? "hosted"
+    : skill
+      ? "skill"
+      : prepare
+        ? "prepare"
+        : "cli";
+  const queue = selected.entries();
+  let saved = Promise.resolve();
   async function worker() {
-    for (const scenario of queue) {
-      if (abort.signal.aborted) return;
-      await runCase(scenario, runSkill);
+    for (const [index, scenario] of queue) {
+      if (signal.aborted) return;
+      results[index] = await runCase(scenario, runSkill);
+      saved = saved.then(() =>
+        saveResults(out, {
+          model: values.model ?? null,
+          mode,
+          ...((cli && !values.hosted) || skill ? { timing: "invocation" } : {}),
+          results: results.filter(Boolean),
+        }),
+      );
+      await saved;
     }
   }
   await Promise.all(
@@ -255,18 +202,14 @@ async function runSelected(runSkill) {
 if (adapter.length) {
   const { runAdapter } = await import("./upstream/adapter.mjs");
   await runSelected((repo, prompt) =>
-    runAdapter(adapter, repo, prompt, abort.signal),
+    runAdapter(adapter, repo, prompt, signal),
   );
-} else if (values["skill-baseline"]) {
+} else if (skill) {
   const { withModel } = await import("./model.mts");
   await withModel(values.model, (state) => runSelected(state.run));
 } else {
   await runSelected();
 }
-if (
-  results.length !== selected.length ||
-  results.some(
-    (r) => r.status !== (values["prepare-only"] ? "prepared" : "passed"),
-  )
-)
+const expected = prepare ? "prepared" : "passed";
+if (selected.some((_, i) => results[i]?.status !== expected))
   process.exitCode ||= 1;

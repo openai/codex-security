@@ -49,7 +49,7 @@ export function parseInputs(read: (name: string) => string, workspace: string) {
   const model = str('model', provider === 'openai' ? 'gpt-5.6-sol' : '');
   const cyberAccessProgram = choice('cyber-access-program', ['standard', 'daybreak_blue', 'daybreak_red'], undefined);
   return {
-    repository: str('repository', workspace), scope, paths, diffBase, mode, cyberAccessProgram,
+    repository: read('repository') || workspace, scope, paths, diffBase, mode, cyberAccessProgram,
     provider, model, effort: str('effort', 'xhigh'),
     maxCost: num('max-cost', false, Number.MIN_VALUE), maxTimeHours, failOnSeverity,
     verbose: bool('verbose', true), dryRun, useRunnerNpmConfig: bool('use-runner-npm-config', false),

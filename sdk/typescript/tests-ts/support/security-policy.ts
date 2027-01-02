@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  bindPolicyOutput,
   inspectSecurityPolicySources,
   readSecurityPolicySnapshot,
   resolveSecurityPolicyTarget,
@@ -111,16 +112,18 @@ export function createPolicyTestFixtures() {
             target,
             options.signal,
           );
-          return await runSecurityPolicyStages({
+          const snapshot = await readSecurityPolicySnapshot(
             target,
-            snapshot: await readSecurityPolicySnapshot(
-              target,
-              options.signal,
-              sources.gitMetadataPaths,
-            ),
+            options.signal,
+            sources.gitMetadataPaths,
+          );
+          const output = await bindPolicyOutput(outputDir);
+          return runSecurityPolicyStages({
+            output,
+            target,
+            snapshot,
             policyPaths: sources.policyPaths,
             gitMetadataPaths: sources.gitMetadataPaths,
-            outputDir,
             pluginRoot: options.pluginRoot ?? PLUGIN_ROOT,
             guidance: "Synthetic inherited guidance",
             revision: null,
@@ -132,7 +135,7 @@ export function createPolicyTestFixtures() {
             answerQuestions: options.answerQuestions,
             onWarning: options.onWarning,
             cost: () => null,
-          });
+          }).finally(output.close);
         },
       };
     },

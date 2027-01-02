@@ -11,7 +11,8 @@ import {
   FakeSignals,
 } from "./cli-fixtures.js";
 import { rejecting, throwing } from "./support/errors.js";
-import { createCliTest, captureCli, failingOutput } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { failingOutput } from "./support/cli-run.js";
 
 import { LEGACY_FINDINGS_PATH } from "./plugin-root.js";
 import { csvHeader, csvRow } from "./support/cloud-publication.js";
@@ -75,10 +76,9 @@ describe("scan import", () => {
       settings?.onWarning?.("Scratch cleanup failed");
       throw new Error("Invalid finding");
     };
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run(args, deps)).toBe(2);
-    expect(stderr.text()).toContain("warning: Scratch cleanup failed");
-    expect(stderr.text()).toContain("codex-security: Invalid finding");
+    const { stderr } = await expectCliExit(2, args, deps);
+    expect(stderr).toContain("warning: Scratch cleanup failed");
+    expect(stderr).toContain("codex-security: Invalid finding");
   });
 
   const preview = ["import", "--dry-run"];
@@ -127,18 +127,14 @@ describe("scan import", () => {
         onConfig: throwing("unexpected model"),
         environment: { CODEX_SECURITY_STATE_DIR: join(temp.path, "state") },
       });
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(["scan", ...input], deps),
-        cli.stderr.text(),
-      ).toBe(0);
-      expect(JSON.parse(cli.stdout.text())).toEqual({
+      const cli = await expectCliExit(0, ["scan", ...input], deps);
+      expect(JSON.parse(cli.stdout)).toEqual({
         dryRun: true,
         format,
         inputPath: path,
         findingCount: 1,
       });
-      expect(cli.stderr.text()).toBe("");
+      expect(cli.stderr).toBe("");
     },
   );
 
@@ -166,10 +162,13 @@ describe("scan import", () => {
   ])("rejects invalid import arguments %j", async (args, message) => {
     const deps = dependencies();
     deps.importScan = mock(rejecting("unexpected import"));
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run(["scan", "import", ...args], deps)).toBe(2);
+    const { stderr } = await expectCliExit(
+      2,
+      ["scan", "import", ...args],
+      deps,
+    );
     expect(deps.importScan).not.toHaveBeenCalled();
-    expect(stderr.text()).toContain(message);
+    expect(stderr).toContain(message);
   });
 
   test.each([
@@ -179,11 +178,14 @@ describe("scan import", () => {
   ] as const)(
     "uses %j as ordinary scan arguments",
     async (args, repository) => {
-      const { stdout, runCli } = createCliTest(main);
       const onTurn = mock((_repo: string) => {});
-      expect(await runCli(["scan", ...args], dependencies({ onTurn }))).toBe(0);
+      const { stdout } = await expectCliExit(
+        0,
+        ["scan", ...args],
+        dependencies({ onTurn }),
+      );
       expect(onTurn.mock.lastCall?.[0]).toBe(repository);
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      expect(JSON.parse(stdout)).toMatchObject({
         manifest: { scan: { id: "scan" } },
       });
     },
@@ -209,19 +211,14 @@ describe("scan import", () => {
     const manifestPath = join(temp.path, output, "scan-manifest.json");
     const savedId = async () =>
       (await readJson<{ scan: { id: string } }>(manifestPath)).scan.id;
-    const plain = createCliTest(main);
-    expect(
-      await plain.runCli(
-        ["scan", "import", "--json", "source", "--output-dir", output],
-        deps,
-      ),
-      plain.stderr.text(),
-    ).toBe(0);
-    const original = await savedId();
-    expect(plain.stdout.text()).toBe("");
-    expect(plain.stderr.text()).toContain(
-      `Imported 1 finding as scan ${original}.`,
+    const plain = await expectCliExit(
+      0,
+      ["scan", "import", "--json", "source", "--output-dir", output],
+      deps,
     );
+    const original = await savedId();
+    expect(plain.stdout).toBe("");
+    expect(plain.stderr).toContain(`Imported 1 finding as scan ${original}.`);
     const file = join(temp.path, "input.csv");
     await writeFile(
       file,
@@ -233,13 +230,9 @@ describe("scan import", () => {
     );
 
     async function importFile(args: string[]) {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(["--json", ...args], deps),
-        cli.stderr.text(),
-      ).toBe(0);
-      const { manifest, findings } = JSON.parse(cli.stdout.text());
-      expect(cli.stderr.text()).toContain(
+      const cli = await expectCliExit(0, ["--json", ...args], deps);
+      const { manifest, findings } = JSON.parse(cli.stdout);
+      expect(cli.stderr).toContain(
         "Imported 2 findings as scan " + manifest.scan.id,
       );
       const stored = await workbench([
@@ -278,15 +271,16 @@ describe("scan import", () => {
     await rm(file);
     const prefix = first.id.slice(0, 8);
     for (const option of ["--validation-prompt-file", "--scan-prompt-file"]) {
-      const stderr = captureCli(main, "stderr");
       const unexpected = mock(rejecting("unexpected import"));
-      expect(
-        await stderr.run(["scans", "rerun", prefix, option, "workflow.md"], {
+      const { stderr } = await expectCliExit(
+        2,
+        ["scans", "rerun", prefix, option, "workflow.md"],
+        {
           ...deps,
           importScan: unexpected,
-        }),
-      ).toBe(2);
-      expect(stderr.text()).toContain(
+        },
+      );
+      expect(stderr).toContain(
         `${option} is not supported when rerunning an imported scan`,
       );
       expect(unexpected).not.toHaveBeenCalled();

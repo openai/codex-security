@@ -15,6 +15,35 @@ import {
   snykSarif,
 } from "./support/snyk-import-fixtures.js";
 
+test("Snyk readers keep the primary ID first and deduplicate repeated aliases", () => {
+  const json = snykJson();
+  const exported = snykPluginExport();
+  const sarif = snykSarif();
+  const primary = "SNYK-EXAMPLE-1";
+  const cve = "CVE-2099-0001";
+  json.vulnerabilities[0]!.identifiers.CVE.push(primary, cve);
+  exported.findings[0]!.rule.aliases.cve.push(cve, primary);
+  sarif.runs[0]!.tool.driver.rules[0]!.fullDescription.text += " " + cve;
+  for (const report of [
+    normalizeSnykJson(json),
+    normalizeSnykFindingsExport(exported),
+    normalizeSnykSarif(sarif),
+  ]) {
+    expect(report.findings[0]!.evidence.advisory_ids).toEqual([primary, cve]);
+  }
+});
+
+test("native JSON imports GHSA IDs after CVE IDs", () => {
+  const json = snykJson();
+  const row = json.vulnerabilities[0]!;
+  const ghsas = ["GHSA-2345-6789-cfgh", "GHSA-jmpq-rvwx-2345"];
+  for (const CVE of [row.identifiers.CVE, []]) {
+    Object.assign(row.identifiers, { CVE, GHSA: [...ghsas, ...ghsas] });
+    const [finding] = normalizeSnykJson(json).findings;
+    expect(finding!.evidence.advisory_ids).toEqual([row.id, ...CVE, ...ghsas]);
+  }
+});
+
 async function read(input: unknown) {
   await using root = await scopedTemporaryDirectory("snyk-report-");
   const path = join(root.path, "report");
@@ -389,6 +418,20 @@ test("native project errors stop import, including partial all-projects output",
     "completed",
   );
   expect(() => normalizeSnykJson([])).toThrow("no scanned projects");
+});
+
+test("native Snyk errors display the message without unrelated fields", () => {
+  const message = "No manifest found.\nCheck the selected project.";
+  const failed = {
+    ok: false,
+    error: { message, request: { id: "synthetic-request" } },
+  };
+  expect(() => normalizeSnykJson([snykJson(), failed])).toThrow(
+    new Error(`Snyk scan failed: ${message}`),
+  );
+  expect(() =>
+    normalizeSnykJson({ ok: false, error: { message: {} } }),
+  ).toThrow(new Error("Snyk scan failed without an error message."));
 });
 
 test("native grouped JSON cannot silently collapse package occurrences", () => {

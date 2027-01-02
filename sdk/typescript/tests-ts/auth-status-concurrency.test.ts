@@ -4,12 +4,11 @@ import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import * as timers from "node:timers/promises";
 import { expect, mock, spyOn, test } from "bun:test";
-import type { JsonObject } from "../src/index.js";
 import * as auth from "../src/auth.js";
 import { main, runCodexSkillCommand } from "../src/cli.js";
 import * as runtime from "../src/runtime.js";
 import * as targets from "../src/targets.js";
-import { dependencies, fakeResult } from "./cli-fixtures.js";
+import { dependencies, fakeResult, savedScan } from "./cli-fixtures.js";
 import { createCliTest } from "./support/cli-run.js";
 import { TestClient } from "./support/api-client.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
@@ -36,14 +35,21 @@ async function expectLockWait(pending: Promise<unknown>) {
   return lockDelay.mock.calls[0]![2]?.signal;
 }
 
-for (const surface of ["CLI", "SDK"] as const) {
+for (const [surface, mode] of [
+  ["CLI", "chatgpt"],
+  ["CLI", "apikey"],
+  ["SDK", "chatgpt"],
+] as const) {
   test.each(["status", "logout"] as const)(
-    `${surface} serializes status import and logout when %s starts first`,
+    `${surface} serializes status import and logout for ${mode} when %s starts first`,
     async (first) => {
       await using root = await scopedTemporaryDirectory("auth-race-");
       const environment = credentialEnvironment(root.path);
       const source = join(environment.CODEX_HOME, "auth.json");
-      const content = '{"auth_mode":"chatgpt"}\n';
+      const content =
+        mode === "apikey"
+          ? '{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-stored"}\n'
+          : '{"auth_mode":"chatgpt"}\n';
       await fs.mkdir(environment.CODEX_HOME, { mode: 0o700 });
       await fs.writeFile(source, content, { mode: 0o600 });
       const home =
@@ -68,6 +74,7 @@ for (const surface of ["CLI", "SDK"] as const) {
       const authenticated = mock(() => existsSync(credentials));
       async function remove() {
         if (first === "logout") expect(existsSync(credentials)).toBe(false);
+        else expect(await fs.readFile(credentials, "utf8")).toBe(content);
         await fs.rm(credentials, { force: true });
         await pause("logout");
       }
@@ -94,7 +101,14 @@ for (const surface of ["CLI", "SDK"] as const) {
         const code = await cli.runCli(
           operation === "status" ? ["login", "status"] : ["logout"],
           {
-            ...dependencies({ environment }),
+            ...dependencies({
+              environment: {
+                ...environment,
+                HOME: root.path,
+                USERPROFILE: root.path,
+                CODEX_HOME: "~/ambient",
+              },
+            }),
             runCodex: async (args) => {
               if (args[0] === "logout") {
                 await remove();
@@ -132,7 +146,7 @@ for (const surface of ["CLI", "SDK"] as const) {
 }
 
 test.each(["account", "logout", "loginChatGPT"] as const)(
-  "SDK close cancels %s waiting for the credential-home lock",
+  "SDK close cancels a waiting %s without releasing the credential-home lock",
   async (operation) => {
     await using root = await scopedTemporaryDirectory("auth-cancel-");
     const environment = credentialEnvironment(root.path);
@@ -143,18 +157,33 @@ test.each(["account", "logout", "loginChatGPT"] as const)(
       resolveCodexCommand: invoke,
     });
     const release = await runtime.acquireCodexSecurityCredentialHomeLock(home);
+    const guard = join(home, ".codex-security-scan.sqlite3");
+    const before = await fs.stat(guard, { bigint: true });
     const pending = client[operation]();
+    let next;
     try {
       const signal = await expectLockWait(pending);
+      next = runtime.acquireCodexSecurityCredentialHomeLock(
+        home,
+        AbortSignal.timeout(10_000),
+      );
       const closing = client.close();
       expect(signal?.aborted).toBe(true);
       await closing;
       await expect(pending).rejects.toHaveProperty("name", "AbortError");
       if (operation !== "loginChatGPT") expect(invoke).not.toHaveBeenCalled();
+
+      await expectLockWait(next);
     } finally {
       await release();
       await Promise.allSettled([pending]);
+      if (next) {
+        const releaseNext = await next;
+        await releaseNext();
+      }
     }
+    expect(existsSync(join(home, ".codex-security-scan.lock"))).toBe(false);
+    expect((await fs.stat(guard, { bigint: true })).ino).toBe(before.ino);
   },
 );
 
@@ -206,13 +235,7 @@ test(verificationAbort, async () => {
   const deps = dependencies({
     result,
     environment,
-    onWorkbench: () => ({
-      scan: {
-        scanId: "scan",
-        targetPath: directory,
-        findings: result.findings.findings as unknown as JsonObject[],
-      },
-    }),
+    onWorkbench: () => savedScan(result, "scan", directory),
     onCodex: (args, output) =>
       runCodexSkillCommand(
         args,

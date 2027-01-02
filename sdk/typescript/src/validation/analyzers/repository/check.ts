@@ -1,6 +1,6 @@
 import { fail, text, parseModelJson, byteBudget } from "../../schemas.js";
 import { investigationSkill, repositorySkill } from "../../instructions.js";
-import { issueScopes } from "./scopes.js";
+import { issueScopes, type Scope } from "./scopes.js";
 import { dependencyReceiptSelectionSchema } from "../../evidence.js";
 import { createDependencyBlockEvidence } from "./blocked-evidence.js";
 import {
@@ -9,6 +9,8 @@ import {
   investigationServer,
 } from "../../investigation-session.js";
 import {
+  reviewSchema,
+  type Decision,
   createPremiseQueue,
   claimDependencies,
   premiseProblem,
@@ -24,12 +26,12 @@ import {
 } from "../../reachability.js";
 import {
   DependencyInvestigationBlockedError,
-  type BlockedCheck,
+  blockedCheckFromError,
   type DependencyProgressSink,
   type AnalyzerBatch,
   type VulnerabilityIdentity,
   completedVulnerability,
-  blockedVulnerability,
+  incompleteVulnerability,
   emitReviewed,
 } from "../../check-output.js";
 export { DependencyInvestigationBlockedError } from "../../check-output.js";
@@ -64,16 +66,13 @@ import {
   previousApprovedUse,
   selectedPremises,
   DependencyReviewRejection,
-  type Scope,
   investigationSchema,
   assessmentItems,
-  verifyProposedDisposition,
+  prepareAssessments,
   type AssessmentContext,
   isPositiveUse,
-  reviewSchema,
   verifyProposedUse,
   type Claim,
-  type Decision,
   type VerifiedUse,
 } from "./claims.js";
 import {
@@ -95,7 +94,7 @@ type Dependencies = {
 
 export type ReviewedCheckOptions = Pick<
   DependencyAgentRequest,
-  "directory" | "signal" | "model" | "effort" | "codex" | "cyberAccessProgram"
+  "directory" | "signal"
 > & {
   subject: string;
   vulnDescription?: string;
@@ -311,7 +310,7 @@ function assessmentTool({
   const assessmentInput = z.strictObject({
     assessments: assessmentItems({
       id: text,
-      expectedRevision: z.number().int().nonnegative(),
+      expectedRevision: z.int().nonnegative(),
     }),
   });
   return {
@@ -329,27 +328,12 @@ function assessmentTool({
     }),
     async run(args: unknown) {
       const { assessments } = assessmentInput.parse(args);
-      const prepared = await Promise.all(
-        assessments.map(async (a) => {
-          const proposed = "use" in a ? a.use : a.disposition;
-          const context = contextForScope(proposed.scope);
-          const value: Claim["value"] =
-            "use" in a
-              ? { kind: "use", use: await verifyProposedUse(context, a.use) }
-              : {
-                  kind: "disposition",
-                  disposition: await verifyProposedDisposition(
-                    context,
-                    a.disposition,
-                  ),
-                };
-          const id = "assessment:" + a.id.replace(/^assessment:/u, "");
-          return { id, expectedRevision: a.expectedRevision, value };
-        }),
-      );
+      const prepared = await prepareAssessments(assessments, contextForScope);
       assertWritable();
       const claims = store.transaction(() =>
-        prepared.map(({ id, expectedRevision, value }) => {
+        prepared.map(({ item, value }) => {
+          const id = "assessment:" + item.id.replace(/^assessment:/u, "");
+          const { expectedRevision } = item;
           const finding = value.kind === "use" ? value.use : value.disposition;
           assertReviewedPremises(store, finding.premises ?? []);
           if (value.kind === "disposition" && expectedRevision > 0) {
@@ -377,7 +361,7 @@ function assessmentTool({
 function queuedFindings(store: DependencyAttemptStore) {
   const uses = [],
     dispositions = [];
-  for (const claim of store.claims<Claim["value"]>()) {
+  for (const claim of store.claims()) {
     if (!claim.id.startsWith("assessment:")) continue;
     const { value } = claim;
     // Keep uses before dispositions in the final review, in ledger order within each group.
@@ -456,13 +440,15 @@ async function investigateIssue(
     // Each advisory has its own evidence ledger. Corrections can cite earlier calls
     // in this investigation; separate package checks cannot borrow their records.
     const records = new Map<string, DependencyEvidenceRecord>();
-    const block = createDependencyBlockEvidence(
-      new Set(evidenceSources.map((s) => s.server)),
-      records,
-    );
+    const unconsulted = new Set(evidenceSources.map((s) => s.server));
+    const block = createDependencyBlockEvidence(new Set(unconsulted), records);
     let submitting = false;
     const evidenceLimitations = new Set<string>();
     const searches: DependencySearch[] = [];
+    function recordServerSearch(search: DependencySearch) {
+      unconsulted.delete(search.source);
+      searches.push(search);
+    }
     function assertWritable() {
       signal.throwIfAborted();
       if (submitting)
@@ -484,9 +470,9 @@ async function investigateIssue(
       block.observe(record);
       records.set(record.sha256, record);
       if (record.server === investigationServer) return;
-      searches.push(dependencyLookupSearch(record));
+      recordServerSearch(dependencyLookupSearch(record));
     };
-    let usage: ScanTokenUsage | null = null;
+    let usage: ScanTokenUsage | null | undefined;
     const run = (
       { prompt, packet }: ReturnType<typeof dependencyAgentPrompt>,
       onCoordinatorAnswer?: DependencyAgentRequest["onCoordinatorAnswer"],
@@ -528,7 +514,7 @@ async function investigateIssue(
               if (signal.aborted || submitting) return;
               const receiptId = block.startup(server, status, required, err);
               if (receiptId)
-                searches.push(unattemptedSearch(server, receiptId));
+                recordServerSearch(unattemptedSearch(server, receiptId));
             },
             onEvidenceFailure({ server, tool, arguments: args }, response) {
               if (signal.aborted || submitting) return;
@@ -538,7 +524,7 @@ async function investigateIssue(
               );
               const reason = `The configured evidence tool ${server}/${tool} returned an error.`;
               evidenceLimitations.add(reason);
-              searches.push({
+              recordServerSearch({
                 source: server,
                 tool,
                 scope: dependencyLookupScope(args),
@@ -554,10 +540,6 @@ async function investigateIssue(
               if (!submitting) evidenceLimitations.add(message);
             },
           }),
-        model: options.model,
-        effort: options.effort,
-        codex: options.codex,
-        cyberAccessProgram: options.cyberAccessProgram,
       });
 
     const review = createReviewer({
@@ -662,15 +644,15 @@ async function investigateIssue(
                 limitations,
                 searches: [
                   ...searches,
-                  ...evidenceSources
-                    .filter(
-                      ({ server }) =>
-                        !searches.some((s) => s.source === server),
-                    )
-                    .map(({ server }) => unattemptedSearch(server)),
+                  ...Array.from(unconsulted, (server) =>
+                    unattemptedSearch(server),
+                  ),
                 ],
               },
-              audit: { advisoryDetails: issue.advisories, usage },
+              audit: {
+                advisoryDetails: issue.advisories,
+                usage: usage ?? null,
+              },
             },
             findings,
           ),
@@ -784,20 +766,13 @@ export async function runReviewedDependencyCheck(
       batch.vulnerabilities.push(report);
     } catch (error) {
       signal.throwIfAborted();
-      const blocked: BlockedCheck =
-        error instanceof DependencyInvestigationBlockedError
-          ? error.outcome
-          : {
-              status: "blocked",
-              code: "INVESTIGATION_BLOCKED",
-              reason: errorMessage(error),
-            };
+      const block = blockedCheckFromError(error);
       batch.status = "blocked";
       batch.reason = batch.reason
-        ? `${batch.reason}\n${blocked.reason}`
-        : blocked.reason;
+        ? `${batch.reason}\n${block.reason}`
+        : block.reason;
       batch.vulnerabilities.push(
-        blockedVulnerability(issueIdentity(issue), "repository", blocked),
+        incompleteVulnerability(issueIdentity(issue), "repository", { block }),
       );
       if (
         (!(error instanceof DependencyInvestigationBlockedError) ||
@@ -807,16 +782,9 @@ export async function runReviewedDependencyCheck(
         batch.halt = true;
         for (const pending of issues.slice(index + 1))
           batch.vulnerabilities.push(
-            blockedVulnerability(
-              issueIdentity(pending),
-              "repository",
-              {
-                status: "blocked",
-                code: "INVESTIGATION_BLOCKED",
-                reason: "An earlier advisory stopped the investigation.",
-              },
-              "pending",
-            ),
+            incompleteVulnerability(issueIdentity(pending), "repository", {
+              pending: "An earlier advisory stopped the investigation.",
+            }),
           );
         break;
       }

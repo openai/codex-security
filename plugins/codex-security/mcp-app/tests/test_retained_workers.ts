@@ -20,6 +20,7 @@ import {
   writeWorkerCheckpoint,
   createDeepScan,
 } from "./workbench-command-fixture.ts";
+import { readJson, writeJson } from "./support/json.ts";
 import { captureSavedResults } from "./support/saved-results.ts";
 import { finding, apiSurface, reviewSurface } from "./scan-draft-fixture.ts";
 import {
@@ -95,6 +96,7 @@ for (const withParent of [true, false])
       const { scanId, scanDir, command, state, db } = run;
       const invoke = scanCommand(state, scanId);
       let extra = "";
+      let created = Date.now();
       for (const label of withParent
         ? ["finished", "pending"]
         : ["pending", "finished"]) {
@@ -125,17 +127,21 @@ for (const withParent of [true, false])
             join(worker.artifactDir, "checkpoints", checkpoint),
             bytes,
           );
-          await writeFile(
-            join(worker.artifactDir, "checkpoint-head.json"),
-            JSON.stringify({ checkpoint }),
-          );
+          await writeJson(join(worker.artifactDir, "checkpoint-head.json"), {
+            checkpoint,
+          });
           extra = join(
             worker.artifactDir,
             "checkpoints",
             "0".repeat(64) + ".json",
           );
         }
-        insertRetainedWorker(db, worker, succeeded ? "succeeded" : "running");
+        insertRetainedWorker(
+          db,
+          worker,
+          succeeded ? "succeeded" : "running",
+          created++,
+        );
       }
       const scan = completionScan(db, scanId);
       const binding = stoppedBinding(scan, "failed");
@@ -155,14 +161,10 @@ for (const withParent of [true, false])
           }
         : undefined;
       if (manifest) {
-        await writeFile(
-          join(scanDir, "scan-manifest.json"),
-          JSON.stringify(manifest),
-        );
-        await writeFile(
-          join(scanDir, "findings.json"),
-          JSON.stringify({ findings: [finding("parent", "fixture.py")] }),
-        );
+        await writeJson(join(scanDir, "scan-manifest.json"), manifest);
+        await writeJson(join(scanDir, "findings.json"), {
+          findings: [finding("parent", "fixture.py")],
+        });
       }
       const plan = captureWorkers(db, scan, binding, manifest);
       const labels = withParent
@@ -219,14 +221,11 @@ for (const withParent of [true, false])
       if (withParent) return;
       await unlink(extra);
       const late = await createWorkerFixture(run, "late", "discovery");
-      await writeFile(
-        late.resultPath,
-        JSON.stringify({
-          scanId,
-          findings: [finding("late", "fixture.py")],
-          reviewState: { surfaces: [], deferred: [] },
-        }),
-      );
+      await writeJson(late.resultPath, {
+        scanId,
+        findings: [finding("late", "fixture.py")],
+        reviewState: { surfaces: [], deferred: [] },
+      });
       insertRetainedWorker(db, late, "canceled");
       const before = db
         .prepare("SELECT id FROM finding_occurrences WHERE scan_id=?")
@@ -397,48 +396,61 @@ for (const payload of [true, false]) {
       );
       const { scan } = await command("preserve-scan-results", args);
       assert.ok(scan.sealManifestDigest);
-      const manifest = JSON.parse(
-        await readFile(join(deepScan.scanDir, "scan-manifest.json"), "utf8"),
-      );
+      const manifest = await readJson(deepScan.scanDir, "scan-manifest.json");
       // The independent task and automatic scan-stopped task remain open.
       assert.equal(manifest.scan.review.deferredCount, 2);
     },
   );
 }
 
-for (const truncated of [true, false]) {
-  test(
-    `stopping a scan retains a sibling finding when another first write is ${truncated ? "truncated" : "absent"}`,
-    linux,
-    async (t) => {
-      const run = await createDeepScan(t);
-      const { db, scanId, command } = run;
-      const first = await createWorkerFixture(run, "first", "discovery");
-      const second = await createWorkerFixture(run, "second", "discovery");
-      insertRetainedWorker(db, first, "succeeded");
-      insertRetainedWorker(db, second, "running");
-      const report = finding("first", "fixture.py");
+test(
+  "stopping retains a sibling after missing and truncated writes and warns only about the truncation",
+  linux,
+  async (t) => {
+    const run = await createDeepScan(t);
+    const { db, scanId, command } = run;
+    let created = Date.now();
+    const report = finding("finished", "fixture.py");
+    for (const label of ["absent", "truncated", "finished"]) {
+      const worker = await createWorkerFixture(run, label, "discovery");
+      const finished = label === "finished";
+      insertRetainedWorker(
+        db,
+        worker,
+        finished ? "succeeded" : "running",
+        created++,
+      );
+      if (label === "truncated")
+        await writeFile(worker.resultPath, '{"scanId":"');
+      if (!finished) continue;
       const bytes = JSON.stringify({
         scanId,
         complete: true,
         findings: [report],
         reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
       });
-      await writeFile(first.resultPath, bytes);
-      await writeWorkerCheckpoint(first.artifactDir, bytes);
-      if (truncated) await writeFile(second.resultPath, '{"scanId":"');
-      const { scan } = await command("fail-scan", {
-        scanId,
-        message: "interruption",
-      });
-      assert.deepEqual(
-        scan.findings.map((row: { title: string }) => row.title),
-        [report.title],
-      );
-      assert.ok(scan.sealManifestDigest);
-    },
-  );
-}
+      await writeFile(worker.resultPath, bytes);
+      await writeWorkerCheckpoint(worker.artifactDir, bytes);
+    }
+    const { scan } = await command("fail-scan", {
+      scanId,
+      message: "interruption",
+    });
+    assert.deepEqual(
+      scan.findings.map((row: { title: string }) => row.title),
+      [report.title],
+    );
+    assert.ok(scan.sealManifestDigest);
+    const warnings = scan.warnings.filter((text: string) =>
+      text.includes("incomplete worker result"),
+    );
+    assert.equal(warnings.length, 1, JSON.stringify(scan.warnings));
+    assert.ok(
+      warnings[0].includes("truncated/output/result.json"),
+      warnings[0],
+    );
+  },
+);
 
 test("interrupted worker writes can end inside any JSON token or UTF-8 character", async () => {
   const { truncatedWorkerResult } = await importSource(
@@ -451,6 +463,63 @@ test("interrupted worker writes can end inside any JSON token or UTF-8 character
     assert.ok(truncatedWorkerResult(bytes.subarray(0, i)), "cut at byte " + i);
   assert.equal(truncatedWorkerResult(bytes), false);
 });
+
+const truncated = Buffer.from('{"label":"é').subarray(0, -1);
+function workerResult(scanId: string, label: string, complete: boolean) {
+  return JSON.stringify({
+    scanId,
+    complete,
+    findings: [finding(label, "fixture.py")],
+    reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+  });
+}
+
+for (const status of ["canceled", "succeeded"] as const)
+  test(
+    `a truncated archive cannot hide the live result of a retry (${status})`,
+    linux,
+    async (t) => {
+      const run = await createDeepScan(t);
+      const { db, scanId, scanDir } = run;
+      const worker = await createWorkerFixture(run, "retry", "discovery");
+      insertRetainedWorker(db, { ...worker, attempt: 2 }, status);
+      const scan = completionScan(db, scanId);
+      const binding = stoppedBinding(scan, "interrupted");
+      const warnings: string[] = [];
+      const capture = () => captureWorkers(db, scan, binding);
+      const recover = () =>
+        captureSavedResults(
+          scanDir,
+          scanId,
+          binding,
+          savedWorkers(db, scanId),
+          warnings,
+          { scanMode: "deep" },
+        );
+      const archive = "artifacts/deep_discovery/retry/attempts/attempt-01";
+      await mkdir(join(scanDir, archive), { recursive: true });
+      const old = join(scanDir, archive, "result.json");
+      const live = workerResult(scanId, "saved", status === "succeeded");
+      await writeFile(old, truncated);
+      await writeFile(worker.resultPath, live);
+      const selection = capture();
+      const recovered = await recover();
+      assertRetained(selection.documents, ["saved"]);
+      assertRetained(recovered.documents, ["saved"]);
+      const warning = `Skipped incomplete worker result at ${archive}/result.json.`;
+      assert.ok(selection.warnings.includes(warning));
+      assert.ok(warnings.includes(warning));
+      // Once selected, an archived result cannot be discarded as a torn write.
+      await writeFile(old, live);
+      await assert.rejects(selection.publishCheckpoint(), /changed/);
+      const saved = await recover();
+      await writeFile(old, '{"scanId":');
+      await assert.rejects(saved.publishCheckpoint(), /changed/);
+      await writeFile(old, "{broken");
+      assert.throws(capture);
+      await assert.rejects(recover);
+    },
+  );
 
 test(
   "only an unfinished live result can be absent from a stopped selection",
@@ -465,15 +534,9 @@ test(
     const scan = completionScan(db, scanId);
     const binding = stoppedBinding(scan, "failed");
     const capture = () => captureWorkers(db, scan, binding);
-    const bytes = JSON.stringify({
-      scanId,
-      complete: true,
-      findings: [finding("first", "fixture.py")],
-      reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
-    });
+    const bytes = workerResult(scanId, "first", true);
     await writeFile(first.resultPath, bytes);
-    const cut = Buffer.from('{"label":"é').subarray(0, -1);
-    await writeFile(second.resultPath, cut);
+    await writeFile(second.resultPath, truncated);
     const selection = capture();
     assertRetained(selection.documents, ["first"]);
     assert.match(selection.warnings.join("\n"), /incomplete worker result/);
@@ -511,3 +574,77 @@ test(
     await assert.rejects(recover, SyntaxError);
   },
 );
+
+test("pending reviews reserve declared IDs and link the first surface", async () => {
+  const { reviewRows } = await importSource(
+    "src/workbench/worker-retention.ts",
+  );
+  const surfaces = [{ id: "w/api-2" }];
+  const deferred: { id: string; surfaceIds: string[] }[] = [];
+  const review = {
+    surfaces: ["api", "api", "api-3", "api"].map((id) => ({ id })),
+    deferred: [{ id: "api", reason: "pending", surfaceIds: ["api", "api-3"] }],
+  };
+  assert.equal(
+    reviewRows(
+      { workerId: "w", attempt: 1, accepted: false, review, findings: [] },
+      { surfaces, deferred },
+    ),
+    true,
+  );
+  assert.deepEqual(
+    surfaces.map(({ id }) => id),
+    ["w/api-2", "w/api", "w/api-4", "w/api-3", "w/api-5"],
+  );
+  assert.equal(deferred[0].id, "w/api");
+  assert.deepEqual(deferred[0].surfaceIds, ["w/api", "w/api-3"]);
+});
+
+test("accepted worker surfaces reserve IDs between unfinished reviews", async () => {
+  const { projectWorkers } = await importSource(
+    "src/workbench/worker-retention.ts",
+  );
+  const worker = (workerId: string, id: string, accepted = false) => ({
+    workerId,
+    attempt: 1,
+    accepted,
+    findings: [],
+    review: {
+      surfaces: [reviewSurface(id, "API", "needs_follow_up")],
+      deferred: [{ id: "task", reason: "Review caller", surfaceIds: [id] }],
+    },
+  });
+  const surfaces: { id: string }[] = [];
+  const deferred: { surfaceIds: string[] }[] = [];
+  const scan = {
+    mode: "deep",
+    scope: ".",
+    recipe_json: JSON.stringify({ mock: true }),
+  };
+  const workers = [
+    worker("w/pending", "api"),
+    worker("w/next", "app", true),
+    worker("w", "next-attempt-1-surface-1"),
+  ];
+  assert.equal(
+    projectWorkers(
+      scan,
+      [{}, { findings: [] }, { surfaces, deferred }],
+      workers,
+      [],
+    ),
+    true,
+  );
+  assert.deepEqual(
+    surfaces.map(({ id }) => id),
+    [
+      "w/pending/api",
+      "w/next-attempt-1-surface-1",
+      "w/next-attempt-1-surface-1-2",
+    ],
+  );
+  assert.deepEqual(
+    deferred.map((task) => task.surfaceIds),
+    surfaces.map(({ id }) => [id]),
+  );
+});

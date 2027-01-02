@@ -31,6 +31,36 @@ function scoped(
   };
 }
 
+test("replaying a partial cache count preserves the stronger lower bound", () => {
+  const reading = (seconds: number, writes: number, reported = false) => ({
+    usage: {
+      ...scoped(["owner", "worker"], seconds, 250),
+      cacheWriteInputTokens: writes,
+      cacheWriteInputTokensReported: reported,
+    },
+  });
+  const sdk = reading(0, 15);
+  const rollout = reading(1, 0);
+  const merged = merge(sdk, rollout);
+  assert.equal(merged.usage.cacheWriteInputTokens, 15);
+  assert.equal(merged.usage.cacheWriteInputTokensReported, false);
+  assert.deepEqual(merge(rollout, sdk), merged);
+  const saved = parseScanCost(encodeScanCost(merged));
+  assert.deepEqual(merge(saved, rollout), merged);
+  assert.equal(merge(saved, reading(2, 20)).usage.cacheWriteInputTokens, 20);
+  assert.equal(
+    merge(saved, reading(2, 0, true)).usage.cacheWriteInputTokens,
+    0,
+  );
+  const changed = reading(2, 0);
+  changed.usage.cachedInputTokens = 240;
+  assert.equal(merge(saved, changed).usage.cachedInputTokens, 240);
+  const stale = reading(0, 0);
+  stale.usage.cachedInputTokens = 240;
+  const restored = merge(reading(1, 15), stale, reading(2, 0));
+  assert.equal(restored.usage.cacheWriteInputTokens, 15);
+});
+
 for (const [input, output, roles] of [
   [21, 8, true],
   [37, 8, true],

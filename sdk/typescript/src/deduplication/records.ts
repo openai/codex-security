@@ -128,7 +128,7 @@ export async function deduplicateRecords(
 
 /** The records transport can check a pending submission before releasing its host. */
 export async function runRecords(
-  input: DeduplicateRecordsInput,
+  input: unknown,
   runReview: (
     request: DeduplicationReviewRequest,
     validate: (value: unknown) => void,

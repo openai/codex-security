@@ -1,4 +1,4 @@
-import { workbenchArgs, type WorkbenchFields } from "./workbench-arguments.js";
+import { workbenchArgs, type WorkbenchFields } from "./workbench-arguments.ts";
 
 // Keep context off argv, including for runners that invoke the CLI directly.
 export function workbenchRequest(

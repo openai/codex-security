@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { dependencyRecordHash } from "../../attempt-store.js";
+import { dependencyRecordHash } from "../../record-hash.js";
 import type {
   DependencyEvidenceRecord,
   DependencyEvidenceFailure,

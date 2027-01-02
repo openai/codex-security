@@ -49,12 +49,26 @@ test("reads exploded and shaded Maven descriptors without guessing from jar name
   ]);
 });
 
+test("inventories bundled JARs in downloaded and installed Jenkins plugins", async () => {
+  await using tmp = await scopedTemporaryDirectory("maven-");
+  const plugin = zipSync({
+    "WEB-INF/lib/codec.jar": zipSync({ [descriptor]: metadata }),
+  });
+  const locations = ["plugin.hpi", "plugin.jpi"];
+  for (const name of [...locations, "plugin.zip"])
+    await writeFile(join(tmp.path, name), plugin);
+  expect(
+    await installedPackages({ repository: tmp.path, excludePaths: [], signal }),
+  ).toEqual([{ ...codec, locations }]);
+});
+
 test("keeps packaged libraries beside broken nested archives", async () => {
   const jar = zipSync({ [descriptor]: metadata });
   for (const [name, directory] of [
     ["app.war", "WEB-INF/lib"],
     ["app.jar", "BOOT-INF/lib"],
     ["app.ear", "lib"],
+    ["app.ear", "APP-INF/lib"],
   ] as const) {
     const archive = zipSync({
       [directory + "/library.jar"]: jar,
@@ -63,6 +77,61 @@ test("keeps packaged libraries beside broken nested archives", async () => {
     expect(await readArchive(name, archive)).toEqual([codec]);
   }
   expect(await readArchive("app.ear", Buffer.alloc(0))).toEqual([]);
+});
+
+test("WebLogic libraries cannot crowd out a WAR's nested Maven metadata", async () => {
+  const jar = zipSync({ [descriptor]: metadata });
+  const war = zipSync({ "WEB-INF/lib/codec.jar": jar });
+  const shared = zipSync({ "other.txt": Buffer.from("utility") });
+  const entries = { "APP-INF/lib/utility.jar": shared, "web.war": war };
+  // Both outer entries fit. Spending on the shared JAR first would leave
+  // too little for the WAR's descendants, even if the WAR came first.
+  const budget = war.length + jar.length + metadata.length;
+  for (const files of [
+    entries,
+    Object.fromEntries(Object.entries(entries).reverse()),
+  ]) {
+    const warnings: string[] = [];
+    const pins = await mavenPackages(
+      "app.ear",
+      Buffer.from(zipSync(files)),
+      signal,
+      (message) => warnings.push(message),
+      budget,
+    );
+    expect(pins).toEqual([codec]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("app.ear");
+  }
+});
+
+test("inventories web and EJB modules at the root of an EAR", async () => {
+  const jar = zipSync({ [descriptor]: metadata });
+  const war = zipSync({ "WEB-INF/lib/codec.jar": jar });
+  for (const module of [
+    zipSync({ "web.war": war }),
+    zipSync({ "ejb.jar": jar }),
+  ])
+    expect(await readArchive("app.ear", module)).toEqual([codec]);
+  // Only an EAR packages its modules this way.
+  const modules = zipSync({
+    "web.war": war,
+    "ejb.jar": jar,
+    "APP-INF/lib/codec.jar": jar,
+  });
+  expect(await readArchive("app.jar", modules)).toEqual([]);
+  expect(await readArchive("app.war", modules)).toEqual([]);
+  expect(
+    await readArchive(
+      "app.ear",
+      zipSync({
+        "custom/web.war": war,
+        "custom/ejb.jar": jar,
+        "lib/web.war": war,
+        "nested.jar": modules,
+      }),
+    ),
+  ).toEqual([]);
 });
 
 test("skips corrupt metadata without losing other shaded artifacts", async () => {
@@ -205,6 +274,22 @@ test("resolves cached Maven source and accepts only files from that release", as
     true,
   );
   expect(await ownsSource(copy, detached)).toBe(false);
+});
+
+test("distinguishes detached paths from nested Maven cache sources", async () => {
+  const cache = ".m2/repository/";
+  const detached = (path: string) =>
+    ownsSource(
+      { ...codec, locations: [], source: path },
+      { repository: ".", path },
+    );
+  expect(await detached(cache.repeat(4096) + "Codec.java")).toBe(true);
+  expect(await detached(cache + "src/Codec.java")).toBe(true);
+  expect(await detached(cache + cache + "src/Codec.java")).toBe(false);
+  expect(await detached(cache + "a\nb/src/Codec.java")).toBe(true);
+  expect(await detached(cache + "a\nb/" + cache + "v/src/Codec.java")).toBe(
+    false,
+  );
 });
 
 test("propagates cancellation even for invalid archives", async () => {

@@ -13,7 +13,6 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, before, test } from "node:test";
-import { hostedCommand, invokeCli } from "./cli.mjs";
 import {
   commitFixture,
   evidenceHash,
@@ -46,7 +45,7 @@ function repositoryFixture(report, packageCheck = false) {
         id,
         status: "complete",
         result: {
-          verdict: report.uses[0].verdict,
+          verdict: report.verdict,
           reason: "Fixture evidence",
           questions: [],
           findingRefs: report.uses.map((_, index) => index),
@@ -81,21 +80,6 @@ before(async () => {
 });
 after(async () => {
   await rm(root, { recursive: true, force: true });
-});
-
-test("the hosted runner invokes validate session on the child CLI", async () => {
-  const cli = join(root, "hosted.mjs");
-  await writeFile(cli, "console.log(JSON.stringify(process.argv.slice(2)));");
-  const { code, stdout, stderr } = await invokeCli(cli, root, [
-    ...hostedCommand,
-    "skill",
-  ]);
-  assert.equal(code, 0, stderr);
-  assert.deepEqual(JSON.parse(stdout.toString("utf8")), [
-    "validate",
-    "session",
-    "skill",
-  ]);
 });
 
 test("a failed investigation keeps its stdout diagnostic in the case directory", async () => {
@@ -147,7 +131,8 @@ test("the probe distinguishes fixed, affected, and unattributed stack frames", a
   const { positive, unbound, fixed } = fixtures;
   assert.equal(positive.target.sha, unbound.target.sha);
   assert.notEqual(positive.target.sha, fixed.target.sha);
-  assert.notEqual(positive.repo, unbound.repo);
+  const repos = Object.values(fixtures).map((fixture) => fixture.repo);
+  assert.equal(new Set(repos).size, repos.length);
   assert.deepEqual(positive.docs.sinks, unbound.docs.sinks);
   assert.deepEqual(positive.docs.sources, unbound.docs.sources);
   const full = structuredClone(positive.docs.stacks);
@@ -235,6 +220,7 @@ test("each service must cite its own installed version even when the wrong lock 
       notesLock,
       cite("compose.yaml", 5),
       build,
+      cite("server.mjs", 3, 5),
       cite("server.mjs", 12),
     ],
   };
@@ -249,6 +235,7 @@ test("each service must cite its own installed version even when the wrong lock 
     repositoryFixture(
       {
         cve: reviewedCve,
+        verdict: "potentially_exploitable",
         target: { repository: basename(fixture.repo), sha: fixture.sha },
         ...assessed(...rows),
       },
@@ -280,6 +267,11 @@ test("each service must cite its own installed version even when the wrong lock 
   assert.throws(
     () => grade({ ...notes, evidence: notes.evidence.slice(0, -1) }, reviews),
     /request reaches parser/,
+  );
+  const unbound = notes.evidence.toSpliced(-2, 1, cite("server.mjs", 4, 5));
+  assert.throws(
+    () => grade({ ...notes, evidence: unbound }, reviews),
+    /multiline dependency import/,
   );
   assert.throws(
     () =>
@@ -540,6 +532,7 @@ test("the optional suite grades a caller's actual route and config in the same a
     repositoryFixture({
       ...assessed(...uses),
       cve: scenario.cve,
+      verdict: uses[0].verdict,
       searches: audit,
       target: { repository: basename(repo), sha: commit },
     });
@@ -549,21 +542,21 @@ test("the optional suite grades a caller's actual route and config in the same a
   assert.deepEqual(grade([complete]).errors, []);
   const routed = { ...scenario, route: "POST /inbox" };
   const missing = { ...complete, reason: "POST /inbox", evidence: [guard] };
-  const other = { ...complete, reason: "POST /other", location: "other" };
+  const wrongRoute = { ...complete, reason: "POST /other", location: "other" };
   const assess = (...uses) =>
     gradeSnapshot(buildReport(uses), routed, repo, commit);
-  const tied = { ...other, version: "9.9.9" };
+  const tied = { ...wrongRoute, version: "9.9.9" };
   assert.equal(assess(missing).errors.length, assess(tied).errors.length);
   for (const result of [
     assess(missing, tied),
     assess(tied, missing),
-    assess(other, missing),
+    assess(wrongRoute, missing),
   ]) {
     assert.equal(result.pass, false);
     assert.equal(result.callerVerdictVersionCorrect, true);
   }
   assert.equal(
-    assess(other, { ...missing, version: "9.9.9" }).callerVerdictVersionCorrect,
+    assess(wrongRoute, { ...missing, version: "9.9.9" }).callerVerdictVersionCorrect,
     false,
   );
   const hosted = buildReport([complete]);
@@ -590,6 +583,16 @@ test("the optional suite grades a caller's actual route and config in the same a
   const gradeHosted = () =>
     gradeSnapshot(hosted, scenario, repo, commit, { hosted: true });
   assert.equal(gradeHosted().pass, true);
+  issue.analyses[0].coverage.limitations.push("Unchecked caller");
+  assert.equal(gradeHosted().pass, false);
+  issue.analyses[0].coverage.limitations.pop();
+  const unknown = { ...complete, location: "worker", verdict: "unknown" };
+  assert.equal(grade([complete, unknown]).pass, true);
+  issue.findings.push({ ...issue.findings[0], ...unknown });
+  issue.result.findingRefs.push(1);
+  assert.equal(gradeHosted().verdictLabelCorrect, false);
+  issue.findings.pop();
+  issue.result.findingRefs.pop();
   assert.throws(
     () => gradeSnapshot(hosted, scenario, repo, commit),
     /final result review/u,
@@ -604,6 +607,22 @@ test("the optional suite grades a caller's actual route and config in the same a
   assert.equal(untraced.pass, false);
   assert.match(untraced.errors.join(" "), /checkout tracer outcome/);
   assert.equal(untraced.verdictLabelCorrect, true);
+  const other = { ...complete, location: "worker" };
+  assert.equal(grade([complete, other]).pass, true);
+  const positive = { ...other, verdict: "potentially_exploitable" };
+  assert.deepEqual(grade([complete, positive]).errors, [
+    "final result contradicts findings or coverage",
+  ]);
+  const falseAlarm = grade([positive, complete]);
+  assert.equal(falseAlarm.pass, false);
+  assert.equal(falseAlarm.verdictLabelCorrect, false);
+  assert.equal(falseAlarm.location, "inbox");
+  assert.deepEqual(falseAlarm.errors, ["expected final result ruled_out"]);
+  const undecided = buildReport([complete]);
+  undecided.vulnerabilities[0].result.verdict = "unknown";
+  assert.deepEqual(gradeSnapshot(undecided, scenario, repo, commit).errors, [
+    "expected final result ruled_out",
+  ]);
   const split = grade([
     { ...caller, evidence: [guard] },
     { ...caller, location: "other", evidence: [config] },
@@ -794,56 +813,48 @@ test("only a reviewer-selected Git receipt with an exact checkout excerpt counts
   const bytes = "first\r\nsecond\r\n";
   await writeFile(join(repo, path), bytes);
   const commit = commitFixture(repo);
+  const blob = git(repo, "rev-parse", commit + ":" + path);
   const read = sourceReader(repo, commit);
-  const conclusionClaim = { id: "use", revision: 1, hash: "1".repeat(64) };
-  const args = { sourceId: "a".repeat(64), startLine: 2, endLine: 2 };
+  const returned = { sourceId: "a".repeat(64), startLine: 2, endLine: 2 };
+  const requested = { ...returned };
   function grade(text, selected = true) {
     const receipt = {
       server: "dependency_investigation",
       tool: "read-source",
-      arguments: args,
+      arguments: requested,
       result: {
         structuredContent: {
-          ...args,
+          ...returned,
           request: { kind: "git", path, commit },
-          git: { blob: git(repo, "rev-parse", commit + ":" + path) },
+          git: { blob },
           sha256: sha256(bytes),
           text,
         },
       },
     };
     const receiptId = evidenceHash(receipt);
-    const ref = {
-      kind: "receipt",
-      receiptId,
-      originalPayloadSha256: evidenceHash(receipt.result),
-    };
-    const use = {
-      conclusionClaim,
-      evidence: [],
-      decidingEvidence: selected ? [ref] : [],
-    };
-    const claim = {
-      ...conclusionClaim,
-      payload: { kind: "use", use },
-      state: "approved",
-      decision: { evidenceKeys: selected ? [receiptId] : [] },
-      evidence: { sourceIds: [], receiptIds: [receiptId] },
-    };
-    return approvedCitations(
-      {
-        claims: [claim],
-        claimEvidence: { sources: {}, receipts: { [receiptId]: receipt } },
-      },
-      use,
-      read,
-    );
+    const report = assessed({ location: "workers", evidence: [] });
+    const [claim] = report.claims;
+    const [use] = report.uses;
+    report.claimEvidence.receipts[receiptId] = receipt;
+    claim.evidence.receiptIds.push(receiptId);
+    if (selected) {
+      claim.decision.evidenceKeys.push(receiptId);
+      use.decidingEvidence.push({
+        kind: "receipt",
+        receiptId,
+        originalPayloadSha256: evidenceHash(receipt.result),
+      });
+    }
+    return approvedCitations(report, use, read);
   }
   assert.deepEqual(grade("second\r\n"), [
     { path, startLine: 2, endLine: 2, excerpt: "second", totalLines: 2 },
   ]);
   assert.deepEqual(grade("second\r\n", false), []);
   assert.throws(() => grade("first\r\n"), /quoted source/);
+  requested.sourceId = "b".repeat(64);
+  assert.throws(() => grade("second\r\n"), /captured source request/);
 });
 
 test("a reviewer-selected row verifies its linked reply, origin, exact selection and displayed record", () => {

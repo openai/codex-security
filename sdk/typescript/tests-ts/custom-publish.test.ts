@@ -49,7 +49,10 @@ test("publishes complete sealed findings with their repository ID to a custom ba
       findingsUrl: "http://synthetic.test/service",
       expectedScanId: document.scanId,
       signal: controller.signal,
-      onTelemetry: (event) => observations.push(event),
+      onTelemetry: (event) => {
+        observations.push(event);
+        return new Promise<void>(() => {});
+      },
     },
     {
       fetch: fetchMock,
@@ -93,7 +96,9 @@ test("publishes complete sealed findings with their repository ID to a custom ba
 test("previews the exact findings even when the destination would reject a real upload", async () => {
   const { scan, document } = await fixture();
   const findingsUrl = "synthetic-invalid-url";
-  const observer = mock<(event: PublicationTelemetry) => void>();
+  const observer = mock(async (_event: PublicationTelemetry) => {
+    throw new Error("Synthetic observer rejection");
+  });
   const fetch = mock(rejecting("unexpected submission"));
   const options = { findingsUrl, onTelemetry: observer };
   const counts = {
@@ -126,6 +131,7 @@ test("previews the exact findings even when the destination would reject a real 
   await expect(publishScanToCustom(scan, options, { fetch })).rejects.toThrow(
     TypeError,
   );
+  await nextTurn();
   expect(observer.mock.calls.map(([event]) => event)).toEqual([
     result.telemetry!,
     expect.objectContaining({ outcome: "failed", attempted: false, counts }),
@@ -236,27 +242,6 @@ test.each(["failed", "canceled"] as const)(
         counts: expect.objectContaining({ selected: null, submitted: 0 }),
       }),
     ]);
-  },
-);
-
-test.each(["throw", "reject", "pending"] as const)(
-  "publication telemetry observers do not change preview results (%s)",
-  async (behavior) => {
-    const { scan } = await fixture();
-    const observer = mock(() => {
-      if (behavior === "throw") throw new Error("Synthetic observer failure");
-      if (behavior === "reject")
-        return Promise.reject(new Error("Synthetic observer rejection"));
-      return new Promise<void>(() => {});
-    });
-    const result = await publishScanToCustom(scan, {
-      findingsUrl: "http://synthetic.test",
-      dryRun: true,
-      onTelemetry: observer,
-    });
-    await nextTurn();
-    expect(result.telemetry?.outcome).toBe("preview");
-    expect(observer).toHaveBeenCalledTimes(1);
   },
 );
 

@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { workbenchArgs } from "./workbench-arguments.js";
 import { randomUUID } from "node:crypto";
 import { importTargetName } from "./contract-values.js";
@@ -184,16 +185,19 @@ export async function importScan(
     );
     requirePrivateOutputDirectory(await lstat(repository), repository);
     await requireSecureOutputAncestry(repository);
-    const sourcePath = join(repository, `source.${options.format}`);
+    const sourceName = `source.${options.format}`;
+    const sourcePath = join(repository, sourceName);
+    const writeSource = (path: string) =>
+      writeFile(path, source, { flag: "wx", mode: 0o600, signal });
     // Keep partial writes out of the target that concurrent imports snapshot.
     const staging = await mkdtemp(join(dirname(repository), ".import-"));
     try {
-      const temporary = join(staging, basename(sourcePath));
-      await writeFile(temporary, source, { flag: "wx", mode: 0o600, signal });
+      const temporary = join(staging, sourceName);
+      await writeSource(temporary);
       signal?.throwIfAborted();
       await publishExclusive(temporary, sourcePath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (nodeErrorCode(error) !== "EEXIST") throw error;
       if (!(await readImportSource(sourcePath, signal)).equals(source)) {
         throw new CodexSecurityError("The retained import source has changed.");
       }
@@ -249,9 +253,10 @@ export async function importScan(
       scanId,
       targetId,
     );
-    const sourceRef = `artifacts/import/source.${options.format}`;
-    await mkdir(join(scanDir, "artifacts", "import"), { recursive: true });
-    await writeFile(join(scanDir, sourceRef), source, { flag: "wx", signal });
+    const sourceRef = `artifacts/import/${sourceName}`;
+    const artifact = join(scanDir, sourceRef);
+    await mkdir(dirname(artifact), { recursive: true, mode: 0o700 });
+    await writeSource(artifact);
     const documents = {
       "scan-manifest.json": {
         scan: {

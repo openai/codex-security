@@ -1,8 +1,31 @@
 import { spawn } from "node:child_process";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 export const hostedCommand = ["validate", "session"];
+
+export async function runPaths(values, prefix) {
+  const cli = values.cli && (await realpath(resolve(values.cli)));
+  const cache = values.cache && resolve(values.cache);
+  const out = values.out
+    ? resolve(values.out)
+    : await mkdtemp(join(tmpdir(), prefix));
+  if (values.out) await mkdir(out, { mode: 0o700 });
+  return { cli, cache, out };
+}
+
+export function startRun(out) {
+  const controller = new AbortController();
+  for (const name of ["SIGINT", "SIGTERM"]) {
+    process.once(name, () => {
+      process.exitCode = name === "SIGINT" ? 130 : 143;
+      controller.abort();
+    });
+  }
+  console.log("Results: " + out);
+  return controller.signal;
+}
 
 export async function invokeCli(cli, repo, args, { input, signal } = {}) {
   const child = spawn(process.execPath, [cli, ...args], {

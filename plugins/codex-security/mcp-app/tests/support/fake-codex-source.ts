@@ -6,9 +6,10 @@ export function fakeCodexSource(
   preflightAllowed: boolean,
   accountResult: unknown,
   preflightMarkerPath: string,
+  markerPath: string,
 ): string {
   return `#!/usr/bin/env node
-import { existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 const preflightProfile = process.env.FAKE_CODEX_PREFLIGHT_PROFILE ? JSON.parse(process.env.FAKE_CODEX_PREFLIGHT_PROFILE) : ${
@@ -18,7 +19,7 @@ const preflightProfile = process.env.FAKE_CODEX_PREFLIGHT_PROFILE ? JSON.parse(p
   };
 const preflightAllowed = ${JSON.stringify(preflightAllowed)};
 const accountResult = ${JSON.stringify(accountResult)};
-const preflightMarkerPath = process.env.FAKE_CODEX_PREFLIGHT_MARKER ?? ${JSON.stringify(preflightMarkerPath)};
+const preflightMarkerPath = process.env.FAKE_CODEX_MARKER ?? ${JSON.stringify(preflightMarkerPath)};
 const env = process.env;
 const pick = (...names) => Object.fromEntries(names.map(name => [name, env[name]]));
 const launch = {
@@ -61,7 +62,9 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
         }
         result = { thread: { id: message.params.threadId, path: join(process.env.CODEX_HOME, message.params.threadId + '.jsonl') } };
       } else if (message.method === 'config/read') {
-        result = { config: { default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: preflightProfile }, mcp_servers: { 'fixture.catalog': { command: 'node' }, 'codex-security': { url: 'https://fixture.invalid/mcp' } } }, origins: {}, layers: null };
+        result = { config: { model: env.FAKE_CODEX_MODEL, default_permissions: 'codex_security_deep_scan_worker', permissions: { codex_security_deep_scan_worker: preflightProfile }, mcp_servers: { 'fixture.catalog': { command: 'node' }, 'codex-security': { url: 'https://fixture.invalid/mcp' } } }, origins: {}, layers: null };
+        const daybreak = launch.argv.findLast(arg => arg.startsWith('daybreak='));
+        result.config.daybreak = daybreak ? daybreak === 'daybreak=true' : null;
       } else if (message.method === 'permissionProfile/list') {
         result = { data: [{ id: 'codex_security_deep_scan_worker', description: null, allowed: preflightAllowed }], nextCursor: null };
       } else if (message.method === 'mcpServerStatus/list') {
@@ -72,7 +75,7 @@ ${jsonLineInputSource(`      if (message.method === 'initialized') return;
       } else if (message.method === 'account/read') {
         result = accountResult;
       } else if (message.method === 'configRequirements/read') {
-        result = { requirements: { allowedPermissionProfiles: { existing_profile: true } } };
+        result = { requirements: env.FAKE_CODEX_REQUIREMENTS ? JSON.parse(env.FAKE_CODEX_REQUIREMENTS) : { allowedPermissionProfiles: { existing_profile: true } } };
       } else {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');
         return;
@@ -91,7 +94,8 @@ let scopeInput;
 }
 
 const profileIndex = process.argv.indexOf('--profile');
-const profileContents = profileIndex === -1 ? undefined : readFileSync(join(process.env.CODEX_HOME, process.argv[profileIndex + 1] + '.config.toml'), 'utf8');
+const profileFile = profileIndex === -1 ? undefined : realpathSync(join(process.env.CODEX_HOME, process.argv[profileIndex + 1] + '.config.toml'));
+const profileContents = profileFile && readFileSync(profileFile, 'utf8');
 const openaiAuthentication = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? pick('OPENAI_API_KEY', 'CODEX_API_KEY') : undefined;
 const configuration = stdin.includes('CAPTURE_SYNTHETIC_OPENAI_AUTH') ? readFileSync(process.env.CODEX_SECURITY_CONFIG_PATH ?? join(process.env.CODEX_HOME, 'config.toml'), 'utf8') : undefined;
 const bedrockAuthentication = stdin.includes('CAPTURE_SYNTHETIC_BEDROCK_AUTH') ? pick(...JSON.parse(env.FAKE_CODEX_BEDROCK_ENV_KEYS)) : undefined;
@@ -99,19 +103,20 @@ const codexConfig = stdin.includes('CAPTURE_SYNTHETIC_CODEX_CONFIG') ? readFileS
 const runtimeEnvironment = pick('PATH', 'HOME',
   'CODEX_MCP_NODE_PATH', 'CODEX_BROWSER_USE_NODE_PATH', 'CODEX_ELECTRON_RESOURCES_PATH',
   'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH',
-  'CODEX_SECURITY_STATE_DIR', 'RUNNER_TRACKING_ID');
+  'CODEX_SECURITY_STATE_DIR', 'CODEX_SECURITY_GIT', 'RUNNER_TRACKING_ID');
 const toolProbe = stdin.includes('CAPTURE_SYNTHETIC_RG') ? spawnSync('rg', ['--version'], { encoding: 'utf8' }) : undefined;
 if (toolProbe && toolProbe.status !== 0) throw toolProbe.error ?? new Error(toolProbe.stderr);
 const knowledgePath = stdin.includes('synthetic worker configuration fixture') ? process.env.CODEX_SECURITY_KNOWLEDGE_BASE : undefined;
 const knowledgeDocuments = knowledgePath === undefined ? undefined : Object.fromEntries(readdirSync(knowledgePath).map(name => [name, readFileSync(join(knowledgePath, name), 'utf8')]));
 const deepConfig = process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH ? readFileSync(process.env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, 'utf8') : undefined;
-writeFileSync(env.FAKE_CODEX_MARKER, JSON.stringify({
-  ...launch, stdin, scopeInput, profileContents, configuration, knowledgeDocuments,
+writeFileSync(env.FAKE_CODEX_MARKER ?? ${JSON.stringify(markerPath)}, JSON.stringify({
+  ...launch, stdin, scopeInput, profileFile, profileContents, configuration, knowledgeDocuments,
   openaiAuthentication, bedrockAuthentication, runtimeEnvironment, deepConfig, codexConfig,
   deepConfigPath: env.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH, bundledTool: toolProbe?.stdout.trim(), scanExclusions: env.CODEX_SECURITY_EXCLUDE_PATHS,
   originator: env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE,
 }));
-if (stdin.includes('COMPLETE_THEN_HANG')) process.on('SIGTERM', () => setTimeout(() => process.exit(0), 100));
+if (stdin.includes('IGNORE_TERMINATION')) process.on('SIGTERM', () => {});
+else if (stdin.includes('COMPLETE_THEN_HANG')) process.on('SIGTERM', () => setTimeout(() => process.exit(0), 100));
 
 if (stdin.includes('THREAD_START_CONFIG_ERROR')) { console.error('Error: thread/start: thread/start failed: agents.max_threads cannot be set when features.multi_agent_v2 is enabled (code -32600)'); process.exit(1); }
 if (stdin.includes('CONFIG_ERROR')) { console.error('failed to load configuration: invalid value'); process.exit(2); }
@@ -122,8 +127,7 @@ if (stdin.includes('ARTIFACT_MCP_STARTUP_TIMEOUT')) {
   console.error('Request blocked by cyberPolicy.');
   process.exit(1);
 }
-const resumeIndex = process.argv.indexOf('resume');
-const threadId = resumeIndex === -1 ? 'fixture-thread-id' : process.argv[resumeIndex + 1];
+const threadId = process.argv.includes('resume') ? process.argv.at(-1) : 'fixture-thread-id';
 console.log(JSON.stringify({ type: 'thread.started', thread_id: threadId }));
 if (stdin.includes('STREAM_EVENTS')) for (const event of JSON.parse(stdin.split('\\n')[1])) console.log(JSON.stringify(event));
 if (stdin.includes('MALFORMED_COMMAND_EVENT')) {
@@ -175,6 +179,7 @@ export function workerRuntimeEnvironment(root: string) {
       path.dirname(process.execPath),
     ].join(path.delimiter),
     CODEX_MCP_NODE_PATH: process.execPath,
+    CODEX_SECURITY_GIT: path.join(root, "runner-tools", "git"),
     HOME: path.join(root, "home"),
 
     LD_LIBRARY_PATH:
@@ -197,20 +202,5 @@ export function workerScanEnvironment(root: string) {
     NODE_DEBUG: "synthetic-scan-debug",
     NODE_EXTRA_CA_CERTS: path.join(root, "scan-ca.pem"),
     CODEX_MCP_NODE_PATH: path.join(root, "scan node"),
-  };
-}
-
-export function restoreEnv(name: string, value: string | undefined) {
-  if (value === undefined) delete process.env[name];
-  else process.env[name] = value;
-}
-
-export function replaceEnvironment(update: NodeJS.ProcessEnv) {
-  const saved = Object.keys(update).map(
-    (name) => [name, process.env[name]] as const,
-  );
-  for (const [name, value] of Object.entries(update)) restoreEnv(name, value);
-  return () => {
-    for (const [name, value] of saved) restoreEnv(name, value);
   };
 }

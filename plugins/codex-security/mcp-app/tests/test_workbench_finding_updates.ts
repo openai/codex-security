@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { importPluginSource } from "./import-module.ts";
-import { finding } from "./scan-draft-fixture.ts";
+import { finding, reviewSurface } from "./scan-draft-fixture.ts";
 import {
   createDeepScan,
   createWorkerFixture,
@@ -124,27 +124,12 @@ test(
   "hosted scans have no local feed and only hosted Standard preserves the first thread",
   linux,
   async (t) => {
-    const { command, targetPath, scanRoot } = await createRepositoryHistory(t);
+    const { command, registerScan } = await createRepositoryHistory(t);
     for (const kind of ["refs", "repository"]) {
-      const scanDir = join(scanRoot, kind);
-      await mkdir(scanDir, { recursive: true, mode: 0o700 });
-      const { scanId } = await command(
-        "register-cli-scan",
-        {
-          repository: targetPath,
-          scanDir,
-          registrationJsonStdin: true,
-        },
-        JSON.stringify({
-          hosted: true,
-          recipe: {
-            repository: targetPath,
-            mode: "standard",
-            config: {},
-            target: { kind, paths: [], base: "HEAD", head: "HEAD" },
-          },
-        }),
-      );
+      const { scanId } = await registerScan(kind, {
+        hosted: true,
+        recipe: { target: { kind, paths: [], base: "HEAD", head: "HEAD" } },
+      });
       await assert.rejects(command(list, { scanId }), /available for local/);
       await command("set-scan-thread", { scanId, threadId: "first" });
       const { threadId } = await command("set-scan-thread", {
@@ -228,6 +213,59 @@ test(
   },
 );
 
+for (const [diff, command] of [
+  [undefined, "complete-scan"],
+  ["refs", "complete-scan"],
+  [undefined, "fail-scan"],
+  ["working_tree", "cancel-scan"],
+] as const) {
+  test(
+    `${diff ?? "standard"} ${command} retains a finding when its withdrawal loses a receipt`,
+    linux,
+    async (t) => {
+      const { publish, feed, surfaces, scanDir, invoke } = await fixture(
+        t,
+        diff,
+      );
+      const ids = ["lost", "verified"];
+      const rows = ids.map((id) => ({
+        ...finding(id, path),
+        provenance: { source: "local_plugin", candidateId: id },
+      }));
+      await publish(rows);
+      const [first] = (await feed()).updates;
+      for (const candidateId of ids) {
+        const receipt = `artifacts/${candidateId}.txt`;
+        await writePrivateFile(join(scanDir, receipt), "Reviewed the caller.");
+        surfaces.push({
+          ...reviewSurface(candidateId, candidateId, "rejected", [receipt]),
+          candidateId,
+        });
+      }
+      const complete = command === "complete-scan";
+      await publish([], complete);
+      assert.deepEqual(
+        (await feed(2)).updates.map((row: { kind: string }) => row.kind),
+        ["withdrawn", "withdrawn"],
+      );
+      await rm(join(scanDir, "artifacts/lost.txt"));
+      await invoke(
+        command,
+        command === "fail-scan" ? { message: "Cost limit exceeded." } : {},
+      );
+      const { findings } = JSON.parse(
+        await readFile(join(scanDir, "findings.json"), "utf8"),
+      );
+      assert.equal(findings.length, 1);
+      assert.equal(findings[0].findingId, first.findingId);
+      const { updates } = await feed(4);
+      assert.equal(updates.length, 1);
+      assert.equal(updates[0].kind, complete ? "finalized" : "reviewed");
+      assert.equal(updates[0].findingId, first.findingId);
+    },
+  );
+}
+
 test(
   "an aborted terminal append replays exactly the missing changes and withdrawals",
   linux,
@@ -298,6 +336,8 @@ test(
     await invoke("complete-scan");
     const result = await feed();
     assert.equal(result.updates[0].kind, "finalized");
+    db.exec("UPDATE finding_occurrences SET details_json='[]'");
+    await assert.rejects(feed(), /Invalid indexed finding preview/u);
     db.exec(
       "UPDATE scans SET completion_warnings_json='[]'; UPDATE finding_occurrences SET details_json='{}'",
     );
@@ -450,3 +490,18 @@ test("migration 87 preserves either preview receipt and rejects a conflicting jo
   );
   assert.deepEqual(history(), before);
 });
+
+test(
+  "preview data cannot override finding identity or the pagination cursor",
+  linux,
+  async (t) => {
+    const { db, scanId, first, feed, publish } = await fixture(t);
+    await publish([first]);
+    const expected = await feed();
+    assert.equal(expected.updates.length, 1);
+    db.prepare(
+      "UPDATE scan_finding_updates SET preview_json=json_set(preview_json, '$.cursor', 909, '$.findingId', 'wrong') WHERE scan_id=?",
+    ).run(scanId);
+    assert.deepEqual(await feed(), expected);
+  },
+);

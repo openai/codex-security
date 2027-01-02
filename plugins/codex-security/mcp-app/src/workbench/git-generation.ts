@@ -29,6 +29,8 @@ import { resolvedPathText } from "../helpers/helper-files.ts";
 import { ancestors, sameFile } from "../helpers/inventory-paths.ts";
 import { decodePosixBytes } from "../helpers/posix-path.ts";
 import { decodeUtf8 } from "../helpers/utf8.ts";
+import { isWithin } from "../trusted-executable.ts";
+import { loadedPluginRoot } from "./loaded-plugin.ts";
 
 function canonical(path: string): string {
   return decodeUtf8(realpathSync.native(path, { encoding: "buffer" }));
@@ -56,6 +58,54 @@ export function* checkoutBoundaries(path: string, strict = true) {
   }
 }
 
+// A genuine filesystem root also contains the installed tools. Leave it
+// unprotected only if we can confirm that it has no checkout marker.
+export function launchBoundary(cwd = process.cwd()) {
+  // A network share can expose a checkout below its .git marker.
+  if (cwd !== "/" && !/^[A-Za-z]:\\$/u.test(cwd)) return [cwd];
+  try {
+    // A Windows drive mapped to a directory is a root in name only.
+    if (relative(cwd, resolvedPathText(cwd, false)) !== "") return [cwd];
+    return lstatSync(join(cwd, ".git"), { throwIfNoEntry: false }) ? [cwd] : [];
+  } catch {
+    return [cwd];
+  }
+}
+
+// Homebrew can install the running Node, the global plugin and Git inside
+// one checkout. Exempt only that Git, never a project-local PATH wrapper.
+function homebrewGit(
+  cwd: string,
+  git: string,
+  roots: Set<string>,
+  launch: Set<string>,
+) {
+  if (cwd !== loadedPluginRoot) return;
+  const prefix = /^(.+)\/Cellar\/node(?:@\d+)?\/[^/]+\/bin\/node$/u.exec(
+    process.execPath,
+  )?.[1];
+  if (
+    !prefix ||
+    !launch.has(prefix) ||
+    !isWithin(join(prefix, "lib/node_modules"), cwd)
+  )
+    return;
+  const protectedLaunch = new Set(launch);
+  protectedLaunch.delete(prefix);
+  const binary = protectedHostPathResolver(cwd, [...roots, ...protectedLaunch])(
+    git,
+  );
+  if (
+    binary &&
+    (git === join(prefix, "bin/git") || git === binary) &&
+    /^[0-9][^/]*\/bin\/git$/u.test(
+      relative(join(prefix, "Cellar/git"), binary),
+    ) &&
+    toolHeader(binary) === "native"
+  )
+    return binary;
+}
+
 // Treat every recorded and live checkout as untrusted, including the path
 // reached through each symlink. Schema migrations require a native image.
 export function repositoryTools(
@@ -63,7 +113,13 @@ export function repositoryTools(
   allowConfiguredScript: boolean,
   systemOnly = false,
 ) {
-  const external = protectedHostPathResolver(process.cwd(), [...roots]);
+  const cwd = process.cwd();
+  // Keep launch boundaries separate. A saved or requested prefix is always protected.
+  const launch = new Set<string>();
+  for (const path of launchBoundary(cwd))
+    for (const spelling of new Set([path, resolvedPathText(path, true)]))
+      for (const root of checkoutBoundaries(spelling)) launch.add(root);
+  const external = protectedHostPathResolver(cwd, [...roots, ...launch]);
   const stat = process.platform === "linux" ? "/usr/bin/stat" : undefined;
   if (stat && (!external(stat) || toolHeader(stat) !== "native")) return;
   const configured = process.env.CODEX_SECURITY_GIT;
@@ -123,6 +179,9 @@ export function repositoryTools(
       continue;
     }
     if (!allowedImage(candidate)) {
+      // Keep the checked Cellar binary even if Homebrew relinks bin/git.
+      const git = configured && homebrewGit(cwd, candidate, roots, launch);
+      if (git) return { git, stat };
       if (scripts)
         throw new Error(
           "CODEX_SECURITY_GIT must stay outside the protected repository.",
@@ -307,20 +366,24 @@ export function gitGeneration(
   const probe = (...args: string[]) =>
     run(git, [...checkoutGitFlags(path), ...args], env);
   try {
-    const fields = decodeUtf8(
-      probe(
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-        "--git-path",
-        "objects",
-        "--show-toplevel",
-        "--show-prefix",
-      ),
-    ).split(process.platform === "win32" ? /\r?\n/u : "\n");
-    // Extra line feeds make the fields ambiguous. Defer those paths.
-    if (fields.length !== 5 || fields[4] !== "") return;
-    const [common, objects, top, prefix] = fields;
+    const paths = [
+      ["--git-common-dir"],
+      ["--git-path", "objects"],
+      ["--show-toplevel"],
+      ["--show-prefix"],
+    ];
+    const read = (args: string[]) =>
+      decodeUtf8(probe("rev-parse", "--path-format=absolute", ...args));
+    const fields = read(paths.flat()).split(
+      process.platform === "win32" ? /\r?\n/u : "\n",
+    );
+    if (fields.pop() !== "" || fields.length < paths.length) return;
+    // POSIX checkout paths can contain line feeds. Read those fields
+    // individually and remove only Git's final line feed.
+    const [common, objects, top, prefix] =
+      fields.length === paths.length
+        ? fields
+        : paths.map((args) => read(args).replace(/\n$/u, ""));
     if (![common, objects, top].every(isAbsolute)) return;
     const root = canonical(top);
     const component = relative(root, canonical(path)).split(sep).join("/");

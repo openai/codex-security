@@ -7,7 +7,7 @@ import {
   createWorkbenchFixture,
   pluginRoot,
 } from "./workbench-command-fixture.ts";
-import { createTemporaryDirectories } from "./support/temporary-directories.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
 
 import { runHelper } from "./support/commands.ts";
 
@@ -24,8 +24,7 @@ test("the workbench CLI shows usage before opening state", async (t) => {
 });
 
 test("the finalizer and validator complete the legacy example", async (t) => {
-  const temporary = createTemporaryDirectories(true);
-  t.after(() => temporary.cleanup());
+  const temporary = testDirectories(t);
   const directory = await temporary.create("legacy-scan-");
   await cp(join(pluginRoot, "examples/legacy-completed-scan"), directory, {
     recursive: true,

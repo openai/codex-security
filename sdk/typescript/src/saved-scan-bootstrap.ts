@@ -1,8 +1,9 @@
+import { z } from "zod";
 import { repositoryOrigin } from "./repository-origin.js";
 import { openSqliteDatabase } from "./sqlite.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { scanUuid } from "./workbench-arguments.js";
-import { isRecord } from "./record.js";
+import { scanLookup, shortScanPrefixMessage } from "./workbench-arguments.js";
+import { isRecord, nodeErrorCode } from "./record.js";
 import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
 import { inspectTrustedExecutable } from "./trusted-executable.js";
@@ -23,6 +24,7 @@ import {
   type ProcessEnvironment,
   type WorkbenchCommandOptions,
 } from "./runtime.js";
+import { CLI_NAME } from "./version.js";
 
 type TargetRelation = "same-target" | "clone";
 
@@ -154,7 +156,7 @@ export async function savedScanWorkbench(
       }
       if (environment["CODEX_SECURITY_GIT"] === "") {
         throw new CodexSecurityError(
-          "Could not verify the saved checkout automatically without a trusted Git executable. Use an explicit saved scan ID: codex-security dedupe --scan SCAN_ID",
+          `Could not verify the saved checkout automatically without a trusted Git executable. Use an explicit saved scan ID: ${CLI_NAME} dedupe --scan SCAN_ID`,
         );
       }
       return { scans: [] };
@@ -242,14 +244,21 @@ function workbenchDatabasePath(environment: ProcessEnvironment): string {
 export async function savedCheckoutBoundaries(
   environment: ProcessEnvironment,
 ): Promise<SavedBoundaries | undefined> {
+  return readExistingSnapshot(environment, savedCheckouts);
+}
+
+async function readExistingSnapshot<T>(
+  environment: ProcessEnvironment,
+  select: (database: SnapshotDatabase) => T,
+): Promise<T | undefined> {
   const path = workbenchDatabasePath(environment);
   try {
     await access(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (nodeErrorCode(error) === "ENOENT") return undefined;
     throw error;
   }
-  return readSnapshot(path, savedCheckouts);
+  return readSnapshot(path, select);
 }
 
 /** @internal Exclude both recorded checkout roots and the currently visible checkouts. */
@@ -263,6 +272,52 @@ export async function savedDiscoveryRoots(
     targets.map((path) => gitProtectionRoots(path, signal)),
   );
   return [...new Set([...targets, ...currentRoots.flat()])];
+}
+
+const registration = z.object({
+  id: z.string().min(1),
+  target_path: z.string().min(1),
+  target_revision: z.string(),
+  status: z.enum(["running", "complete", "failed"]),
+  seal_manifest_digest: z.string().nullable(),
+  recipe_json: z.string().nullable(),
+});
+
+export type RegisteredScanAuthority = NonNullable<
+  Awaited<ReturnType<typeof readRegisteredScanAuthority>>
+>;
+
+/** Read the original registration before recovery can start another worker. */
+export async function readRegisteredScanAuthority(
+  scanDirectory: string,
+  environment: ProcessEnvironment,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  return readExistingSnapshot(environment, (database) => {
+    const fields = Object.keys(registration.shape);
+    const columns = tableColumns(database, "scans");
+    if (!columns.has("scan_dir") || fields.some((field) => !columns.has(field)))
+      return undefined;
+    // JSON quoting keeps embedded NULs from truncating identity fields on Node 22.
+    const entries = fields.map((field) => `'${field}', ${field}`).join(", ");
+    const [row] = readRows<{ registration: string }>(
+      database,
+      `SELECT json_object(${entries}) AS registration FROM scans WHERE scan_dir = ?`,
+      scanDirectory,
+    );
+    if (!row) return undefined;
+    const stored: unknown = JSON.parse(row.registration);
+    if (!registration.validate(stored))
+      throw new CodexSecurityError("Invalid saved bulk scan registration.");
+    const { recipe_json, ...scan } = stored;
+    if (!recipe_json) return undefined;
+    const recipe: unknown = JSON.parse(recipe_json);
+    if (recipe === null) return undefined;
+    if (!isRecord(recipe))
+      throw new CodexSecurityError("Invalid saved bulk scan recipe.");
+    return { ...scan, recipe };
+  });
 }
 
 export type RegisteredScan = { id: string; options: WorkbenchCommandOptions };
@@ -294,7 +349,7 @@ export function readSavedScanLifecycle(
         "SELECT snapshot FROM scan_lifecycles WHERE scan_id = ?",
         scanId,
       );
-      return row && JSON.parse(row.snapshot);
+      return row && (JSON.parse(row.snapshot) as unknown);
     },
     0,
   );
@@ -344,11 +399,11 @@ function exactTargets(
   database: SnapshotDatabase,
   requestedId: string | { workflowId: string },
 ): ScanTarget[] {
-  function select(where: string, ...parameters: (string | number)[]) {
+  function select(where: string, parameter: string) {
     return readRows<{ target: string }>(
       database,
       `SELECT json_object(${scanIdentity}) AS target FROM scans ${where}`,
-      ...parameters,
+      parameter,
     ).map(({ target }) => JSON.parse(target) as ScanTarget);
   }
   if (typeof requestedId !== "string") {
@@ -360,18 +415,11 @@ function exactTargets(
       requestedId.workflowId,
     );
   }
-  const id = scanUuid(requestedId, "lookup");
-  if (id) return select("WHERE scans.id = ?", id);
-  const length = Array.from(requestedId).length;
-  if (length < 8)
-    throw new CodexSecurityError(
-      "Scan ID prefixes must be at least eight characters.",
-    );
-  return select(
-    "WHERE substr(scans.id, 1, ?) = ? LIMIT 2",
-    length,
-    requestedId.toLowerCase(),
-  );
+  const lookup = scanLookup(requestedId);
+  if (!lookup) throw new CodexSecurityError(shortScanPrefixMessage);
+  if (lookup.uuid !== undefined)
+    return select("WHERE scans.id = ?", lookup.uuid);
+  return select("WHERE instr(scans.id, ?) = 1 LIMIT 2", lookup.prefix);
 }
 
 function tableColumns(database: SnapshotDatabase, table: string): Set<string> {
@@ -562,7 +610,7 @@ async function latestTargets(
   }
   if (related.size === 0 && caller !== null && !git)
     throw new CodexSecurityError(
-      "No completed saved scan matched this exact path, and Git-based matching across worktrees or clones is unavailable. Use an explicit saved scan ID: codex-security dedupe --scan SCAN_ID",
+      `No completed saved scan matched this exact path, and Git-based matching across worktrees or clones is unavailable. Use an explicit saved scan ID: ${CLI_NAME} dedupe --scan SCAN_ID`,
     );
   return selected;
 }

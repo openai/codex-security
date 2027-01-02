@@ -1,3 +1,4 @@
+import type { SQLOutputValue } from "node:sqlite";
 import { isUtf8 } from "node:buffer";
 import { hash } from "node:crypto";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
@@ -8,8 +9,7 @@ import { nonblank } from "../finding-evidence";
 import { asRecord, isRecord } from "../record";
 import { checkpointReviewState } from "../scan-finalization";
 import { stripScanText } from "./scan-text";
-import type { CoverageDocument, ScanManifest } from "../models";
-import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
+import { manifestIsSealed, draftReviewState } from "../sealed-contract";
 import {
   expectedCoverageMode,
   completionTarget,
@@ -19,6 +19,10 @@ import {
 import { completionDocument, usesExternalCoverage } from "./completion-parent";
 import { scanContract, scanRecipe } from "./scan-contract";
 
+type Discovery = Record<
+  "status" | "terminal_reason" | "manifest_path",
+  SQLOutputValue
+>;
 type Row = Record<string, unknown>;
 const deferredReason =
   "Validation was deferred because the scan reached its cost limit";
@@ -110,7 +114,7 @@ function candidates(dir: string, inputDigests: Map<string, string>) {
 /** Preserve terminal discovery in memory. Publish only after contract validation. */
 export function budgetDraft(
   scan: CompletionScan,
-  run: CompletionScan | undefined,
+  run: Discovery | undefined,
   measured: Row | undefined,
   message: string | undefined,
   manifest: Row | undefined,
@@ -202,10 +206,7 @@ export function budgetDraft(
   const scope = asRecord(body.scope) ?? {};
   const coverage: Row | undefined = coverageBytes
     ? completionDocument(coverageBytes)
-    : trackingReviewState({
-        ...body,
-        scope,
-      } as unknown as ScanManifest["scan"]);
+    : draftReviewState({ ...body, scope: body.scope ?? scope });
   if (
     !coverage ||
     !Array.isArray(coverage.surfaces) ||
@@ -252,16 +253,15 @@ export function budgetDraft(
   if (!limitations.includes(reason)) limitations.push(reason);
   if (
     !deferred.some(
-      (row) =>
-        row?.reason === reason ||
-        (typeof row?.reason === "string" &&
-          row.reason.startsWith(deferredReason + ": ")),
+      (row: unknown) =>
+        isRecord(row) &&
+        (row.reason === reason ||
+          (typeof row.reason === "string" &&
+            row.reason.startsWith(deferredReason + ": "))),
     )
   )
     deferred.push({ id: "scan-cost-limit", reason });
-  const reviewState = checkpointReviewState(
-    coverage as unknown as CoverageDocument,
-  );
+  const reviewState = checkpointReviewState(coverage);
   delete body.coverageRef;
   delete body.complete;
   const updated = {
@@ -276,7 +276,7 @@ export function budgetDraft(
     documents: [
       { ...manifest, scan: updated },
       findings,
-      trackingReviewState(updated as unknown as ScanManifest["scan"]),
+      draftReviewState(updated),
     ] as const,
   };
 }

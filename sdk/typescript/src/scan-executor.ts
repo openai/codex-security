@@ -6,6 +6,7 @@ import {
   ScanCostLimitExceededError,
   ScanInterruptedError,
 } from "./errors.js";
+import { hostedActivitySchema } from "./scan-activity.js";
 import { hostedProgressSchema } from "./worker-progress.js";
 
 /** Shared inputs for one frozen checkout and execution attempt. */
@@ -84,24 +85,17 @@ export const ScanExecutionEventSchema = z.discriminatedUnion("type", [
   }),
   z.strictObject({
     type: z.literal("activity"),
-    activity: z.strictObject({
-      id: z.string(),
-      kind: z.enum(["command", "tool", "reasoning", "message"]),
-      status: z.enum(["running", "completed", "failed"]),
-      description: z.string(),
-      paths: z.array(z.string()),
-      worker: z.number().int().optional(),
-    }),
+    activity: hostedActivitySchema,
   }),
 ]);
 
 export interface HostedExecutionOptions<Request, Event, Receipt> {
   executor: {
     /** Submit once. On abort, settle with the host's recorded outcome and usage. */
-    run(
+    run: (
       request: Request,
       options: { signal: AbortSignal; onEvent?: (event: Event) => void },
-    ): Promise<Receipt>;
+    ) => Promise<Receipt>;
   };
   signal?: AbortSignal;
   onEvent?: (event: Event) => void;

@@ -4,29 +4,43 @@ import { backfillLegacyDetails } from "./legacy-findings";
 import { prepareTargetCheck } from "./checked-target";
 import { otherRunningDeepScans } from "./deep-admission";
 import { authorizeContext } from "./scan-owner";
-import { lstatSync } from "node:fs";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { parseJson, requireFiniteNumbers } from "../helpers/json";
 import { isRecord } from "../record";
 import { readHistory } from "./database";
-import { scanFindingLimit, scanFindings } from "./finding-page";
+import { findingPreviewLimit } from "./collection-filters";
+import { scanFindings } from "./finding-page";
 import { scanContract, scanRecipe, storedDiffTarget } from "./scan-contract";
+import { scanReader } from "./completion-binding";
 import { scanFiles } from "./scan-files";
 import { scanProgressResult } from "./scan-progress";
-import { latestActivity, storedCost } from "./scan-summary";
-import { resolveScanId, scanThreadFields } from "./scan-thread";
+import {
+  latestActivity,
+  storedCost,
+  storedCompletionWarnings,
+} from "./scan-summary";
+import {
+  requireScanHistory,
+  resolveScanId,
+  scanThreadFields,
+} from "./scan-thread";
 
 type Row = Record<string, SQLOutputValue>;
 
-const scanColumns = selectRow(`
-  id workspace_id parent_scan_id target_path target_id target_revision target_summary target_snapshot_digest
-  target_device target_inode target_volume_uuid repository_generation mode scope diff_target_kind diff_base_revision
-  diff_head_revision diff_content_digest scan_dir status updated_at started_at completed_at
-  canceled_at log_completed_at cost_json continuation_thread_id failure_message seal_manifest_digest
-  handoff_claimed_at handoff_claim_token handoff_status model name reasoning_effort user_context include_dependencies
-  investigation_policy completion_warnings_json recipe_json completed_scope_file_count
-  finalized_review_json retained_source_digests_json retained_checkpoint_heads_json
-`);
+const readContext = scanReader([
+  "parent_scan_id",
+  "target_summary",
+  "updated_at",
+  "log_completed_at",
+  "continuation_thread_id",
+  "handoff_claimed_at",
+  "model",
+  "name",
+  "reasoning_effort",
+  "user_context",
+  "investigation_policy",
+  "completed_scope_file_count",
+]);
 
 const workspaceColumns = selectRow(`
   id target_path target_title target_summary default_scope default_mode user_context
@@ -49,7 +63,7 @@ function updatedAt(database: DatabaseSync, scanId: string, ...times: string[]) {
   );
   let latest = times.reduce(latestActivity, "");
   for (const row of management)
-    latest = latestActivity(latest, JSON.parse(String(row.time)));
+    latest = latestActivity(latest, JSON.parse(String(row.time)) as string);
   return latest;
 }
 
@@ -114,11 +128,7 @@ export function scanResult(
   occurrenceId?: string,
   includeCoverageDetails?: boolean,
 ) {
-  const row = database
-    .prepare(`SELECT ${scanColumns} FROM scans WHERE id=?`)
-    .get(scanId);
-  if (!row) throw new Error("Codex Security scan not found.");
-  const scan = parseJson(String(row.data)) as Row;
+  const scan = readContext(database, scanId);
   const findings = scanFindings(database, scanId, occurrenceId);
   if (!findings) return;
   const lifecycle = database
@@ -165,7 +175,7 @@ export function scanResult(
     targetSummary: scan.target_summary,
     updatedAt: latest,
     userContext: scan.user_context,
-    warnings: parseJson(String(scan.completion_warnings_json)),
+    warnings: storedCompletionWarnings(scan.completion_warnings_json),
   };
   const loadFiles = scanFiles(database, scan, includeCoverageDetails);
   const load = async () => {
@@ -183,12 +193,7 @@ export async function getScan(
   path: string,
   request: z.infer<typeof scanContextRequest>,
 ) {
-  // A missing history profile is an empty database. Never create it for a read.
-  if (!lstatSync(path, { throwIfNoEntry: false })) {
-    if ([...request.scanId].length < 8)
-      throw new Error("Scan ID prefixes must be at least eight characters.");
-    throw new Error("Codex Security scan not found.");
-  }
+  requireScanHistory(path, request.scanId);
   const render = await readHistory(
     path,
     (database) => {
@@ -270,10 +275,10 @@ export function scanContext(
         ...workspace,
         userContext: results.userContext,
         results:
-          results.findings.length > scanFindingLimit
+          results.findings.length > findingPreviewLimit
             ? {
                 ...results,
-                findings: results.findings.slice(0, scanFindingLimit),
+                findings: results.findings.slice(0, findingPreviewLimit),
                 findingsTruncated: true,
               }
             : results,

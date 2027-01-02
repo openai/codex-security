@@ -41,6 +41,7 @@ import {
   resolveSarifResult,
   text,
 } from "./scanner-import.js";
+import { SHORT_CLI_NAME } from "./version.js";
 
 export interface SemgrepImportOptions {
   /** Independent source references from the SDK reader. */
@@ -51,22 +52,6 @@ export interface SemgrepImportOptions {
 
 function sourceRepository(options: Partial<SemgrepImportOptions>): string {
   return sourceRepositoryUrl(options?.sourceRepositoryUrl, "Semgrep");
-}
-
-const severityLevels = new Map([
-  ["CRITICAL", "critical"],
-  ["HIGH", "high"],
-  ["MEDIUM", "medium"],
-  ["LOW", "low"],
-  ["ERROR", "high"],
-  ["WARNING", "medium"],
-  ["INFO", "low"],
-]);
-
-function severity(value: unknown): string {
-  return typeof value === "string"
-    ? (severityLevels.get(value) ?? "unknown")
-    : "unknown";
 }
 
 function identity(
@@ -161,7 +146,7 @@ export function normalizeSemgrepFindings(
   }
   if (document["format"] === "semgrep-platform-findings/v1")
     throw new Error(
-      "This Semgrep Platform export uses the retired v1 format. Recollect the findings with cs import semgrep.",
+      `This Semgrep Platform export uses the retired v1 format. Recollect the findings with ${SHORT_CLI_NAME} import semgrep.`,
     );
   if (isSemgrepPlatformFormat(document["format"])) {
     return normalizeSemgrepPlatformFindings(
@@ -178,11 +163,6 @@ export function normalizeSemgrepFindings(
       target,
     );
   return normalizeSemgrepJson(document, options, target);
-}
-
-function semgrepLocation(raw: string) {
-  // Semgrep retains the scanner's path spelling after validation.
-  return nativeResultPath(raw) === null ? null : raw;
 }
 
 function normalizeSemgrepJson(
@@ -209,16 +189,11 @@ function normalizeSemgrepJson(
   return normalizeRecords(
     rows,
     (value) =>
-      projectNativeJsonResult(
-        parseNativeJsonResult(value, "Semgrep", semgrepLocation),
-        {
-          origin: "Semgrep",
-          repositoryUrl,
-          severity,
-          sourceData: (result) => structuredClone({ report: context, result }),
-          target,
-        },
-      ).evidence,
+      projectNativeJsonResult(parseNativeJsonResult(value, "Semgrep"), {
+        repositoryUrl,
+        sourceData: (result) => structuredClone({ report: context, result }),
+        target,
+      }).evidence,
     jsonIdentity,
     target,
   );
@@ -294,7 +269,9 @@ export function normalizeSemgrepSarif(
         typeof artifact["uri"] === "string" &&
         /^[a-z][a-z\d+.-]*:/iu.test(artifact["uri"]);
       const path =
-        rawPath === null || absoluteUri ? null : semgrepLocation(rawPath);
+        rawPath === null || absoluteUri
+          ? null
+          : nativeResultPath(rawPath, "Semgrep");
       return {
         title: ruleId,
         description:

@@ -1,6 +1,7 @@
 import { compareTimestamps } from "../../../timestamps.js";
 import type { BoundReceiptSelection } from "../../evidence.js";
 import { matchesPackage } from "../../package.js";
+import { comparePythonVersions } from "../../python-version.js";
 import { fail } from "../../schemas.js";
 import { containsLine } from "../../source-identity.js";
 import type { VerifiedUse } from "../repository/claims.js";
@@ -22,7 +23,47 @@ type CapturedUse = Pick<
   "revision" | "evidence" | "proof" | "version" | "verdict" | "place"
 > & { pkg: ResolvedSink["pkg"] };
 
-function frameErrors(use: CapturedUse, stack: StackObservation, i: number) {
+function matchesFrameVersion(
+  { pkg, version }: CapturedUse,
+  frame: StackObservation["frames"][number],
+  index: Capture["index"],
+) {
+  const observed = frame.package?.version;
+  if (!observed || !version || observed === version) return true;
+  if (
+    pkg.ecosystem !== "PyPI" ||
+    comparePythonVersions(observed, version) !== 0
+  )
+    return false;
+
+  // An explicit scheme can distinguish spellings that PEP 440 treats as equal.
+  const { sinks, advisoryDetails } = index.packet.sinks;
+  if (sinks) {
+    for (const { definition, pkg: target } of index.sinks.values()) {
+      if (
+        definition.function === frame.name &&
+        matchesPackage(pkg, target) &&
+        definition.versionScheme.toLowerCase() !== "pep440"
+      )
+        return false;
+    }
+  }
+  return !advisoryDetails?.some(({ affected }) =>
+    affected.some(
+      (entry) =>
+        entry.package &&
+        matchesPackage(pkg, entry.package) &&
+        entry.ranges?.some(({ type }) => type === "SEMVER"),
+    ),
+  );
+}
+
+function frameErrors(
+  use: CapturedUse,
+  stack: StackObservation,
+  i: number,
+  index: Capture["index"],
+) {
   const frame = stack.frames[i]!;
   const { sink } = use.proof;
   const errors: string[] = [];
@@ -34,13 +75,9 @@ function frameErrors(use: CapturedUse, stack: StackObservation, i: number) {
     errors.push(
       `component must match ${frame.package.name} (got ${use.pkg.name})`,
     );
-  if (
-    frame.package?.version &&
-    use.version &&
-    frame.package.version !== use.version
-  )
+  if (!matchesFrameVersion(use, frame, index))
     errors.push(
-      `version must match ${frame.package.version} (got ${use.version})`,
+      `version must match ${frame.package?.version} (got ${use.version})`,
     );
 
   // A shared sink is not evidence for a different caller.
@@ -161,7 +198,7 @@ export function verifyAttribution(
 
   const mismatches = new Map<number, string>();
   for (const i of indices) {
-    const errors = frameErrors(use, stack, i);
+    const errors = frameErrors(use, stack, i, index);
     if (errors.length) mismatches.set(i, `Frame ${i}: ${errors.join(". ")}`);
   }
   if (mismatches.size === indices.size)

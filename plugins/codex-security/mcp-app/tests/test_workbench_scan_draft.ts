@@ -64,6 +64,36 @@ async function fixture(t: TestContext, deep = false) {
   return { ...f, native, scanId, scanDir, req, input, draft, db, read };
 }
 
+test("an unfinished dependency chain check can be checkpointed and explicitly deferred", async (t) => {
+  const { native, req, draft, db, scanId } = await fixture(t);
+  db.prepare("UPDATE scans SET include_dependencies=1 WHERE id=?").run(scanId);
+  const save = async (complete: boolean, deferred: object[] = []) => {
+    await writeFile(
+      req.draftPath,
+      JSON.stringify({
+        ...draft,
+        manifest: { scan: { ...draft.manifest.scan, complete } },
+        reviewState: { ...draft.reviewState, deferred },
+      }),
+    );
+    return native(writeCommand, { ...req, checkpointPath: undefined });
+  };
+  await save(false);
+  await assert.rejects(save(true), /dependency-chain-review/);
+  const task = {
+    id: "dependency-chain-review",
+    reason: "Parser source unavailable.",
+  };
+  await assert.rejects(save(true, [task]), /unverifiedStep/);
+  await save(true, [
+    {
+      ...task,
+      unverifiedStep: "An upload reaches the vulnerable parser.",
+      evidenceNeeded: "Source of the deployed parser.",
+    },
+  ]);
+});
+
 test(
   "bound drafts, checkpoints, model and Standard progress match the CLI",
   linux,
@@ -80,6 +110,7 @@ test(
       assert.equal(head.checkpoint, hash("sha256", projected) + ".json");
       const text = await read("scan-manifest.json");
       const manifest = JSON.parse(text);
+      assert.deepEqual(manifest.scan.review, { excludedPaths: [] });
       return [
         text.replace(manifest.scan.completedAt, "NOW"),
         projected,

@@ -21,13 +21,7 @@ const reviewSchema = z.strictObject({
 
 export type SynthesisOptions = Pick<
   DependencyAgentRequest,
-  | "directory"
-  | "signal"
-  | "model"
-  | "effort"
-  | "codex"
-  | "cyberAccessProgram"
-  | "onUsage"
+  "directory" | "signal" | "onUsage"
 > & { runAgent(request: DependencyAgentRequest): Promise<string> };
 
 // Aggregate the reviewed findings. Drafts, excerpts and raw tool results stay
@@ -93,7 +87,9 @@ async function request<T>(
   stage: string,
   schema: z.ZodType<T>,
   instructions: string,
-  input: Record<string, unknown>,
+  input: ReturnType<typeof evidenceFor> & {
+    proposal?: z.infer<typeof proposalSchema>;
+  },
 ): Promise<T> {
   const { runAgent, ...settings } = options;
   let raw: string;

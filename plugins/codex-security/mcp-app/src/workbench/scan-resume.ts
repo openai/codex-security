@@ -1,7 +1,8 @@
+import { workerDigests } from "./instruction-digest";
 import { pendingBudgetStop } from "./completion-stop";
 import { hash } from "node:crypto";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { dataVersion, transaction } from "./transaction";
 import { parseJson } from "../helpers/json";
@@ -30,6 +31,18 @@ import { validateRecipe } from "./scan-registration";
 import { verifyResumeIdentity } from "./scan-resume-identity";
 import { requireScanDirectory } from "./scan-archive";
 
+type ResumeScan = CompletionScan &
+  Record<
+    | "snapshot"
+    | "scope_file_count"
+    | "context"
+    | "run_status"
+    | "cancel_requested"
+    | "terminal_reviewed_surface_count"
+    | "run_manifest"
+    | "windows_resume_target_identity",
+    SQLOutputValue
+  >;
 const retry = "The saved scan changed during lookup. Retry the command.";
 const replaced =
   "Cannot resume: the original checkout is missing or was replaced.";
@@ -38,7 +51,7 @@ const changed =
 
 // A successful coordinator can outlive its parent turn. A prepared seal pins
 // the original producer only after its binding and all receipts verify again.
-async function resumePublication(scan: CompletionScan): Promise<
+async function resumePublication(scan: ResumeScan): Promise<
   | {
       sealedProducerVersion?: string;
       review?: Record<string, unknown>;
@@ -91,7 +104,10 @@ async function resumePublication(scan: CompletionScan): Promise<
     scan.finalized_review_json === null &&
     prepared.manifest.scan.coverageRef
   ) {
-    verifyLegacySurfaceCount(scan, prepared.coverage.surfaces.length);
+    verifyLegacySurfaceCount(
+      scan.terminal_reviewed_surface_count,
+      prepared.coverage.surfaces.length,
+    );
     if (
       scan.terminal_reviewed_surface_count !== null &&
       JSON.parse(String(scan.run_manifest)) === join(dir, path) &&
@@ -123,7 +139,7 @@ export async function resumeCliScan(
     LEFT JOIN deep_scan_runs r ON r.scan_id=s.id
     WHERE s.id=?`);
   query.setReadBigInts(true);
-  const scan = query.get(id);
+  const scan = query.get(id) as ResumeScan | undefined;
   if (!scan) throw new Error("Codex Security scan not found.");
   const unavailable = (message: string) => {
     if (allowUnavailable) return { unavailable: message };
@@ -224,7 +240,10 @@ export async function resumeCliScan(
   // Active coordinators can still be partway through a draft write.
   if (scan.run_status === "succeeded") {
     try {
-      publication = await resumePublication(scan);
+      publication = await resumePublication({
+        ...scan,
+        worker_digests: workerDigests(db, id),
+      });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       return unavailable("Cannot resume sealed scan: " + detail);

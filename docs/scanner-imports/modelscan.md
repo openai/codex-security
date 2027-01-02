@@ -13,9 +13,11 @@ codex-security publish findings "$REPORT" --provider modelscan --to local \
   --source-key example/project/models --dry-run --format json
 ```
 
-Check errors and skipped files (`--show-skipped` in ModelScan). The reader
-rejects zero coverage and checks supplied file counts against the file lists
-and issue totals by severity against the original rows before grouping.
+Check errors and skipped files (`--show-skipped` in ModelScan). For a report
+with no issues, `summary.scanned` must show a positive `total_scanned` or a
+nonempty `scanned_files` list. The reader rejects zero coverage and checks
+supplied file counts against the file lists and issue totals by severity
+against the original rows before grouping.
 Each source must identify one file in the checkout.
 Link targets must resolve inside it and have valid UTF-8 paths.
 Replace `--dry-run` with `--yes` to [save and verify](README.md#save-or-publish-and-verify).

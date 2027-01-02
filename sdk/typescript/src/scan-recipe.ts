@@ -30,6 +30,7 @@ function field<T>(schema: z.ZodType<T>, error: string) {
 const settings = ScanSettingsSchema.shape;
 const savedSettings = z.object({
   mode: field(settings.mode.unwrap(), "an invalid mode"),
+  chaining: field(settings.chaining, "an invalid chaining setting"),
   leadSources: field(settings.leadSources, "invalid scan inputs"),
   failOnSeverity: field(settings.failureSeverity, "an invalid severity policy"),
   maxCostUsd: field(settings.maxCostUsd, "an invalid cost limit"),

@@ -4,7 +4,7 @@ import {
   parseJson,
   requireFiniteNumbers,
 } from "../helpers/json.ts";
-import { isRecord } from "../record.ts";
+import { isArray, isRecord, isStringList } from "../record.ts";
 import { historicalTime } from "./completion-time.ts";
 
 // Node 22 truncates SQLite text at embedded NULs, including in saved names.
@@ -15,16 +15,31 @@ const textColumns = `
   completion_warnings_json
 `
   .trim()
-  .split(/\s+/u)
+  .split(/\s+/u);
+const scanText = textColumns
   .map((column) => `CAST(scans.${column} AS BLOB) AS ${column}`)
   .join(", ");
-export const scanSummaryColumns = `${textColumns},
+export const reviewedFileCount =
+  "(SELECT COUNT(*) FROM standard_reviewed_files WHERE scan_id = scans.id)";
+const scanValues = `
+  ${reviewedFileCount} AS files_reviewed,
   scans.recipe_json IS NOT NULL AS recipe_available,
   lifecycle.snapshot AS lifecycle_json,
   progress.reportable_findings_count, progress.scope_file_count,
-  progress.review_items_completed, progress.review_items_total,
+  progress.review_items_completed, progress.review_items_total, progress.last_observed_phase_json,
   CAST(progress.updated_at AS BLOB) AS progress_updated_at,
   (SELECT COUNT(*) FROM finding_occurrences WHERE scan_id = scans.id) AS finding_count`;
+
+export const scanSummaryColumns = `${scanText}, ${scanValues}`;
+
+// Repository lists validate every scan. Transfer the text fields as one blob
+// per row so SQLite preserves embedded NULs and the decoder still rejects
+// malformed text, without allocating a separate buffer for every field.
+const fields = textColumns.map(
+  (name) => `'${name}',CAST(scans.${name} AS TEXT)`,
+);
+export const repositoryScanColumns = `
+  CAST(json_object(${fields.join(",")}) AS BLOB) AS scan_text, ${scanValues}`;
 
 // Shift UTC seconds into a nonnegative range for every supported year and
 // offset. The fractional digits are already normalized without rounding.
@@ -68,10 +83,19 @@ export function latestActivity(scan: string, progress: string) {
 }
 
 // Legacy records labeled an unreadable directory as both a gap and a thread.
-export function receiptScope(scope: string[]) {
-  return scope.includes("worker-receipts")
+export function receiptScope<T>(scope: T[]) {
+  return scope.some((id) => id === "worker-receipts")
     ? scope.filter((id) => id !== "thread:worker-receipts")
     : scope;
+}
+
+export function storedCompletionWarnings(value: SQLOutputValue): string[] {
+  const warnings = parseJson(String(value));
+  if (!isStringList(warnings))
+    throw new Error(
+      "Stored scan completion warnings must be a list of strings.",
+    );
+  return warnings;
 }
 
 export function storedCost(value: SQLOutputValue) {
@@ -79,7 +103,7 @@ export function storedCost(value: SQLOutputValue) {
   const stored = parseJson(String(value));
   if (!isRecord(stored)) return {};
   if (!("usage" in stored)) return { cost: stored };
-  if (isRecord(stored.usage) && Array.isArray(stored.usage.coverageScope))
+  if (isRecord(stored.usage) && isArray(stored.usage.coverageScope))
     stored.usage.coverageScope = receiptScope(stored.usage.coverageScope);
   return {
     usage: stored.usage,
@@ -103,7 +127,7 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
     lifecycle: parseJson(String(row.lifecycle_json)),
     ...(row.completion_warnings_json === "[]"
       ? {}
-      : { warnings: parseJson(String(row.completion_warnings_json)) }),
+      : { warnings: storedCompletionWarnings(row.completion_warnings_json) }),
     findingCount: row.finding_count,
     handoffStatus: row.handoff_status,
     mode: row.mode,
@@ -115,8 +139,12 @@ export function scanSummary(row: Record<string, SQLOutputValue>) {
       coverage: {
         closedRows: row.review_items_completed,
         filesTotal: row.scope_file_count,
+        ...(row.files_reviewed ? { filesReviewed: row.files_reviewed } : {}),
         worklistRows: row.review_items_total,
       },
+      ...(row.last_observed_phase_json != null && {
+        lastObservedPhase: parseJson(String(row.last_observed_phase_json)),
+      }),
       phase: row.phase,
       status: row.canceled_at ? "canceled" : row.status,
       updatedAt: row.progress_updated_at,

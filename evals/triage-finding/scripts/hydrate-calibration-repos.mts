@@ -3,50 +3,12 @@ import { isMain } from "../../../sdk/typescript/scripts/is-main.mjs";
 import { runGit } from "../sastbench/scripts/hydrate-sastbench-repos.mts";
 
 import {
-  DEFAULT_DATASET,
-  readCalibrationDataset,
+  calibrationArgs,
   selectedVariants,
-  variantCaseId,
 } from "./generate-calibration-tests.mts";
 
 import fs from "node:fs";
 import path from "node:path";
-
-const DEFAULT_REPO_ROOT = path.join(
-  import.meta.dirname,
-  "..",
-  "artifacts",
-  "calibration-repos",
-);
-
-function parseArgs(argv: string[]) {
-  const args = {
-    dataset: DEFAULT_DATASET,
-    repoRoot: DEFAULT_REPO_ROOT,
-    caseId: null as string | null,
-    variantId: null as string | null,
-    dryRun: false,
-  };
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "--dataset") {
-      args.dataset = path.resolve(argv[++index]);
-    } else if (arg === "--repo-root") {
-      args.repoRoot = path.resolve(argv[++index]);
-    } else if (arg === "--case") {
-      args.caseId = argv[++index];
-    } else if (arg === "--variant") {
-      args.variantId = argv[++index];
-    } else if (arg === "--dry-run") {
-      args.dryRun = true;
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  }
-
-  return args;
-}
 
 function gitOutput(args: string[], cwd: string) {
   try {
@@ -104,22 +66,18 @@ function ensureGitCheckout(job: ReturnType<typeof plannedJobs>[number]) {
   return "hydrated";
 }
 
-export function plannedJobs(
-  dataset: Parameters<typeof selectedVariants>[0],
-  args: Parameters<typeof selectedVariants>[1] & { repoRoot: string },
-) {
-  return selectedVariants(dataset, args).map(({ testCase, variant }) => ({
+function plannedJobs(args: ReturnType<typeof calibrationArgs>) {
+  return selectedVariants(args).map(({ testCase, variant, id }) => ({
     repoUrl: testCase.repo.url,
     checkoutRef: variant.checkout_ref,
-    targetDir: path.join(args.repoRoot, variantCaseId(testCase, variant)),
+    targetDir: path.join(args.repoRoot, id),
     label: `${testCase.case_id}/${variant.variant_id}`,
   }));
 }
 
 if (isMain(import.meta.url)) {
-  const args = parseArgs(process.argv.slice(2));
-  const dataset = readCalibrationDataset(args.dataset);
-  const jobs = plannedJobs(dataset, args);
+  const args = calibrationArgs("hydrate");
+  const jobs = plannedJobs(args);
   const variantWord = jobs.length === 1 ? "variant" : "variants";
   console.log(
     `${args.dryRun ? "would hydrate" : "hydrating"} ${jobs.length} calibration ${variantWord}`,

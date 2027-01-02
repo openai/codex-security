@@ -7,23 +7,11 @@ import { parseArgs } from "node:util";
 import { asRecord, canonicalJson } from "../../sdk/typescript/src/record.ts";
 
 type Package = { SPDXID: string; name: string; [key: string]: unknown };
-interface Sbom {
-  documentNamespace: string;
-  documentDescribes: string[];
-  creationInfo: { creators: string[] };
-  packages: Package[];
-  relationships: {
-    spdxElementId: string;
-    relationshipType: string;
-    relatedSpdxElement: string;
-  }[];
-}
 
-interface Components {
-  image_manifest: string;
-  installed_npm: unknown[];
-  bundled_tokenizer?: { licenses: [{ license: unknown }] }[];
-  bundled_native: unknown[];
+function arrayField(item: unknown, key: string): unknown[] {
+  const value = asRecord(item)?.[key];
+  if (!Array.isArray(value)) throw new Error(`Missing or invalid ${key}`);
+  return value;
 }
 
 function stringField(item: unknown, key: string) {
@@ -52,26 +40,37 @@ function library(item: unknown, licenseDeclared: string, purl?: string) {
   return { name, versionInfo, licenseDeclared, externalRefs: [reference] };
 }
 
-function enrich(sbom: Sbom, components: Components) {
-  const images = sbom.packages.filter((pkg) =>
-    sbom.documentDescribes.includes(stringField(pkg, "SPDXID")),
+function enrich(
+  sbom: Record<string, unknown>,
+  components: Record<string, unknown>,
+) {
+  const describes = arrayField(sbom, "documentDescribes");
+  if (!describes.every((id) => typeof id === "string"))
+    throw new Error("Invalid documentDescribes");
+  const packages = arrayField(sbom, "packages");
+  const relationships = arrayField(sbom, "relationships");
+  const images = packages.filter((pkg) =>
+    describes.includes(stringField(pkg, "SPDXID")),
   );
-  if (images.length !== 1 || images[0]!.name !== components.image_manifest)
+  if (
+    images.length !== 1 ||
+    stringField(images[0], "name") !== components["image_manifest"]
+  )
     throw new Error(
       "apko SBOM and payload inventory describe different images",
     );
-  const apks = sbom.packages.filter(
+  const apks = packages.filter(
     (pkg) => stringField(pkg, "name") === "codex-security",
   );
   if (apks.length !== 1) throw new Error("Expected one local scanner APK");
-  const apkId = apks[0]!.SPDXID;
+  const apkId = stringField(apks[0], "SPDXID");
   const install = "/" + INSTALL;
   const defaults = { filesAnalyzed: false, downloadLocation: "NOASSERTION" };
 
   function add(parentId: string | undefined, pkg: Package) {
     if (!parentId) throw new Error(`No containing package for ${pkg.name}`);
-    sbom.packages.push({ ...defaults, ...pkg });
-    sbom.relationships.push({
+    packages.push({ ...defaults, ...pkg });
+    relationships.push({
       spdxElementId: parentId,
       relationshipType: "CONTAINS",
       relatedSpdxElement: pkg.SPDXID,
@@ -81,7 +80,7 @@ function enrich(sbom: Sbom, components: Components) {
 
   // Use the manifest name for npm aliases and keep each installed path distinct.
   const npmIds = new Map<string, string>();
-  for (const [i, item] of components.installed_npm.entries()) {
+  for (const [i, item] of arrayField(components, "installed_npm").entries()) {
     const path = resolve(install, stringField(item, "path"));
     const id = add(apkId, {
       SPDXID: `SPDXRef-npm-${i}`,
@@ -94,9 +93,15 @@ function enrich(sbom: Sbom, components: Components) {
   }
 
   const scanner = npmIds.get(install + "/" + SCANNER);
-  const { bundled_tokenizer: tokenizer = [] } = components;
+  const tokenizer =
+    components["bundled_tokenizer"] === undefined
+      ? []
+      : arrayField(components, "bundled_tokenizer");
   for (const [i, item] of tokenizer.entries()) {
-    const license = stringField(item.licenses[0].license, "id");
+    const license = stringField(
+      asRecord(arrayField(item, "licenses")[0])?.["license"],
+      "id",
+    );
     add(scanner, {
       SPDXID: `SPDXRef-tokenizer-${i}`,
       ...library(item, license, stringField(item, "purl")),
@@ -104,7 +109,7 @@ function enrich(sbom: Sbom, components: Components) {
     });
   }
 
-  for (const [i, item] of components.bundled_native.entries()) {
+  for (const [i, item] of arrayField(components, "bundled_native").entries()) {
     const path = resolve(install, stringField(item, "path"));
     const sha256 = stringField(item, "sha256");
     if (!/^[a-f0-9]{64}$/i.test(sha256))
@@ -124,14 +129,19 @@ function enrich(sbom: Sbom, components: Components) {
   }
 
   // Include the original namespace in the digest of this enriched document.
-  sbom.creationInfo.creators.push("Tool: codex-security/release-sbom.mts");
+  arrayField(sbom["creationInfo"], "creators").push(
+    "Tool: codex-security/release-sbom.mts",
+  );
   const digest = hash("sha256", canonicalJson(sbom));
-  sbom.documentNamespace = `https://github.com/openai/codex-security/spdx/wolfi-${digest}`;
+  sbom["documentNamespace"] =
+    `https://github.com/openai/codex-security/spdx/wolfi-${digest}`;
 }
 
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 function readJson(path: string) {
-  return JSON.parse(utf8.decode(readFileSync(path)));
+  const document = asRecord(JSON.parse(utf8.decode(readFileSync(path))));
+  if (!document) throw new Error("Expected a JSON document");
+  return document;
 }
 
 const { values, positionals } = parseArgs({
@@ -146,7 +156,7 @@ else if (!source || !inventory || !destination || positionals.length !== 3) {
   console.error(usage);
   process.exitCode = 2;
 } else {
-  const sbom: Sbom = readJson(source);
+  const sbom = readJson(source);
   enrich(sbom, readJson(inventory));
   writeFileSync(destination, JSON.stringify(sbom, null, 2) + "\n");
 }

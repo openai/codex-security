@@ -5,13 +5,20 @@ import { join } from "node:path";
 import { runWorkbench } from "../../src/runtime.js";
 import { PLUGIN_ROOT } from "../plugin-root.js";
 
-export function workbenchCommand(source: string | NodeJS.ProcessEnv) {
+export function workbenchCommand(
+  source: string | NodeJS.ProcessEnv,
+  instructionRoot?: string,
+) {
   return (args: readonly string[], input?: string) => {
     const environment =
       typeof source === "string"
         ? { PATH: process.env["PATH"], CODEX_SECURITY_STATE_DIR: source }
         : source;
-    return runWorkbench({ pluginRoot: PLUGIN_ROOT, environment }, args, input);
+    return runWorkbench(
+      { pluginRoot: PLUGIN_ROOT, environment, instructionRoot },
+      args,
+      input,
+    );
   };
 }
 
@@ -20,6 +27,7 @@ export function scanRegistrationArguments(
   scanDirectory: string,
   mode: "standard" | "deep" = "standard",
   paths: string[] = [],
+  excludePaths?: string[],
 ): string[] {
   return [
     "register-cli-scan",
@@ -32,6 +40,7 @@ export function scanRegistrationArguments(
       config: {},
       mode,
       repository,
+      excludePaths,
       target: { kind: paths.length ? "paths" : "repository", paths },
     }),
   ];

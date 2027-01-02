@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { symlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { replaceEnvironment } from "./support/environment.ts";
 import { bundledMcpServerUrl, importSource } from "./import-module.ts";
 import {
   createWorkbenchFixture,
@@ -14,28 +15,20 @@ import {
 test("bundled Deep Scan transactions replay, fence, and roll back against existing history", async (t) => {
   const fixture = await createWorkbenchFixture(t);
   const directory = dirname(fileURLToPath(bundledMcpServerUrl));
-  for (const [key, value] of Object.entries({
-    CODEX_SECURITY_PLUGIN_ROOT: dirname(directory),
-    CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: join(fixture.state, "absent.toml"),
-    CODEX_SECURITY_STATE_DIR: fixture.state,
-  })) {
-    const previous = process.env[key];
-    process.env[key] = value;
-    t.after(() => {
-      if (previous === undefined) delete process.env[key];
-      else process.env[key] = previous;
-    });
-  }
+  t.after(
+    replaceEnvironment({
+      CODEX_SECURITY_PLUGIN_ROOT: dirname(directory),
+      CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: join(fixture.state, "absent.toml"),
+      CODEX_SECURITY_STATE_DIR: fixture.state,
+    }),
+  );
   const { savedScanCommand } = await importSource("src/workbench-client.ts", {
     define: { __dirname: JSON.stringify(directory) },
   });
   const { WorkbenchDeepScanStore } = await importSource(
     "src/deep-scan/store.ts",
   );
-  const store = new WorkbenchDeepScanStore(
-    fixture.runWorkbench,
-    savedScanCommand,
-  );
+  const store = new WorkbenchDeepScanStore(savedScanCommand);
   const threadId = "owner";
   const { run } = await fixture.beginAndClaim(store, { threadId });
   const { scanId } = run;
@@ -46,16 +39,16 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
     savedScanCommand("get-scan", { scanId, checkTarget: false }),
     /Invalid get-scan request/,
   );
-  const compare = async () => {
-    const state = await savedScanCommand("get-deep-scan", owner);
-    assert.deepEqual(state, await fixture.command("get-deep-scan", owner));
-    return state.deepScan;
-  };
+  const read = async () =>
+    (await savedScanCommand("get-deep-scan", owner)).deepScan;
   await store.startDiscovery(scanId);
-  assert.equal((await compare()).discoveryStarted, true);
+  assert.equal((await read()).discoveryStarted, true);
   await assert.rejects(store.get(scanId, "other"), /owning Codex thread/);
-  if (process.platform !== "win32") {
-    const worker = await createWorkerFixture(run, "first", "discovery");
+  const worker =
+    process.platform === "win32"
+      ? undefined
+      : await createWorkerFixture(run, "first", "discovery");
+  if (worker) {
     const link = join(worker.artifactDir, "link");
     await symlink(worker.promptPath, link);
     await assert.rejects(
@@ -77,11 +70,23 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
       status: "running",
       threadId: "first",
     });
+    const measured = db.prepare(
+      "SELECT instruction_digest FROM deep_scan_workers WHERE id=?",
+    );
+    assert.match(
+      String(measured.get(worker.id)!.instruction_digest),
+      /^sha256:[a-f0-9]{64}$/,
+    );
+    const previous = "sha256:" + "a".repeat(64);
+    db.prepare(
+      "UPDATE deep_scan_workers SET instruction_digest=? WHERE id=?",
+    ).run(previous, worker.id);
     const retry = await store.updateWorker({
       ...worker,
       status: "running",
       attempt: 2,
     });
+    assert.equal(measured.get(worker.id)!.instruction_digest, previous);
     assert.equal(retry.threadId, undefined);
     assert.equal(retry.resultManifestPath, undefined);
     const done = {
@@ -91,7 +96,7 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
       attempt: 2,
     };
     await store.updateWorker(done);
-    const before = await compare();
+    const before = await read();
     await store.updateWorker(done);
     await assert.rejects(
       store.updateWorker({ ...done, attempt: 3 }),
@@ -112,7 +117,7 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
       }),
       /not an unmerged completed scan/,
     );
-    assert.deepEqual(await compare(), before);
+    assert.deepEqual(await read(), before);
     const [checkpoint, replay] = await Promise.all([
       store.recordIteration(iteration),
       fixture.command("record-deep-scan-iteration", {
@@ -125,7 +130,7 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
         coordinatorGeneration: store.coordinatorGeneration(scanId),
       }),
     ]);
-    assert.deepEqual(await compare(), replay.deepScan);
+    assert.deepEqual(await read(), replay.deepScan);
     assert.deepEqual(await store.recordIteration(iteration), checkpoint);
     assert.equal(
       db
@@ -146,8 +151,8 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
       error: "\u001cprovider\0error\u0085",
     };
     await store.updateWorker(refusal);
-    await store.updateWorker(refusal);
-    assert.equal((await compare()).consecutiveErrors, 1);
+    assert.equal((await store.updateWorker(refusal)).error, "provider\0error");
+    assert.equal((await read()).consecutiveErrors, 1);
     const setup = { ...worker, kind: "setup", id: randomUUID() };
     await store.updateWorker({ ...setup, status: "running" });
     await store.updateWorker({
@@ -156,7 +161,7 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
       terminalFailure: true,
       error: "failure",
     });
-    assert.equal((await compare()).error, "failure");
+    assert.equal((await read()).error, "failure");
     db.exec(
       "UPDATE deep_scan_runs SET coordinator_generation = coordinator_generation + 1",
     );
@@ -176,6 +181,12 @@ test("bundled Deep Scan transactions replay, fence, and roll back against existi
   await savedScanCommand("acknowledge-deep-scan-result", { scanId });
   assert.equal(pending(), null);
   db.exec("UPDATE scans SET scan_dir = scan_dir || '.previous-archive'");
-  const archived = await savedScanCommand("get-deep-scan", owner);
-  assert.deepEqual(archived, await fixture.command("get-deep-scan", owner));
+  const archived = await store.get(scanId, threadId);
+  assert.equal(archived.scanDir, run.scanDir + ".previous-archive");
+  if (worker) {
+    const result = relative(run.scanDir, worker.resultPath);
+    assert.partialDeepStrictEqual(archived.workers, [
+      { id: worker.id, resultManifestPath: join(archived.scanDir, result) },
+    ]);
+  }
 });

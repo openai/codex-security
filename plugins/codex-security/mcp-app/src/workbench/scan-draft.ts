@@ -26,7 +26,7 @@ import {
   prepareScanFinalization,
   publishScanModel,
 } from "../scan-finalization";
-import { manifestIsSealed, trackingReviewState } from "../sealed-contract";
+import { manifestIsSealed, draftReviewState } from "../sealed-contract";
 import {
   openArtifactRoot,
   openScanReadRoot,
@@ -44,6 +44,7 @@ import { withScanCompletionLock } from "./completion-lock";
 import { withWorkbenchDatabase, workbenchDatabasePath } from "./database";
 import { requireGeneration } from "./deep-coordinator";
 import { timestamp } from "./deep-workers";
+import { requireDependencyChainReview } from "./dependency-chain-review";
 import { trustedRoot } from "./finding-artifacts";
 import { latestResult } from "./reducer-selection";
 import {
@@ -53,6 +54,7 @@ import {
   scanOwner,
 } from "./scan-owner";
 import { phaseSchema } from "./progress-phases";
+import { recordFileReviews } from "./standard-file-review";
 import { resumeCliScan } from "./scan-resume";
 import { transaction } from "./transaction";
 
@@ -195,7 +197,8 @@ async function matchingCheckpointCoverage(root: Root, scanId: string) {
   }
 
   const manifest = await saved(manifestName);
-  const scan = manifest.value.scan as ScanManifest["scan"];
+  const scan = manifest.value.scan;
+  if (!isRecord(scan)) throw new Error("Expected a saved scan object.");
   if (scan.preservedSources && Object.keys(scan.preservedSources).length)
     return;
   const results = await saved("findings.json");
@@ -207,7 +210,7 @@ async function matchingCheckpointCoverage(root: Root, scanId: string) {
   const separate = legacy ? await saved("coverage.json") : undefined;
   const review =
     separate?.value ??
-    trackingReviewState({
+    draftReviewState({
       ...scan,
       scope: scan.scope ?? { includePaths: [], excludePaths: [] },
     });
@@ -238,7 +241,7 @@ async function matchingCheckpointCoverage(root: Root, scanId: string) {
     if (BigInt(observed) > published) return;
   }
 
-  let selected: Document | undefined;
+  let selected: (Document & { reviewState: Document }) | undefined;
   for (const name of names) {
     const { value, modified } = await saved("checkpoints/" + name);
     if (!("reviewState" in value)) {
@@ -252,17 +255,18 @@ async function matchingCheckpointCoverage(root: Root, scanId: string) {
     )
       throw new Error("Invalid saved scan checkpoint.");
     if (modified > published) return;
-    if (name === head?.checkpoint) selected = value;
+    if (name === head?.checkpoint)
+      selected = { ...value, reviewState: value.reviewState };
   }
   if (!selected) return review;
   // Inline reviews omit recovery metadata such as the inventory strategy.
   // Compare the projected reviews but carry the full checkpoint into the append.
-  const original = selected.reviewState as CoverageDocument;
+  const original = selected.reviewState;
   selected.reviewState = checkpointReviewState(original);
   const current: Document = {
     scanId,
     findings,
-    reviewState: checkpointReviewState(review as CoverageDocument),
+    reviewState: checkpointReviewState(review),
   };
   for (const key of ["scope", "complete", "threatModel"])
     if (key in scan) current[key] = scan[key];
@@ -363,11 +367,12 @@ async function writeDraft(
     if (!original) return { scanId: id, status: "checkpoint_conflict" };
     coverage = { ...original, ...coverage };
   }
+  const now = timestamp();
   const bound = bindScanDraft(
     manifest,
     findings,
     coverage,
-    workbenchCompletionBinding(scan, timestamp()),
+    workbenchCompletionBinding(scan, now),
   );
   const projected = encode(bound);
   const projectedName = checkpointName(projected);
@@ -381,6 +386,8 @@ async function writeDraft(
       throw new Error("Staged scan checkpoint belongs to another scan.");
   }
   const { complete } = manifest.scan;
+  if (scan.include_dependencies && complete !== false)
+    requireDependencyChainReview(coverage);
   const { checkpointOnly, acknowledge } = deep
     ? deepPublication(
         db,
@@ -421,6 +428,15 @@ async function writeDraft(
     throw new Error(
       "scan_draft_conflict: canonical scan results changed; reconcile the saved checkpoint again.",
     );
+  // File declarations belong to this submission only. Never replay them
+  // from a saved checkpoint, even if the receipt transaction fails.
+  const review =
+    scan.mode === "standard" ? asRecord(input?.reviewState) : undefined;
+  const reviewedFiles = review?.reviewedFiles;
+  if (review && reviewedFiles !== undefined) {
+    delete review.reviewedFiles;
+    bytes = encode(input);
+  }
   if (deep && input)
     bytes = await admitDeepInput(root, id, input, projectedName);
   const existing = await read(root, "checkpoints/" + projectedName);
@@ -451,6 +467,17 @@ async function writeDraft(
       "UPDATE deep_scan_runs SET manifest_path=? WHERE scan_id=? AND status='running'",
     ).run(join(dir, manifestName), id);
   const warnings: string[] = [];
+  let recorded = false;
+  if (reviewedFiles !== undefined) {
+    try {
+      recorded = await recordFileReviews(db, scan, reviewedFiles, now);
+    } catch (error) {
+      warnings.push(
+        "Skipped this batch of file review receipts: " +
+          (error instanceof Error ? error.message : String(error)),
+      );
+    }
+  }
   publishScanModel(root, manifest, warnings);
   const diagnostic = warnings.length ? { warnings } : {};
   if (acceptance) {
@@ -473,7 +500,8 @@ async function writeDraft(
     !!manifest.scan.threatModel &&
     !findings.findings.length &&
     !coverage.surfaces?.length &&
-    !coverage.deferred?.length;
+    !coverage.deferred?.length &&
+    !recorded;
   if (!modelOnly && (!deep || complete !== false))
     recordCheckpointUpdates(db, scan, bound);
   if (scan.mode === "standard" && !modelOnly)

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { z } from "zod";
 import type { Tool } from "../../investigation-session.js";
 import { nonempty, text as label } from "../../schemas.js";
@@ -6,6 +6,8 @@ import type { JsonObject, JsonValue } from "../../../config.js";
 import {
   dependencySourceNoteQuerySchema,
   dependencySourceNoteSchema,
+  queryDependencySourceNotes,
+  recordSourceNote,
 } from "../../evidence.js";
 import { isRecord } from "../../../record.js";
 
@@ -13,12 +15,12 @@ const paths = z.array(nonempty);
 const gapSchema = z.strictObject({ id: label, description: label });
 const resolutionSchema = z.strictObject({ id: label, sourceRef: label });
 
-const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
+export const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
   z.strictObject({
     operation: z.literal("append_roster_page"),
     id: label,
     owner: label,
-    expectedRevision: z.number().int().positive().optional(),
+    expectedRevision: z.int().positive().optional(),
     paths,
     declaredComplete: z.boolean(),
     search: label,
@@ -40,10 +42,12 @@ const sourceWorkMutationSchema = z.discriminatedUnion("operation", [
   }),
 ]);
 
+type SourceWorkMutation = z.infer<typeof sourceWorkMutationSchema>;
+
 const pageSchema = z.strictObject({
-  limit: z.number().int().positive(),
+  limit: z.int().positive(),
   cursor: z
-    .strictObject({ revision: label, offset: z.number().int().positive() })
+    .strictObject({ revision: label, offset: z.int().positive() })
     .optional(),
 });
 
@@ -88,14 +92,12 @@ const graphActions = {
   },
 };
 
-function pageOf<T>(
-  values: readonly T[],
+function pageOf(
+  values: readonly JsonValue[],
   request: z.infer<typeof pageSchema> & { view: string },
   version: readonly unknown[],
 ) {
-  const revision = createHash("sha256")
-    .update(JSON.stringify(version))
-    .digest("hex");
+  const revision = hash("sha256", JSON.stringify(version));
   const offset = request.cursor?.offset ?? 0;
   if (
     request.cursor &&
@@ -114,20 +116,27 @@ function pageOf<T>(
   };
 }
 
+function rosterPage(
+  input: Extract<SourceWorkMutation, { operation: "append_roster_page" }>,
+  matchedPaths: number,
+) {
+  return {
+    search: input.search,
+    sourceRefs: input.sourceRefs,
+    matchedPaths,
+    declaredComplete: input.declaredComplete,
+    gaps: input.gaps,
+    resolutions: input.resolutions ?? [],
+  };
+}
+
 interface Roster {
   id: string;
   owner: string;
   paths: Set<string>;
   assignments: Map<string, string>;
   gaps: Map<string, string>;
-  pages: {
-    search: string;
-    sourceRefs: string[];
-    matchedPaths: number;
-    declaredComplete: boolean;
-    gaps: z.infer<typeof gapSchema>[];
-    resolutions: z.infer<typeof resolutionSchema>[];
-  }[];
+  pages: ReturnType<typeof rosterPage>[];
 }
 
 interface Partition {
@@ -194,9 +203,10 @@ function partitionSummary(partition: Partition) {
  * files. Reviewed call evidence and the coordinator's plan live elsewhere.
  */
 export function createDependencySourceWorkTools(
+  options: Parameters<typeof recordSourceNote>[0],
   journal?: (
-    apply: (args: unknown) => JsonObject,
-    input?: unknown,
+    apply: (args: SourceWorkMutation) => JsonObject,
+    input?: SourceWorkMutation,
   ) => JsonObject | undefined,
 ) {
   const rosters = new Map<string, Roster>();
@@ -214,8 +224,7 @@ export function createDependencySourceWorkTools(
     return partition;
   }
 
-  function update(args: unknown): JsonObject {
-    const input = sourceWorkMutationSchema.parse(args);
+  function update(input: SourceWorkMutation): JsonObject {
     if (input.operation === "append_roster_page") {
       const old = rosters.get(input.id);
       if (
@@ -258,14 +267,7 @@ export function createDependencySourceWorkTools(
       };
       roster.gaps = gaps;
       for (const path of received) roster.paths.add(path);
-      roster.pages.push({
-        search: input.search,
-        sourceRefs: input.sourceRefs,
-        matchedPaths: received.length,
-        declaredComplete: input.declaredComplete,
-        gaps: input.gaps,
-        resolutions: input.resolutions ?? [],
-      });
+      roster.pages.push(rosterPage(input, received.length));
       rosters.set(input.id, roster);
       return rosterSummary(roster);
     }
@@ -367,33 +369,18 @@ export function createDependencySourceWorkTools(
         summary.assignedFileCount,
         partitionIds,
       ];
-      if (input.page.view === "pages") {
-        const page = pageOf(roster.pages, input.page, version);
-        page.items = page.items.map((entry) => ({
-          ...entry,
-          sourceRefs: [...entry.sourceRefs],
-          gaps: entry.gaps.map((gap) => ({ ...gap })),
-          resolutions: entry.resolutions.map((resolution) => ({
-            ...resolution,
-          })),
-        }));
-        return { ...summary, page };
-      }
       const entries = {
+        pages: () => roster.pages,
         paths: () => [...roster.paths].sort(),
         unassigned: () => unassignedPaths(roster),
         gaps: () =>
           [...roster.gaps].map(([id, description]) => ({ id, description })),
         partitionIds: () => partitionIds,
       };
-      return {
-        ...summary,
-        page: pageOf<JsonValue>(
-          entries[input.page.view](),
-          input.page,
-          version,
-        ),
-      };
+      const page = pageOf(entries[input.page.view](), input.page, version);
+      // Search pages contain nested evidence retained across queries.
+      if (input.page.view === "pages") page.items = structuredClone(page.items);
+      return { ...summary, page };
     }
     if ("partitionId" in input) {
       const partition = getPartition(input.partitionId);
@@ -431,16 +418,16 @@ export function createDependencySourceWorkTools(
 
   const sourceWork = {
     query,
-    update: (args: unknown) => (journal ? journal(update, args) : update(args)),
-  };
-  function withGraphTools(
-    tools: Tool[],
-    readOnly: boolean,
-    notes: {
-      query(input: unknown): unknown;
-      update(input: unknown): unknown;
+    update(args: unknown) {
+      const input = sourceWorkMutationSchema.parse(args);
+      return journal ? journal(update, input) : update(input);
     },
-  ): Tool[] {
+  };
+  const notes = {
+    query: (raw: unknown) => queryDependencySourceNotes(options.store, raw),
+    update: (raw: unknown) => recordSourceNote(options, raw),
+  };
+  function withGraphTools(tools: Tool[], readOnly: boolean): Tool[] {
     function graphTool(action: keyof typeof graphActions, base?: Tool): Tool {
       const { name, description, fields } = graphActions[action];
       const { properties } = z.toJSONSchema(z.strictObject(fields).partial());

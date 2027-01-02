@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { lstat, realpath } from 'node:fs/promises';
 import { resolve, relative, sep, isAbsolute } from 'node:path';
 import { runProcess, safeLogLines, type ProcessResult } from './process.ts';
@@ -40,6 +41,7 @@ export function validateEvent(event: EventContext) {
       throw new Error('Pull request context does not identify valid immutable revisions.');
     return {head: pr.head.sha, base: pr.base.sha, number};
   }
+  return undefined;
 }
 export function gitEnvironment(): NodeJS.ProcessEnv {
   return {
@@ -69,7 +71,7 @@ async function commit(repository: string, value: string): Promise<string> {
   if (!SHA.test(sha)) throw new Error('Git revision did not resolve to a commit ID.');
   return sha;
 }
-export async function containedPath(repository: string, input: string): Promise<string> {
+async function containedPath(repository: string, input: string): Promise<string> {
   const path = resolve(repository, input);
   const rel = relative(repository, path);
   if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) throw new Error('A requested path escapes the repository.');
@@ -85,7 +87,9 @@ export async function containedPath(repository: string, input: string): Promise<
 }
 
 export function originMatches(url: string, repository: string, serverUrl: string): boolean {
-  // Parse without printing potentially embedded tokens.
+  // GitHub checkout names are ASCII. Escapes, queries and fragments can
+  // change Git's request even when URL resolves to the expected pathname.
+  if (/[^A-Za-z0-9_./:@-]/u.test(url)) return false;
   try {
     const host = new URL(serverUrl).hostname;
     const sshUser = host === 'github.com' ? 'git' : host.slice(0, -'.ghe.com'.length);
@@ -93,8 +97,14 @@ export function originMatches(url: string, repository: string, serverUrl: string
     if (!remote) return false;
     const parsed = remote.url;
     const ssh = parsed.protocol === 'ssh:';
+    if (!remote.scpStyle) {
+      // Git dispatches helpers by literal scheme and sends SSH paths verbatim.
+      const prefix = ssh ? `ssh://${sshUser}@` : 'https://';
+      if (!url.startsWith(prefix) || url.slice(url.indexOf('/', prefix.length)) !== parsed.pathname)
+        return false;
+    }
     const originHost = parsed.hostname.toLowerCase();
-    const matchesHost = originHost === host ||
+    const matchesHost = (originHost === host && (!parsed.port || (ssh && parsed.port === '22'))) ||
       (host === 'github.com' && ssh && originHost === 'ssh.github.com' && parsed.port === '443');
     return matchesHost && !parsed.password &&
       (ssh ? parsed.username === sshUser : parsed.protocol === 'https:' && !parsed.username) &&
@@ -102,17 +112,33 @@ export function originMatches(url: string, repository: string, serverUrl: string
   } catch { return false; }
 }
 
+async function checkoutOriginsMatch(repository: string, event: EventContext): Promise<boolean> {
+  // Git fetch uses the first URL, while config --get returns the last.
+  // Read NUL-delimited values so a newline inside one URL cannot split it in two.
+  const raw = await git(repository, ['config', '--no-includes', '--null', '--get-all', 'remote.origin.url']);
+  const configured = raw.slice(0, -1).split('\0');
+  const reset = configured.lastIndexOf('');
+  const active = configured.slice(reset + 1);
+  if (!active.length || !active.every(url => originMatches(url, event.repository, event.serverUrl))) return false;
+
+  // Older Git versions retain URLs before an empty entry.
+  return reset < 0 || await git(repository, ['remote', 'get-url', '--all', 'origin']) === active.join('\n') + '\n';
+}
+
 export async function resolveTarget(inputs: Inputs, event: EventContext): Promise<Target> {
   const pr = validateEvent(event);
-  const repository = await realpath(resolve(inputs.repository));
-  if ((await git(repository, ['rev-parse', '--show-toplevel'])).trim() !== repository)
+  const path = await realpath(inputs.repository, {encoding: 'buffer'});
+  if (!isUtf8(path)) throw new Error('The resolved repository path must be UTF-8.');
+  const repository = path.toString();
+  // Git reports an empty prefix at the root. Avoid decoding its raw worktree path.
+  if (await git(repository, ['rev-parse', '--is-inside-work-tree', '--show-prefix']) !== 'true\n\n')
     throw new Error('repository must point to the checkout root. Use paths for folders within it.');
   const configKeys = (await git(repository, ['config', '--show-scope', '--no-includes', '--name-only', '--list']))
     .toLowerCase().split('\n').filter(key => /^(?:local|worktree)\t/.test(key)).map(key => key.slice(key.indexOf('\t') + 1));
   if (configKeys.some(key => /^credential\.|^http\..*extraheader$|^include\.path$|^includeif\..*\.path$|^core\.sshcommand$|^url\..*\.insteadof$/.test(key)))
     throw new Error('The checkout retains Git authentication or external configuration. Use actions/checkout with persist-credentials: false and a dedicated clean job. Credential values have not been printed.');
-  const origin = (await git(repository, ['config', '--no-includes', '--get', 'remote.origin.url'])).trim();
-  if (!originMatches(origin, event.repository, event.serverUrl)) throw new Error('The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.');
+  if (!await checkoutOriginsMatch(repository, event))
+    throw new Error('The checkout origin does not match GITHUB_SERVER_URL and GITHUB_REPOSITORY. Cross-repository checkouts are not supported.');
   const scannedSha = await commit(repository, 'HEAD');
   if (pr && scannedSha !== pr.head) throw new Error('PR scans must check out github.event.pull_request.head.sha, not the merge commit.');
   if (!pr && scannedSha !== event.sha) throw new Error('Checkout HEAD must match GITHUB_SHA. Select the intended branch when dispatching; do not silently check out a different revision.');
@@ -124,12 +150,15 @@ export async function resolveTarget(inputs: Inputs, event: EventContext): Promis
   let emptyDiff = false;
   if (inputs.scope === 'diff') {
     if (inputs.diffBase) diffBase = await commit(repository, inputs.diffBase);
-    else if (pr) diffBase = (await git(repository, ['merge-base', pr.base, scannedSha])).trim();
-    else throw new Error('diff-base is required for diff scans outside pull_request events.');
-    if (!SHA.test(diffBase)) throw new Error('Could not resolve the diff base. Fetch full history.');
+    else if (pr) {
+      diffBase = (await git(repository, ['merge-base', '--all', pr.base, scannedSha])).trim();
+      if (!SHA.test(diffBase))
+        throw new Error('Git did not return a unique PR merge base. Update the PR branch from its target branch or set diff-base to the intended comparison commit.');
+    } else throw new Error('diff-base is required for diff scans outside pull_request events.');
     emptyDiff = (await gitResult(repository, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--quiet', diffBase, scannedSha, '--'], [0, 1])).exitCode === 0;
   }
   const analysisRef = pr ? `refs/pull/${pr.number}/head` : event.ref;
   const publishable = /^refs\/(heads|tags|pull)\//.test(analysisRef);
-  return { repository, scannedSha, analysisRef: publishable ? analysisRef : '', publishable, emptyDiff, diffBase };
+  return { repository, scannedSha, analysisRef: publishable ? analysisRef : '', publishable, emptyDiff,
+    ...(diffBase !== undefined && {diffBase}) };
 }

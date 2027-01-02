@@ -1,29 +1,18 @@
 import type { ContractHelpers } from "./contract-helpers.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { constants } from "node:fs";
-import { access, realpath, stat } from "node:fs/promises";
-import {
-  basename,
-  delimiter,
-  dirname,
-  extname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import { realpath } from "node:fs/promises";
+import { delimiter, resolve } from "node:path";
 
-/** These credentials are consumed by the host, never by child processes. */
-export function isHostCredential(name: string): boolean {
-  const key = name.toUpperCase();
-  return (
-    key === "CODEX_SECURITY_EMBEDDINGS_API_KEY" ||
-    key === "HACKERONE_API_USERNAME" ||
-    key === "HACKERONE_API_TOKEN" ||
-    key === "TENZAI_SERVICE_ACCOUNT_TOKEN"
-  );
-}
+import {
+  findExecutable,
+  searchEntries,
+  searchPath,
+  trustedDirectories,
+} from "./executable-path.ts";
+import { isWithin } from "./windows-path.ts";
+export { isWithin, relativeWithin } from "./windows-path.ts";
+import { isHostCredential } from "./multi-pass/environment.ts";
+export { isHostCredential };
 
 export interface TrustedExecutable {
   executable: string;
@@ -62,31 +51,100 @@ export async function trustedHostPathResolver(
   return protectedHostPathResolver(cwd, roots);
 }
 
-async function campaignPathHelper() {
-  const { inventoryToolPath: project } = await bundledToolHelpers();
-  if (typeof project !== "function")
-    throw new Error("The bundled plugin is missing campaign tool lookup.");
-  return project;
-}
-
 /** Include every selected source when a campaign launches tools from a new checkout. */
 export async function withProtectedExecutableRoots<T>(
-  roots: readonly string[],
+  roots: readonly (string | Buffer)[],
   run: () => Promise<T>,
 ): Promise<T> {
-  const canonical = await Promise.all(roots.map(canonicalRoot));
+  const { inventoryToolPath: project, decodePosixBytes } =
+    await bundledToolHelpers();
+  if (typeof project !== "function")
+    throw new Error("The bundled plugin is missing campaign tool lookup.");
+  const canonical = await Promise.all(
+    roots.map(async (root) => {
+      if (process.platform === "win32") return canonicalRoot(root.toString());
+      const bytes = await realpath(root, { encoding: "buffer" }).catch(() =>
+        Buffer.isBuffer(root)
+          ? Buffer.from(resolve(root.toString("latin1")), "latin1")
+          : Buffer.from(resolve(root)),
+      );
+      return decodePosixBytes(bytes);
+    }),
+  );
   const scope = {
     roots: [
       ...new Set([...(campaignScope.getStore()?.roots ?? []), ...canonical]),
     ],
     views: new Map<string, ToolPathView>(),
-    project: await campaignPathHelper(),
+    project,
   };
   try {
     return await campaignScope.run(scope, run);
   } finally {
     for (const view of scope.views.values()) view.cleanup();
   }
+}
+
+// The checked Standard patch grants arrive at thread/start. Keep one tool
+// view until the invocation finishes, including verification and publication.
+// A later finding may narrow its grants, but earlier writes persist.
+interface PatchTools {
+  roots?: readonly string[];
+  view?: ToolPathView;
+  git?: string | null;
+}
+
+const patchScope = new AsyncLocalStorage<PatchTools>();
+
+export async function withPatchToolPath<T>(run: () => Promise<T>): Promise<T> {
+  const scope: PatchTools = {};
+  try {
+    return await patchScope.run(scope, run);
+  } finally {
+    scope.view?.cleanup();
+  }
+}
+
+export async function bindPatchToolPath(
+  writable: readonly string[],
+  needsGit: boolean,
+) {
+  const scope = patchScope.getStore();
+  if (!scope) return;
+  if (scope.view) throw new Error("Patch tool path has already been bound.");
+  const { inventoryToolPath } = await bundledToolHelpers();
+  // /proc/self links can resolve differently in Git or its children.
+  const roots =
+    process.platform === "linux" ? [...writable, "/proc"] : writable;
+  const cwd = process.cwd();
+  const windows = process.platform === "win32";
+  const entries = searchEntries(searchPath(process.env));
+  const view = inventoryToolPath(
+    entries.join(delimiter) || (windows ? "" : "/dev/null"),
+    cwd,
+    roots,
+    "patch",
+  );
+  scope.roots = roots;
+  scope.view = view;
+
+  const safe: string[] = [];
+  for (const entry of view.path.split(delimiter)) {
+    // SDK launchers use string paths. Windows inherits whole directories
+    // instead of a projection that omits unsafe helper links.
+    if (
+      entry &&
+      entry.isWellFormed() &&
+      (!windows || (await view.safeHelpers(entry).catch(() => false)))
+    )
+      safe.push(entry);
+  }
+  view.path = safe.join(delimiter);
+  const git = needsGit
+    ? await resolveTrustedExecutable("git", process.env, roots)
+    : null;
+  scope.git = git?.executable ?? null;
+  return { git, safeHelpers: view.safeHelpers };
 }
 
 /** Bind an actual host launcher and its environment within this campaign. */
@@ -109,17 +167,6 @@ export function campaignExecutable(
       ).environment;
     return command;
   });
-}
-
-function searchPath(
-  environment: Readonly<NodeJS.ProcessEnv>,
-): string | undefined {
-  return (
-    environment["PATH"] ??
-    Object.entries(environment).find(
-      ([name, value]) => value !== undefined && name.toUpperCase() === "PATH",
-    )?.[1]
-  );
 }
 
 export async function resolveTrustedExecutable(
@@ -153,42 +200,21 @@ export async function inspectTrustedExecutable(
         (root) => !campaign.roots.some((base) => isWithin(base, root)),
       )
     : selectedRoots;
-  const roots = campaign ? [...campaign.roots, ...extra] : selectedRoots;
+  const patch = ["git", "gh", "glab"].includes(candidate)
+    ? patchScope.getStore()
+    : undefined;
+  const roots = [...(campaign?.roots ?? []), ...extra, ...(patch?.roots ?? [])];
   const isProtected = (path: string) =>
     roots.some((root) => isWithin(root, path));
   const path =
+    patch?.view?.path ??
     searchPath(environment) ??
     (campaign
       ? process.platform === "win32"
         ? searchPath(process.env)
         : "/usr/bin:/bin"
       : undefined);
-  const entries: string[] = [];
-  for (let entry of path?.split(delimiter) ?? []) {
-    if (
-      process.platform === "win32" &&
-      entry.startsWith('"') &&
-      entry.endsWith('"')
-    ) {
-      entry = entry.slice(1, -1);
-    }
-    if (entry.length === 0) continue;
-    const canonical = await realpath(entry).catch(() => null);
-    if (canonical === null || isProtected(canonical)) continue;
-    // A directory containing the separator can be on PATH through a safe alias.
-    // Keep that absolute spelling so joining the entries cannot split its name.
-    const directory = canonical.includes(delimiter)
-      ? isAbsolute(entry)
-        ? entry
-        : `${process.cwd()}${sep}${entry}`
-      : canonical;
-    if (
-      !directory.includes(delimiter) &&
-      !isProtected(directory) &&
-      !entries.includes(directory)
-    )
-      entries.push(directory);
-  }
+  const entries = await trustedDirectories(path, isProtected);
 
   let view: ToolPathView | undefined;
   if (campaign) {
@@ -204,103 +230,36 @@ export async function inspectTrustedExecutable(
     }
   }
 
-  const pathLike = candidate.includes("/") || candidate.includes("\\");
-  // execFile cannot launch batch files, but their symlink targets still affect PATH trust.
-  // CreateProcess appends .exe to an extensionless explicit path, so inspect the file that
-  // will actually run instead of rejecting an otherwise valid Windows configuration.
+  // The Windows MCP launcher and inventory also look up Node and ripgrep.
   const windows = process.platform === "win32";
-  const suffixes =
-    !windows || /\.(?:exe|com)$/iu.test(candidate)
-      ? [""]
-      : pathLike
-        ? [extname(candidate) === "" ? ".exe" : ""]
-        : [".exe", ".com", ".bat", ".cmd", ""];
-  const primary = suffixes.map((suffix) => candidate + suffix);
-  // The Windows MCP launcher and inventory look up Node and ripgrep on this PATH.
-  const names =
+  const selected = await findExecutable(
+    candidate,
+    entries,
+    isProtected,
+    (view ?? patch?.view)?.allows,
     campaign && windows && candidate === "git"
-      ? [...primary, "node.exe", "rg.exe", "rg.com"]
-      : primary;
-  const candidates = (pathLike ? [null] : entries).flatMap((entry) => {
-    // PATH lookup traverses links before "..". join() would collapse it first.
-    const directory = entry ?? "";
-    const prefix =
-      directory && !directory.endsWith(sep) ? directory + sep : directory;
-    return names.map((name) => ({
-      entry,
-      path: entry === null && windows ? resolve(name) : prefix + name,
-      runnable:
-        primary.includes(name) && (!windows || /\.(?:exe|com)$/iu.test(name)),
-    }));
-  });
-  const unsafeEntries = new Set<string>();
-  let executable: string | null = null;
-  for (const current of candidates) {
-    const crossesSource = view !== undefined && !view.allows(current.path);
-    if (!pathLike && crossesSource) {
-      if (current.entry !== null) unsafeEntries.add(current.entry);
-      continue;
-    }
-    const canonical = await realpath(current.path).catch(() => null);
-    if (canonical === null) continue;
-    if (
-      isProtected(canonical) ||
-      (pathLike && view && crossesSource && !view.allows(canonical))
-    ) {
-      if (current.entry !== null) unsafeEntries.add(current.entry);
-      continue;
-    }
-    if (process.platform === "win32" && /\.(?:bat|cmd)$/iu.test(canonical)) {
-      continue;
-    }
-    if (!current.runnable) continue;
-    try {
-      await access(
-        canonical,
-        process.platform === "win32" ? constants.F_OK : constants.X_OK,
-      );
-      if (!(await stat(canonical)).isFile()) continue;
-      // Keep explicit virtualenv launchers, but resolve repository-local aliases
-      // to the trusted target instead of invoking them from the repository.
-      const invocationPath = pathLike
-        ? join(await realpath(dirname(current.path)), basename(current.path))
-        : current.path;
-      executable ??=
-        pathLike &&
-        (crossesSource ||
-          isProtected(current.path) ||
-          isProtected(invocationPath))
-          ? canonical
-          : invocationPath;
-    } catch {
-      continue;
-    }
-  }
-
+      ? ["node.exe", "rg.exe", "rg.com"]
+      : [],
+  );
+  let { executable } = selected;
   const sanitizedEnvironment = { ...environment };
   for (const name of Object.keys(sanitizedEnvironment)) {
     if (name.toUpperCase() === "PATH" || isHostCredential(name))
       delete sanitizedEnvironment[name];
   }
-  const filteredPath =
-    (windows ? undefined : view?.path) ??
-    entries.filter((entry) => !unsafeEntries.has(entry)).join(delimiter);
+  const filteredPath = (windows ? undefined : view?.path) ?? selected.path;
   // An empty POSIX PATH searches the current directory.
   sanitizedEnvironment["PATH"] =
-    campaign && process.platform !== "win32" && !filteredPath
+    (campaign || patch?.view) && process.platform !== "win32" && !filteredPath
       ? "/dev/null"
       : filteredPath;
+  // Only the Git whose installation we checked may run after the turn.
+  if (
+    candidate === "git" &&
+    patch?.git !== undefined &&
+    patch.git !== executable
+  )
+    executable = null;
+  if (executable !== null) patch?.view?.verifyLinkedTools();
   return { executable, environment: sanitizedEnvironment };
-}
-
-/** @internal A different volume produces an absolute path. The root itself is "". */
-export function relativeWithin(root: string, candidate: string) {
-  const path = relative(root, candidate);
-  if (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path))
-    return path;
-}
-
-/** @internal */
-export function isWithin(root: string, candidate: string): boolean {
-  return relativeWithin(root, candidate) !== undefined;
 }

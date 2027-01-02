@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { parseJson } from "../helpers/json";
-import { truncateUtf8 } from "../helpers/source-preview";
+import { previewPath, previewText } from "./finding-text";
 import { iterateRows } from "./sqlite-rows";
 import {
   databaseDecoder,
@@ -23,7 +23,7 @@ const sources = (scans: string) => `
       feedback_time(COALESCE(t.updated_at, s.completed_at)) AS updated,
       feedback_time(s.completed_at) AS completed,
       ROW_NUMBER() OVER (
-        PARTITION BY o.finding_id
+        PARTITION BY o.finding_id, feedback_group(json_quote(o.id))
         ORDER BY feedback_time(COALESCE(t.updated_at, s.completed_at)) DESC,
           feedback_time(s.completed_at) DESC, s.id DESC, o.id DESC
       ) AS rank
@@ -90,6 +90,9 @@ export function reviewedFeedback(
     { deterministic: true },
     (value) => times.get(String(value)) ?? null,
   );
+  database.function("feedback_group", { deterministic: true }, (id) =>
+    root(JSON.parse(String(id)) as string),
+  );
   const falsePositives = [];
   const scans = indexedScans(scope);
   for (const row of iterateRows(database.prepare(sources(scans.sql)), [
@@ -117,11 +120,10 @@ export function reviewedFeedback(
     falsePositives.push({
       ...source,
       identity: { anchor, ...(instance === null ? {} : { instance }) },
-      title: truncateUtf8(title, 512),
-      summary: truncateUtf8(summary, 2000),
+      ...previewText({ title, summary }),
       locations: [
         {
-          path: truncateUtf8(path, 2048),
+          path: previewPath(path),
           startLine,
           endLine,
           ...(role === null ? {} : { role }),

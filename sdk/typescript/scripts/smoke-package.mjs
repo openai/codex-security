@@ -1,6 +1,8 @@
 import {
   withInstalledConsumer,
+  compileConsumer,
   verifyInstalledCli,
+  verifyScopedCli,
   runSmokeCommand as run,
   installedMcpServer,
   assertScriptLauncher,
@@ -188,7 +190,7 @@ async function smokeNestedDeepScanWorker(installedRoot, consumer, sdk) {
   const controller = new AbortController();
   const timeout = setTimeout(
     () => controller.abort(new Error("The nested Codex worker did not start.")),
-    15_000,
+    PACKAGE_SMOKE_TIMEOUT_MS,
   );
   let started = false;
   try {
@@ -267,29 +269,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     "Installed npm package does not match the complete bundled-plugin contract.",
   );
 
-  await cp(
-    join(packageRoot, "scripts", "fixtures", "package-consumer.ts"),
-    join(consumer, "consumer.ts"),
-  );
-  run(
-    process.execPath,
-    [
-      join(consumer, "node_modules", "typescript", "bin", "tsc"),
-      "--strict",
-      "--noEmitOnError",
-      "--target",
-      "ES2022",
-      "--lib",
-      "ESNext",
-      "--module",
-      "NodeNext",
-      "--types",
-      "node",
-      "consumer.ts",
-    ],
-    { cwd: consumer },
-  );
-
+  await compileConsumer(consumer, packageManifest.name);
   const { sdk, server } = await import(
     pathToFileURL(join(consumer, "consumer.js")).href
   );
@@ -407,20 +387,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
     assert.match(help, /\bpolicy\b/u);
   }
 
-  const scopedVersion = run(
-    npm.command,
-    [
-      ...npm.args,
-      "exec",
-      "--offline",
-      "--no",
-      "--",
-      packageManifest.name,
-      "--version",
-    ],
-    { cwd: consumer, capture: true },
-  );
-  assert.equal(scopedVersion.trim(), packageManifest.version);
+  verifyScopedCli(consumer, npm, packageManifest.name, packageManifest.version);
 
   const preload = join(consumer, "unavailable-cwd.mjs");
   await writeFile(
@@ -484,7 +451,7 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   for (const action of [["--demo"], ["--plan", "plan.json"]]) {
     const denied = spawnSync(
       process.execPath,
-      [installedEntry, "optimize-container", "--experimental", ...action],
+      [installedEntry, "optimize-container", ...action],
       {
         cwd: subdir,
         env: { ...launchEnvironment, PATH: checkout },
@@ -505,11 +472,23 @@ await withInstalledConsumer(installArgs, async (consumer, npm) => {
   assert.deepEqual(patch.mode.enum, ["standard", "multi-pass"]);
   assert.equal(patch.candidates.default, undefined);
   assert.equal(patch.allowNoPatch.default, false);
+  assert.equal(
+    runLauncher(["patch", "run", "skill"]).trim(),
+    (
+      await readFile(
+        join(packageRoot, "docs/hosted-multi-pass-patch/SKILL.md"),
+        "utf8",
+      )
+    ).trim(),
+  );
   const { flow } = await import(
     pathToFileURL(join(installedRoot, "dist/multi-pass/prompts.js")).href
   );
   assert.equal(patch.maxRounds.default, flow.maxRounds);
-  const promptSource = join(packageRoot, "multi-pass/prompt");
+  const promptSource = join(
+    packageRoot,
+    "../../plugins/codex-security/multi-pass/prompt",
+  );
   for (const [role, file] of Object.entries({
     solver: "solver/latest",
     completeness: "reviewer/completeness_latest",

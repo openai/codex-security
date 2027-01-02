@@ -15,10 +15,10 @@ import {
   runController,
   type MultiPassProgress,
 } from "../src/multi-pass/controller.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { flow } from "../src/multi-pass/prompts.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const fixtures = createApiTestFixtures("patch controller ");
-afterEach(fixtures.cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "patch controller ");
 
 function proposal(patch: string): Candidate {
   return {
@@ -43,16 +43,19 @@ function scoreAll(attempts: Attempt[], score: number): Decision {
 async function fixture(
   candidates?: number,
   maxRounds = 3,
-  allowNoPatch = false,
+  policy: Pick<
+    Parameters<typeof runController>[0],
+    "routes" | "reviewers" | "allowNoPatch"
+  > = {},
 ) {
-  const checkpoint = await fixtures.temporaryDirectory();
+  const checkpoint = await temporaryDirectory();
   const path = join(checkpoint, "state.json");
   const events: MultiPassProgress[] = [];
   const input = {
+    ...policy,
     onProgress: (event: MultiPassProgress) => events.push(event),
     checkpoint,
     candidates,
-    allowNoPatch,
     maxRounds,
     fingerprint: "run",
     signal: new AbortController().signal,
@@ -93,7 +96,7 @@ const existingFix = {
 test.each([6, 9])(
   "a mixed round scores only the real patch (%i/10) and preserves the dissenting report",
   async (score) => {
-    const f = await fixture(2, 1, true);
+    const f = await fixture(2, 1, { allowNoPatch: true });
     f.backend.solve = async () =>
       ++f.calls.solves === 1
         ? { already_fixed: existingFix }
@@ -112,14 +115,11 @@ test.each([6, 9])(
       return { ...scoreAll(attempts, score), nothing_to_patch: false };
     };
     const result = await f.run();
-    expect(result).toMatchObject(
-      score === 6
-        ? { status: "failed" }
-        : {
-            status: "accepted",
-            candidate: { output: { patch: "fix second path" } },
-          },
-    );
+    expect(result).toMatchObject({
+      status: "accepted",
+      rating: { score },
+      candidate: { output: { patch: "fix second path" } },
+    });
     expect(await f.run()).toEqual(result);
     expect(f.calls).toEqual({ solves: 2, reviews: 3, judges: 1 });
     const round = (await f.read()).rounds[0]!;
@@ -136,7 +136,7 @@ test.each([6, 9])(
 );
 
 test("a refinement cannot count the previous candidate as an existing fix", async () => {
-  const f = await fixture(1, 3, true);
+  const f = await fixture(1, 3, { allowNoPatch: true });
   f.backend.rank = async (attempts) => scoreAll(attempts, 8);
   f.backend.solve = async (_history, previous) =>
     previous ? { already_fixed: existingFix } : proposal("new limit");
@@ -145,9 +145,9 @@ test("a refinement cannot count the previous candidate as an existing fix", asyn
 });
 
 test("an existing fix needs an explicit parallel run and opt-in", async () => {
-  await expect((await fixture(undefined, 1, true)).run()).rejects.toThrow(
-    /parallel first round/,
-  );
+  await expect(
+    (await fixture(undefined, 1, { allowNoPatch: true })).run(),
+  ).rejects.toThrow(/parallel first round/);
   for (const n of [undefined, 1, 2]) {
     const f = await fixture(n);
     f.backend.solve = async () => ({ already_fixed: existingFix });
@@ -197,7 +197,7 @@ test("no-patch judgments require reports and a verdict on exactly the submitted 
 });
 
 test("the judge can decline unanimous reports and restart without allowing another abstention", async () => {
-  const f = await fixture(2, 2, true);
+  const f = await fixture(2, 2, { allowNoPatch: true });
   f.backend.solve = async (history, previous, _signal, round, allowNoPatch) => {
     expect(previous).toBeUndefined();
     expect(allowNoPatch).toBe(round === 1);
@@ -236,7 +236,7 @@ test("the judge can decline unanimous reports and restart without allowing anoth
 });
 
 test("the judge may confirm dissenting evidence only if no submitted patch qualifies", async () => {
-  const f = await fixture(2, 3, true);
+  const f = await fixture(2, 3, { allowNoPatch: true });
   f.backend.solve = async () =>
     ++f.calls.solves === 1
       ? { already_fixed: existingFix }
@@ -255,7 +255,7 @@ test("the judge may confirm dissenting evidence only if no submitted patch quali
 });
 
 test("a resumed already_fixed round requires complete evidence and independent judgment", async () => {
-  const f = await fixture(2, 3, true);
+  const f = await fixture(2, 3, { allowNoPatch: true });
   f.backend.rank = async (attempts) => {
     f.calls.judges++;
     return { ...scoreAll(attempts, 0), nothing_to_patch: true };
@@ -324,7 +324,8 @@ test("parallel proposals break hash collisions and ties deterministically, inclu
   f.backend.rank = async (attempts) => {
     f.calls.judges++;
     for (const { candidate, reviews } of attempts)
-      expect(reviews.behavior.assessment_md).toContain(candidate.output.patch);
+      for (const [role, review] of Object.entries(reviews))
+        expect(review.assessment_md).toBe(role + ": " + candidate.output.patch);
     const decision = scoreAll(attempts, 9);
     if (f.calls.judges === 1) decision.selected_patch_id = "20e5";
     return decision;
@@ -333,42 +334,127 @@ test("parallel proposals break hash collisions and ties deterministically, inclu
   const partial = await f.read();
   expect(partial.status).toBe("running");
   expect(partial.accepted_patch_id).toBeNull();
-  expect(
-    partial.rounds[0]?.attempts?.map((a) => a.candidate?.patch_id).sort(),
-  ).toEqual(["20e4", "20e5"]);
+  expect(partial.rounds[0]?.attempts.map((a) => a.candidate?.patch_id)).toEqual(
+    ["20e5", "20e4"],
+  );
   const result = await f.run();
   expect(result).toMatchObject({
     status: "accepted",
     rounds: 1,
-    candidate: { patch_id: "20e4" },
+    candidate: { patch_id: "20e4", output: { patch: "fixture patch 418" } },
   });
   expect(await f.run()).toEqual(result);
   expect(f.calls).toEqual({ solves: 2, reviews: 6, judges: 2 });
 });
 
-test("only a selected parallel repair carries forward and earlier winners survive weaker refinements", async () => {
-  const f = await fixture(2);
+test("selection includes rejected patches and breaks ties by round then ID", async () => {
+  const f = await fixture(3, 2);
   const solve = f.backend.solve;
-  f.backend.solve = async (history, previous, signal, round) => {
+  f.backend.solve = (history, previous, ...args) => {
+    expect(previous).toBeUndefined();
+    return solve(history, previous, ...args);
+  };
+  f.backend.rank = async (attempts) => {
+    const decision = scoreAll(attempts, 6);
+    if (attempts.length > 1)
+      decision.ratings[attempts[0]!.candidate.patch_id]!.score = 5;
+    return decision;
+  };
+  const result = await f.run();
+  const [first] = (await f.read()).rounds;
+  const ids = first!.attempts
+    .slice(1)
+    .map((a) => a.candidate!.patch_id)
+    .sort();
+  expect(result).toMatchObject({
+    status: "accepted",
+    rounds: 2,
+    accepted_round: 1,
+    candidate: { patch_id: ids[0] },
+  });
+});
+
+test("concurrent runs keep distinct rejection routes for progress and replay", async () => {
+  const stop = await fixture(1, 3, {
+    routes: { ...flow.graph.serial, on_rejected: "select" },
+  });
+  const refine = await fixture();
+  for (const f of [stop, refine])
+    f.backend.rank = async (attempts) => scoreAll(attempts, 6);
+  const results = await Promise.all([stop.run(), refine.run()]);
+  expect(results).toMatchObject([
+    { status: "accepted", rounds: 1, rating: { score: 6 } },
+    { status: "accepted", rounds: 3, rating: { score: 6 } },
+  ]);
+  expect(stop.events.at(-1)).toMatchObject({ stage: "scored", revise: false });
+  expect(refine.events.find((e) => e.stage === "scored")?.revise).toBe(true);
+  expect(await Promise.all([stop.run(), refine.run()])).toEqual(results);
+  expect([stop.calls.solves, refine.calls.solves]).toEqual([1, 3]);
+});
+
+test("reviewer order controls dispatch, progress and judge input regardless of completion order", async () => {
+  const reviewers = [...flow.reviewers].reverse();
+  const f = await fixture(1, 1, { reviewers });
+  const started: string[] = [];
+  const finished: string[] = [];
+  const barrier = Promise.withResolvers<void>();
+  f.backend.review = async (role) => {
+    started.push(role);
+    if (role === reviewers[0]) await barrier.promise;
+    if (role === reviewers.at(-1)) barrier.resolve();
+    finished.push(role);
+    return { assessment_md: role };
+  };
+  f.backend.rank = async (attempts) => {
+    expect(Object.keys(attempts[0]!.reviews)).toEqual(reviewers);
+    return scoreAll(attempts, 9);
+  };
+  const result = await f.run();
+  expect(await f.run()).toEqual(result);
+  expect(started).toEqual(reviewers);
+  expect(finished).not.toEqual(started);
+  expect(f.events.some((e) => e.resumed)).toBe(true);
+  for (const event of f.events)
+    expect(Object.keys(event.reviews)).toEqual(reviewers);
+});
+
+test("a rejected batch restarts and only its selected successor survives interruption and weaker refinement", async () => {
+  const f = await fixture(3, 3, { allowNoPatch: true });
+  f.backend.solve = async (history, previous, _signal, round) => {
+    if (round < 3) expect(previous).toBeUndefined();
     if (round === 2) {
-      expect(previous).toBeUndefined();
-      expect(history[0]?.attempts?.map((a) => a.rating?.score)).toEqual([6, 6]);
+      expect(
+        history[0]!.attempts!.map((attempt) => attempt.rating?.score),
+      ).toEqual([undefined, 6, 6]);
     }
-    if (round === 3)
+    if (round === 3) {
       expect(previous).toEqual(history[1]?.candidate ?? undefined);
-    return solve(history, previous, signal, round, false);
+      expect(previous?.output.patch).toBe("patch 4");
+    }
+    return ++f.calls.solves === 1
+      ? { already_fixed: existingFix }
+      : proposal("patch " + f.calls.solves);
   };
-  f.backend.rank = async (attempts, history, reassess) => {
+  f.backend.rank = async (attempts, _history, reassess, _signal, round) => {
     expect(reassess).toBe(false);
-    return scoreAll(attempts, history.length === 1 ? 7 : 6);
+    if (++f.calls.judges === 2) throw new Error("interrupt second judgment");
+    return {
+      ...scoreAll(attempts, round === 2 ? 7 : 6),
+      ...(round === 1 ? { nothing_to_patch: false } : {}),
+    };
   };
-  expect(await f.run()).toMatchObject({
+  await expect(f.run()).rejects.toThrow("interrupt second judgment");
+  const result = await f.run();
+  expect(result).toMatchObject({
     status: "accepted",
     rounds: 3,
     accepted_round: 2,
     rating: { score: 7 },
+    candidate: { output: { patch: "patch 4" } },
   });
-  expect(f.events.filter((event) => event.stage === "scored")).toMatchObject([
+  expect(
+    f.events.filter((e) => e.stage === "scored" && !e.resumed),
+  ).toMatchObject([
     {
       round: 1,
       score: 6,
@@ -379,8 +465,8 @@ test("only a selected parallel repair carries forward and earlier winners surviv
     { round: 2, score: 7, revise: true },
     { round: 3, score: 6, revise: false },
   ]);
-  expect(f.calls.solves).toBe(4);
-  expect(f.calls.reviews).toBe(12);
+  expect(await f.run()).toEqual(result);
+  expect(f.calls).toEqual({ solves: 5, reviews: 12, judges: 4 });
 });
 
 test("resumes a failed reassessment with the same evidence and discards a provisional winner", async () => {
@@ -392,7 +478,7 @@ test("resumes a failed reassessment with the same evidence and discards a provis
     expect(history).toHaveLength(3);
     expect(history.every((r) => r.reassessment === undefined)).toBeTrue();
     expect(history[2]?.reviews.behavior?.assessment_md).toContain("round 3");
-    const decision = scoreAll(attempts, 6);
+    const decision = scoreAll(attempts, round === 1 ? 5 : 6);
     if (judgments.length === 5) decision.verifiedCalls = 0;
     return decision;
   };
@@ -404,15 +490,20 @@ test("resumes a failed reassessment with the same evidence and discards a provis
     accepted_patch_id: expect.any(String),
   });
   const result = await f.run();
-  expect(result).toEqual({ status: "failed", rounds: 3 });
+  expect(result).toMatchObject({
+    status: "accepted",
+    rounds: 3,
+    accepted_round: 2,
+    rating: { score: 6 },
+  });
   expect(f.events.at(-1)).toMatchObject({
     round: 2,
     stage: "reassessed",
     score: 6,
   });
   expect(await f.read()).toMatchObject({
-    accepted_round: null,
-    accepted_patch_id: null,
+    accepted_round: 2,
+    accepted_patch_id: expect.any(String),
     error: null,
   });
   expect(await f.run()).toEqual(result);

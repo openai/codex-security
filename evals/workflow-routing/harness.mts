@@ -1,13 +1,15 @@
 import { hash } from "node:crypto";
 import { cp, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import type {
-  ThreadEvent,
-  ThreadOptions,
-} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import { codexSettings, threadSettings } from "../secret-discovery/harness.mts";
-import { deepScanPermissionProfileFallbackError } from "../secret-discovery/runtime.mts";
+import type { ThreadEvent } from "../../sdk/typescript/scripts/eval-sdk.mjs";
+import {
+  abortOnProfileFallback,
+  threadSettings,
+  type StreamedEvalClient,
+} from "../secret-discovery/harness.mts";
 import { cases, routingPrompt, type RoutingCase } from "./cases.mts";
+
+export { skillEvalSettings as routingSettings } from "../secret-discovery/harness.mts";
 
 const pluginRoot = join(import.meta.dirname, "../../plugins/codex-security");
 export interface Skill {
@@ -56,20 +58,6 @@ export async function prepareRoutingEval(root: string) {
     });
   }
   return { repo, runtime, skills };
-}
-
-export function routingSettings(
-  home: string,
-  codexPath: string,
-  environment = process.env,
-) {
-  // Repository skills are the only skill installation in this eval. Keep the
-  // caller's ~/.agents/skills out of discovery as well as their Codex config.
-  return codexSettings(home, codexPath, {
-    ...environment,
-    HOME: home,
-    ...(process.platform === "win32" ? { USERPROFILE: home } : {}),
-  });
 }
 
 function unnumbered(text: string) {
@@ -132,14 +120,7 @@ export function gradeRoutingTrace(
   };
 }
 
-export interface RoutingCodex {
-  startThread(options: ThreadOptions): {
-    runStreamed(
-      prompt: string,
-      options: { signal: AbortSignal },
-    ): Promise<{ events: AsyncIterable<ThreadEvent> }>;
-  };
-}
+export type RoutingCodex = StreamedEvalClient;
 
 export async function runRoutingCase(
   prepared: Awaited<ReturnType<typeof prepareRoutingEval>>,
@@ -160,17 +141,7 @@ export async function runRoutingCase(
     const stream = await thread.runStreamed(prompt, { signal: combined });
     for await (const event of stream.events) {
       events.push(event);
-      const warning =
-        event.type === "error"
-          ? event.message
-          : event.type === "item.completed" && event.item.type === "error"
-            ? event.item.message
-            : undefined;
-      const fallback = deepScanPermissionProfileFallbackError(warning);
-      if (fallback) {
-        error ??= fallback.message;
-        controller.abort(fallback);
-      }
+      error ??= abortOnProfileFallback(event, controller)?.message;
       // Drain after cancellation before the shared harness removes temp state.
     }
     combined.throwIfAborted();

@@ -1,6 +1,8 @@
+import * as z from "zod/v4";
+import type { CoverageDocument } from "../models";
 import { hash } from "node:crypto";
 import { posix, resolve } from "node:path";
-import { expectedCoverageMode } from "./completion-binding";
+import type { CompletionScan } from "./completion-binding";
 import type { SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { SealedContractError } from "../contract-values";
@@ -12,10 +14,15 @@ import {
   legacyModelPaths,
   loadSealedContract,
   readThreatModelExport,
-  trackingReviewState,
+  draftReviewState,
 } from "../sealed-contract";
 import { scanLocalRegularFile } from "./finding-artifacts";
-import { isPathList, registeredPathParts, scanContract } from "./scan-contract";
+import {
+  expectedCoverageMode,
+  isPathList,
+  registeredPathParts,
+  scanContract,
+} from "./scan-contract";
 
 type Row = Record<string, SQLOutputValue>;
 type ObjectValue = Record<string, unknown>;
@@ -39,7 +46,7 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
   if (
     target.targetId !== expected.target.targetId ||
     target.displayName !== expected.target.displayName ||
-    !expected.target.allowedKinds.includes(target.kind as string)
+    !expected.target.allowedKinds.some((kind) => kind === target.kind)
   )
     return false;
   if (scan.mode === "diff") {
@@ -95,7 +102,7 @@ export function manifestBound(scan: Row, saved: ObjectValue) {
 
 // A lost report can be reproduced from an intact seal without a new draft.
 // Comparison verifies the same inputs and linked files without rendering.
-export async function recoverableReport(scan: Row) {
+export async function recoverableReport(scan: CompletionScan) {
   try {
     const { contract } = await comparisonReader()(
       String(scan.scan_dir),
@@ -134,23 +141,27 @@ export function verifiedReviewUpdate(scan: Row, digest: string) {
   return saved;
 }
 
-function deferredFields(state: unknown, count: unknown) {
-  const deferred = isRecord(state) && state.deferred;
-  if (
-    Array.isArray(deferred) &&
-    deferred.every(
-      (entry) =>
-        isRecord(entry) &&
-        typeof entry.reason === "string" &&
-        (entry.paths === undefined || isPathList(entry.paths)),
-    )
-  )
-    return {
-      deferredReview: deferred.map(({ reason, paths = [] }) => ({
-        reason,
-        paths,
-      })),
-    };
+// A surface can remain open without a deferred task. In that case no
+// task paths bound the unfinished review to a particular part of the tree.
+export function unlinkedFollowUp(coverage: CoverageDocument) {
+  const pending = new Set(
+    coverage.surfaces
+      .filter((row) => row.disposition === "needs_follow_up")
+      .map((row) => row.id),
+  );
+  if (!pending.size) return false;
+  for (const task of coverage.deferred)
+    for (const id of task.surfaceIds ?? []) pending.delete(id);
+  return pending.size > 0;
+}
+
+const deferredReview = z.array(
+  z.object({ reason: z.string(), paths: z.array(z.string()).default([]) }),
+);
+
+export function deferredFields(state: unknown, count: unknown) {
+  const parsed = deferredReview.safeParse(isRecord(state) && state.deferred);
+  if (parsed.success) return { deferredReview: parsed.data };
   if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0)
     return { deferredCount: count };
   return {};
@@ -158,7 +169,7 @@ function deferredFields(state: unknown, count: unknown) {
 
 async function coverageFields(
   reader: Reader,
-  scan: Row,
+  scan: CompletionScan,
   saved: ObjectValue,
   includeDetails: boolean,
   digest: string,
@@ -197,9 +208,7 @@ async function coverageFields(
     coverage = file.value;
     if (includeDetails) deferred = deferredFields(file.value, undefined);
   } else {
-    coverage = trackingReviewState(
-      saved as Parameters<typeof trackingReviewState>[0],
-    );
+    coverage = draftReviewState(saved);
     if (includeDetails && scan.seal_manifest_digest)
       deferred = deferredFields(
         finalizedReview(scan) ?? saved.reviewState,
@@ -270,7 +279,7 @@ type ManifestFields = {
 };
 
 export async function manifestFields(
-  scan: Row,
+  scan: CompletionScan,
   includeDetails?: boolean,
 ): Promise<ManifestFields> {
   if (resolve(String(scan.scan_dir)) !== scan.scan_dir) return unavailable;

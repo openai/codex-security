@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { SHORT_CLI_NAME } from "../version.js";
 
 // src and dist share a package root. Always load the bundled skill, never
 // instructions from the target checkout.
@@ -11,7 +12,10 @@ export function investigationSkill(
     | "Verdicts"
     | "Review",
 ) {
-  return readSkill("validation-session", section);
+  return readSkill("validation-session", section).replaceAll(
+    "cs validate",
+    `${SHORT_CLI_NAME} validate`,
+  );
 }
 
 export function repositorySkill(

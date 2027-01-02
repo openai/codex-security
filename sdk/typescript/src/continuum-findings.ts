@@ -16,7 +16,7 @@ import type {
   ImportedPackage,
   Provider,
 } from "./external-import-models.js";
-import { isRecord } from "./record.js";
+import { isArray, isRecord } from "./record.js";
 import {
   linkedIssueIds,
   issueEvidenceDescriptor,
@@ -284,7 +284,7 @@ function findingPatchDestination(
   patches: readonly unknown[],
 ) {
   const links = linkedIssueIds(finding);
-  const destination = links[0];
+  const destination = text(links[0]) ?? undefined;
   if (!patches.length) return destination;
   if (!destination)
     throw new Error("Continuum patches require a finding linked to an issue.");
@@ -294,7 +294,7 @@ function findingPatchDestination(
     const arn = record(patch, "Continuum patch artifact")["issueArn"];
     if (arn !== expected && (arn !== undefined || links.length > 1))
       throw new Error(
-        "Cannot confirm the patch belongs to the destination issue. Recollect this finding with codex-security import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-root CHECKOUT before publishing.",
+        "Cannot confirm the patch belongs to the destination issue. Recollect this finding with import continuum ENVIRONMENT_ID --finding-id FINDING_ID --source-root CHECKOUT before publishing.",
       );
   }
   return destination;
@@ -457,7 +457,7 @@ function issueFindingEvidence(
 ) {
   const dependencyFields = (row: Record<string, unknown>) => ({
     cveId: text(row["cveId"]),
-    affectedPackages: Array.isArray(row["affectedPackages"])
+    affectedPackages: isArray(row["affectedPackages"])
       ? row["affectedPackages"]
       : [],
   });
@@ -821,7 +821,7 @@ export function normalizeContinuumFindings(
         ...new Set(strings(all.map((item) => item["cveId"]))),
       ];
       const packages = all.flatMap((item) =>
-        Array.isArray(item["affectedPackages"]) ? item["affectedPackages"] : [],
+        isArray(item["affectedPackages"]) ? item["affectedPackages"] : [],
       );
       const packageFinding = advisoryIds.length > 0 || packages.length > 0;
       const posture =

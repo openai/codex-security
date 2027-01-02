@@ -1,3 +1,4 @@
+import { wireJson } from "../src/record.js";
 import { expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { importGitHubCodeScanningAlerts } from "../src/github.js";
@@ -20,6 +21,33 @@ function alertWith(fields: Record<string, unknown>, ref?: string) {
   Object.assign(row.alert, fields);
   return row;
 }
+
+test.each(["local", "cloud"] as const)(
+  "GitHub update dates reject impossible days and retain valid siblings (%s)",
+  (target) => {
+    const invalid = "2026-02-29T23:30:00-02:00";
+    const leap = "2024-02-29T23:30:00.789-02:00";
+    const result = alerts(
+      [
+        alertWith({ updated_at: invalid }),
+        alertWith({ updated_at: leap }, "refs/heads/other"),
+        alertWith({ updated_at: null }, "refs/heads/undated"),
+      ],
+      target,
+    );
+    expect(result.excluded).toMatchObject([
+      { position: 1, reason: expect.stringContaining("updated_at") },
+    ]);
+    expect(
+      result.findings.map(({ evidence }) => evidence.source_updated_at),
+    ).toEqual([Date.UTC(2024, 2, 1, 1, 30) / 1000, null]);
+    const advisory = importedAdvisory();
+    Object.assign(advisory.advisory, { updated_at: invalid });
+    expect(advisories([advisory], target).excluded).toMatchObject([
+      { position: 1, reason: expect.stringContaining("updated_at") },
+    ]);
+  },
+);
 
 test("takes the ref and occurrence from the record's own export at its selection index", () => {
   const row = importedAlert();
@@ -90,7 +118,7 @@ test("an exported summary hides its repeated subgraph", () => {
 test.each(["cloud", "local"] as const)(
   "checks exported JSON numbers and isolates invalid siblings on %s",
   (target) => {
-    const raw = (JSON as JSON & { rawJSON(token: string): unknown }).rawJSON;
+    const raw = wireJson.rawJSON;
     const score = Object.assign(new Number(2 ** 53), {
       toJSON: (key: string) => (key === "score" ? "9007199254740992" : 7),
     });

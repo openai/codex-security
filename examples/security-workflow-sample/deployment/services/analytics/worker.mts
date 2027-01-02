@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 export function summarizeOrders(db: DatabaseSync, tenantId: string) {
   return db
     .prepare("SELECT COUNT(*) AS count FROM orders WHERE tenant_id = ?")
-    .get(tenantId)!.count;
+    .get(tenantId)!["count"];
 }
 export function legacyRegionExport(db: DatabaseSync, region: string) {
   return db.prepare(`SELECT * FROM orders WHERE region = '${region}'`).all();

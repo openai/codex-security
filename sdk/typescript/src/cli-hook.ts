@@ -1,3 +1,4 @@
+import { nodeErrorCode } from "./record.js";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
@@ -14,7 +15,11 @@ import {
   REPORTABLE_SEVERITIES,
   type FailureSeverity,
 } from "./scan-settings.js";
-import { UNSUPPORTED_GIT_ENVIRONMENT } from "./targets.js";
+import {
+  gitOutput,
+  verifyTrackedFiles,
+  UNSUPPORTED_GIT_ENVIRONMENT,
+} from "./targets.js";
 
 export async function installManagedHook(
   hook: string,
@@ -33,7 +38,7 @@ export async function installManagedHook(
   try {
     await writeFile(hook, contents, { flag: "wx", mode: 0o755 });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (nodeErrorCode(error) !== "EEXIST") throw error;
   }
 
   const refuse = () =>
@@ -109,4 +114,70 @@ export async function installManagedHook(
   } finally {
     await rm(staged, { force: true });
   }
+}
+
+// Working-tree inventories read files from disk. A scan of the checkout
+// cannot vouch for a different version staged at the same path.
+export async function checkStagedChanges(
+  repository: string,
+  index?: string,
+): Promise<void> {
+  const environment = index === undefined ? {} : { GIT_INDEX_FILE: index };
+  // Preserve the original path bytes, including unrelated non-UTF-8 names.
+  const rows = async (args: string[], overrides: NodeJS.ProcessEnv) =>
+    (
+      await gitOutput(repository, args, undefined, {
+        overrides,
+        encoding: "buffer",
+      })
+    )
+      .toString("latin1")
+      .split("\0");
+  const status = [
+    "--no-optional-locks",
+    "status",
+    "--porcelain=v1",
+    "--no-renames",
+    "--untracked-files=all",
+    "-z",
+  ];
+  const entries = new Set(await rows(status, environment));
+  const staged = new Set<string>();
+  for (const entry of entries) {
+    const path = entry.slice(3);
+    // Git reports a recreated staged deletion as separate deleted and untracked rows.
+    if (
+      /^[AMT][MDT] /u.test(entry) ||
+      (entry.startsWith("D  ") && entries.has(`?? ${path}`))
+    )
+      throw new Error(
+        `The working-tree scan cannot verify the staged version of ${Buffer.from(path, "latin1").toString()}. Stage or stash the remaining changes to this path before committing.`,
+      );
+    if (/^[AMT]/u.test(entry)) staged.add(path);
+  }
+  if (!staged.size) return;
+  if (index !== undefined) {
+    // A force-added ignored path in a temporary index can disappear from the scan.
+    const visible = new Set(
+      (await rows(status, {}))
+        .filter((row) => !row.startsWith("D"))
+        .map((row) => row.slice(3)),
+    );
+    for (const path of staged)
+      if (!visible.has(path))
+        throw new Error(
+          "The working-tree scan cannot verify the staged version of a path missing from the default inventory. Stage it in the default index before committing.",
+        );
+  }
+  // Git accepts ls-files records verbatim. Rebuild only the staged entries in
+  // a private index without skip-worktree, assume-unchanged or stale stat data.
+  const files = await rows(["ls-files", "--stage", "-z"], environment);
+  const selected = files.filter((entry) =>
+    staged.has(entry.slice(entry.indexOf("\t") + 1)),
+  );
+  await verifyTrackedFiles(
+    repository,
+    Buffer.from(selected.join("\0") + "\0", "latin1"),
+    "The working-tree scan cannot verify the staged version of a file. Stage or stash the remaining changes before committing.",
+  );
 }

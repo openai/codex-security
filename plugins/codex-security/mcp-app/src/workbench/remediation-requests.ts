@@ -6,6 +6,10 @@ import {
   remediationCheckoutSnapshot,
   requireMatchingPatchDigest,
 } from "./remediation-checkout";
+import {
+  remediationAction,
+  type remediationState,
+} from "./remediation-options";
 import { selectRow } from "./sqlite-rows";
 import { timestamp } from "./usage-values";
 
@@ -14,23 +18,24 @@ export const credential = z.strictObject({
   requestId: z.guid().toLowerCase(),
   actionToken: z.guid().toLowerCase(),
 });
-export const action = credential.extend({
+export const versionedCredential = credential.extend({
   expectedVersion: z.int().positive(),
-  action: z.enum(["apply", "verify"]),
 });
+export const action = versionedCredential.extend({ action: remediationAction });
 type Credential = z.infer<typeof credential>;
 export type Attempt = {
   request_id: string;
   occurrence_id: string;
   version: number | bigint;
-  state: string;
+  state:
+    z.output<typeof remediationState> | "idle" | "requested" | "superseded";
   base_revision: string;
   base_content_digest: string | null;
   applied_content_digest: string | null;
   patch_path: string | null;
   patch_digest: string | null;
   replay_paths_json: string | null;
-  pending_action: string | null;
+  pending_action: z.output<typeof remediationAction> | "generate" | null;
   pending_action_claimed_at: string | null;
   pending_action_delivered_at: string | null;
   pending_action_claim_token: string | null;
@@ -165,6 +170,24 @@ function generate(
     .run({ ...request, ...base, time });
 }
 
+// Only verification binds the edited checkout, including reviewed files
+// that the edit itself may have hidden from Git.
+export function attemptCheckout(
+  database: DatabaseSync,
+  scanId: string,
+  current: Attempt,
+  action: NonNullable<Attempt["pending_action"]>,
+) {
+  const verify = action === "verify";
+  return remediationCheckoutSnapshot(
+    database,
+    scanId,
+    current.base_revision,
+    verify ? current.applied_content_digest : current.base_content_digest,
+    verify ? current.replay_paths_json : null,
+  );
+}
+
 type Action = z.infer<typeof action>;
 
 // Compute the checkout proof before acquiring the writer lock. The caller
@@ -203,18 +226,7 @@ export async function prepareRequest(
     current.patch_path,
     current.patch_digest,
   );
-  const digest = verify
-    ? current.applied_content_digest
-    : current.base_content_digest;
-  if (
-    !(await remediationCheckoutSnapshot(
-      database,
-      scanId,
-      current.base_revision,
-      digest,
-      verify ? current.replay_paths_json : null,
-    ))
-  )
+  if (!(await attemptCheckout(database, scanId, current, request.action)))
     return;
   return (time: string) => {
     const { changes } = database

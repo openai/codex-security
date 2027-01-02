@@ -10,6 +10,7 @@ import { compareCodePoints } from "./helpers/json.js";
 import { sarifSourceHashes } from "./sarif-source.js";
 import { asRecord, isRecord } from "./record.js";
 import { evidenceRows, snippets } from "./finding-evidence.js";
+import { leadReviewWarning } from "./report-leads";
 import { findingSummary, sarifLeads } from "./lead-citations.js";
 
 const severityDefaults: Record<
@@ -192,6 +193,12 @@ function result(
   ruleIndex: number,
   primaryLocationLineHash?: string,
 ) {
+  // Imported rules describe individual results. The stored rule ID and
+  // fingerprints still identify the existing alert.
+  const sourceRuleId =
+    finding.provenance?.source === "json_import"
+      ? asRecord(finding.extensions?.["import"])?.["sourceRuleId"]
+      : undefined;
   return {
     ruleId: finding.ruleId,
     ruleIndex,
@@ -210,6 +217,7 @@ function result(
       severity: finding.severity.level,
       candidateId: explicitCandidateId(finding),
       leads: sarifLeads(finding),
+      sourceRuleId: typeof sourceRuleId === "string" ? sourceRuleId : undefined,
     },
   };
 }
@@ -258,9 +266,11 @@ export async function findingsSarif(
     : (scan.review?.deferredCount ?? savedDeferredCount);
   if (count) messages.push(`Deferred review items: ${count}`);
   const warnings = new Set(scan.warnings);
-  if (!executionSuccessful)
+  if (!executionSuccessful || scan.scope.runtimeStatus === "imported")
     for (const limitation of scan.scope.limitations ?? [])
       warnings.add(limitation);
+  const incomplete = leadReviewWarning(scan);
+  if (incomplete) warnings.add(incomplete);
   for (const message of messages) warnings.delete(message);
   for (const warning of warnings) messages.push(warning);
 

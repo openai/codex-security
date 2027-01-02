@@ -4,9 +4,11 @@ import { readFile, unlink, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { mergeSavedResults } from "./support/saved-results.ts";
+import { fixture } from "./scan-draft-recovery-fixture.ts";
 import { apiSurface } from "./scan-draft-fixture.ts";
 import {
   finding,
+  type FixtureFinding,
   recoveryPair,
   savedWorker,
 } from "./scan-identity-recovery-fixture.ts";
@@ -34,9 +36,7 @@ function mergeFor(
 
 for (const state of ["canceled", "checkpoint only", "incomplete", "complete"])
   test(`projected findings keep their registered worker and review authority (${state})`, async (t) => {
-    const {
-      recovered: { root, context },
-    } = await recoveryPair(t, "deep");
+    const { root, context } = await fixture(t, "deep");
     const dir = join(
       root,
       "artifacts/deep_discovery/workers/discovery-1/output",
@@ -82,9 +82,7 @@ for (const state of ["canceled", "checkpoint only", "incomplete", "complete"])
   });
 
 test("registered files exclude descendant reports before merging reductions and assigning review dispositions", async (t) => {
-  const {
-    recovered: { root, context },
-  } = await recoveryPair(t, "deep");
+  const { root, context } = await fixture(t, "deep");
   const dir = join(root, "artifacts/deep_discovery/workers/discovery-1/output");
   const retained = finding("Registered file", {
     locations: [{ path: "src", startLine: 1 }],
@@ -155,8 +153,7 @@ test("registered files exclude descendant reports before merging reductions and 
 
 for (const archived of [false, true]) {
   test(`a frozen reduction retains the latest numbered ${archived ? "archived" : "committed"} iteration`, async (t) => {
-    const { recovered } = await recoveryPair(t, "deep");
-    const { root, context } = recovered;
+    const { root, context } = await fixture(t, "deep");
     const workers: Record<string, unknown>[] = [];
     const checkpoint = (dir: string, data: string | Buffer) =>
       join(dir, "checkpoints", hash("sha256", data) + ".json");
@@ -251,6 +248,99 @@ for (const archived of [false, true]) {
   });
 }
 
+async function recoverReports(
+  root: string,
+  scanId: string | undefined,
+  results: Record<string, FixtureFinding[]>,
+): Promise<FixtureFinding[][]> {
+  const workers = [];
+  for (const [id, findings] of Object.entries(results)) {
+    const dir = join(root, "artifacts/deep_discovery", id, "output");
+    await writePrivateFile(
+      join(dir, "result.json"),
+      JSON.stringify({
+        scanId,
+        complete: true,
+        findings,
+        reviewState: { surfaces: [], explicitExclusions: [], deferred: [] },
+      }),
+    );
+    workers.push({
+      ...savedWorker(dir, id, "succeeded"),
+      kind: id === "dedup" ? "dedup" : "discovery",
+    });
+  }
+  const merge = mergeFor(root, scanId, workers);
+  const live = await merge();
+  const { scan } = live[0];
+  const replay = await merge({
+    frozenSourceDigests: scan.preservedSources,
+    checkpointHeads: scan.preservedCheckpointHeads,
+  });
+  return [live[1].findings, replay[1].findings];
+}
+
+for (const partial of [false, true]) {
+  test(`stopping keeps distinct reports at one location (partial parent: ${partial})`, async (t) => {
+    const { root, context, writeFindings } = await fixture(t, "deep");
+    const reports = ["name", "sort", "limit", "page"].map((argument) =>
+      finding("SQL injection in search handler", {
+        identity: { anchor: `search-${argument}` },
+        severity: { level: "critical" },
+        rootCause: { summary: `Unchecked ${argument} parameter.` },
+      }),
+    );
+    const reduced = reports.slice(0, 2).map((row, index) => {
+      const id = `one:${index}`;
+      return {
+        ...row,
+        provenance: {
+          ...row.provenance,
+          sourceFindingIds: [id],
+          sourceFindings: [{ id, finding: row }],
+        },
+      };
+    });
+    if (partial) await writeFindings([reduced[0]], { complete: false });
+    const versions = await recoverReports(root, context.scanId, {
+      one: reports.slice(0, 3),
+      two: reports.slice(3),
+      dedup: reduced,
+    });
+    for (const findings of versions)
+      assert.deepEqual(
+        findings.map((row) => row.identity),
+        reports.map((row) => row.identity),
+      );
+  });
+}
+
+for (const id of ["worker", "dedup"] as const) {
+  const field = id === "worker" ? "identity" : "rootCause";
+  test(`a partial parent cannot absorb a ${id} report with a different ${field}`, async (t) => {
+    const { root, context, writeFindings } = await fixture(t, "deep");
+    const make = (value: string) =>
+      finding(
+        "Same location",
+        id === "worker"
+          ? { identity: { anchor: value } }
+          : { rootCause: { summary: value } },
+      );
+    const first = make("first");
+    const next = make("next");
+    if (id === "worker") first.provenance.workerId = id;
+    await writeFindings([first], { complete: false });
+    const versions = await recoverReports(root, context.scanId, {
+      [id]: [next],
+    });
+    for (const findings of versions)
+      assert.deepEqual(
+        findings.map((row) => row[field]),
+        [first[field], next[field]],
+      );
+  });
+}
+
 test("a legacy reducer may strengthen an identified report without duplicating it", async (t) => {
   const { normal, recovered, recover } = await recoveryPair(t, "deep");
   const discovery = join(
@@ -304,7 +394,7 @@ test("only newer parent rejections for the same worker attempt close pending wor
       [400, 1],
       [400, true],
     ] as const) {
-      const { root, context } = (await recoveryPair(t, "deep")).recovered;
+      const { root, context } = await fixture(t, "deep");
       const scanId = context.scanId;
       const dir = join(root, "workers/one");
       const worker = savedWorker(dir, "one", "succeeded");

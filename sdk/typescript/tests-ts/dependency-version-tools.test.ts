@@ -44,3 +44,15 @@ test("range and ordering queries distinguish an unsupported comparison from excl
     order: null,
   });
 });
+
+test("a version query needs exactly one package or sink selector", () => {
+  const affected = tool("is-version-affected");
+  for (const selection of [{}, { package: "npm:example", sinkId: "s" }])
+    expect(() => affected({ version: "1.0.0", ...selection })).toThrow(
+      "Supply either package or sinkId",
+    );
+  expect(affected({ version: "1.0.0", sinkId: "s" })).toMatchObject({
+    affected: null,
+    reason: "Unknown sinkId in this investigation.",
+  });
+});

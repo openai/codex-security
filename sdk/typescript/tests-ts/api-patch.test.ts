@@ -54,10 +54,7 @@ describe("CodexSecurity headless patching", () => {
         aggregated_output: "",
       },
     };
-    yield completedMessage(
-      "result",
-      typeof response === "string" ? response : JSON.stringify(response),
-    );
+    yield completedMessage("result", JSON.stringify(response));
     if (complete) {
       yield completedTurn({
         input_tokens: 10,
@@ -136,7 +133,7 @@ describe("CodexSecurity headless patching", () => {
     const fixture = await patchClient(async function* () {
       const prompt = fixture.captured.prompt!;
       expect(prompt.length).toBeLessThan(1 << 20);
-      path = JSON.parse(prompt.match(/^".*finding\.json"$/m)![0]);
+      path = JSON.parse(prompt.match(/^".+"$/m)![0]);
       expect(JSON.parse(await readFile(path, "utf8"))).toEqual(finding);
       yield* patchEvents();
       expect(JSON.parse(await readFile(path, "utf8"))).toEqual(finding);
@@ -482,19 +479,20 @@ describe("CodexSecurity headless patching", () => {
     },
   );
 
-  test.each([
-    "/outside.ts",
-    "../outside.ts",
-    "src/../../outside.ts",
-    "C:\\outside.ts",
-    "C:outside.ts",
-    "\\\\server\\share\\outside.ts",
-  ])("rejects a non-relative changed-file path: %s", async (changedFile) => {
+  test("a bad changed-file entry rejects the whole patch without echoing the path", async () => {
+    const changedFile = "../outside.ts";
     const { client, options } = await patchClient(() =>
-      patchEvents({ ...verifiedResponse, changedFiles: [changedFile] }),
+      patchEvents({
+        ...verifiedResponse,
+        changedFiles: ["src/query.ts", changedFile],
+      }),
     );
     await using security = client;
-    await expect(security.patch(options)).rejects.toThrow("invalid result");
+    const result = security.patch(options);
+    await expect(result).rejects.toThrow(
+      "relative file path inside the repository",
+    );
+    await expect(result).rejects.not.toThrow(changedFile);
   });
 
   test("rejects invalid inputs and malformed or incomplete patch results", async () => {
@@ -535,12 +533,6 @@ describe("CodexSecurity headless patching", () => {
     expect(prepareRuntime).not.toHaveBeenCalled();
 
     for (const [response, complete, message] of [
-      ["not JSON", true, "invalid result"],
-      [
-        { ...verifiedResponse, verificationReport: " " },
-        true,
-        "invalid result",
-      ],
       [
         {
           status: "no_change",

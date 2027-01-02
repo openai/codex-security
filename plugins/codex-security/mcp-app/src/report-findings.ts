@@ -1,5 +1,4 @@
-export { usesDeepPresentation } from "./contract-values";
-import { explicitCandidateId } from "./contract-values";
+import { explicitCandidateId, hasRequiredFindingText } from "./contract-values";
 import { mergeCauses, nonblank } from "./finding-evidence";
 import type { Finding, FindingLocation } from "./models";
 import { asRecord, isRecord, stringValues } from "./record";
@@ -9,7 +8,7 @@ import {
   assessmentLines,
   evidenceCatalog,
 } from "./report-evidence";
-import { attackChains } from "./report-leads";
+import { linkedCveRows } from "./report-leads";
 import {
   blockText,
   bulletSection,
@@ -22,6 +21,24 @@ import {
   strings,
   text,
 } from "./report-format";
+
+// Scoped scans share a coverage mode. Deep Scan records worker provenance
+// or legacy child metadata. Standard scans also keep provenance.candidateId.
+export function usesDeepPresentation(
+  mode: string,
+  findings: readonly Finding[],
+) {
+  return (
+    mode === "deep_repository" ||
+    (mode === "scoped_path" &&
+      findings.some(
+        (f) =>
+          hasRequiredFindingText(f.extensions?.candidateId) ||
+          hasRequiredFindingText(f.extensions?.reportId) ||
+          sourceWorker(f) !== undefined,
+      ))
+  );
+}
 
 type Fields = Record<string, unknown>;
 
@@ -49,24 +66,27 @@ function reportId(f: Finding) {
   );
 }
 
-function candidateKey({ finding, id }: Report) {
-  const candidate = explicitCandidateId(finding);
-  if (candidate === undefined) return JSON.stringify(id);
-  const { provenance } = finding;
+function sourceWorker({ provenance }: Finding) {
   const ids = provenance?.sourceFindingIds;
   const sources =
     Array.isArray(ids) && ids.length ? ids : provenance?.sourceFindings;
-  const first = Array.isArray(sources) ? sources[0] : undefined;
+  const first: unknown = Array.isArray(sources) ? sources[0] : undefined;
   const source = isRecord(first) ? first.id : first;
   const worker =
     typeof source === "string"
       ? /^([^\n]+):[0-9]+$/u.exec(source)?.[1]
       : undefined;
   const owner = provenance?.workerId;
-  return JSON.stringify([
-    worker ?? (typeof owner === "string" && owner.trim() ? owner : null),
-    candidate,
-  ]);
+  return (
+    worker ?? (typeof owner === "string" && owner.trim() ? owner : undefined)
+  );
+}
+
+function candidateKey({ finding, number }: Report) {
+  const candidate = explicitCandidateId(finding);
+  // Report labels can repeat across unrelated findings.
+  if (candidate === undefined) return number;
+  return JSON.stringify([sourceWorker(finding), candidate]);
 }
 
 function titleParts(f: Finding, id: string) {
@@ -214,10 +234,7 @@ export function findingSection(
     `| Confidence rationale | ${cell(confidence.rationale)} |`,
     `| Category | ${cell(taxonomy.category)} |`,
     `| CWE | ${cell(taxonomy.cwe.join(", "))} |`,
-    ...attackChains([f]).map(
-      ({ cves }) =>
-        `| Linked CVEs | ${cves || "None"} · [How they link](#attack-chains) |`,
-    ),
+    ...linkedCveRows(f),
     `| Affected lines | ${paths.replaceAll("|", "\\|")} |`,
   ];
   function section(label: string, content: string) {
@@ -275,6 +292,11 @@ export function findingSection(
     asSection,
   );
   const flow = (key: string) => flows.map((row) => row[key]).find(nonblank);
+  const reach = asSection(attack.reachability);
+  const reproduction = blockText(attack.summary);
+  const reachability = blockText(reach.summary) || reproduction;
+  if (reproduction && reproduction !== reachability)
+    section("Reproduction summary", reproduction);
   section(
     "Dataflow",
     blockText(flow("summary")) ||
@@ -295,14 +317,10 @@ export function findingSection(
   );
   appendEvidence(lines, citations(attack, ...flows));
 
-  const reach = asSection(attack.reachability);
   section(
     "Reachability",
-    blockText(reach.summary) ||
-      blockText(
-        attack.summary,
-        "Reachability was not recorded beyond the canonical finding summary and affected locations.",
-      ),
+    reachability ||
+      "Reachability was not recorded beyond the canonical finding summary and affected locations.",
   );
   field("Attacker", reach.attacker);
   field("Entry point", reach.entrypoint);

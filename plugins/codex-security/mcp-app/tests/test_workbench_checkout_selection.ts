@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
@@ -14,7 +15,7 @@ import {
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 import { open, openRaw } from "./workbench-database-fixture.ts";
 import { importSource } from "./import-module.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
@@ -59,7 +60,7 @@ async function checkout(t: TestContext) {
           "user.email=test@example.invalid",
           ...args,
         ],
-        { cwd: root, encoding: "utf8" },
+        { cwd: root, encoding: "utf8", env: gitFixtureEnv() },
       );
     git("init", "-q");
     writeFileSync(join(root, "README.md"), "original\n");
@@ -69,6 +70,31 @@ async function checkout(t: TestContext) {
   }
   return { dir, init, ...init("repo") };
 }
+
+test("large patches keep their v1 digest without a patch-sized string", async (t) => {
+  const { root, git } = await checkout(t);
+  const file = join(root, "README.md");
+  const context = "\n" + "context\n".repeat(10);
+  writeFileSync(file, "original" + context + "old\n");
+  git("commit", "--no-gpg-sign", "-qam", "add context");
+  // A source line spans reads and the next hunk's header straddles a read boundary.
+  const limit = 2 * 1024 * 1024;
+  writeFileSync(file, "x".repeat(limit - 40) + context + "new\n");
+  // Exercise Node's string limit without a half-gigabyte fixture.
+  const original = Buffer.prototype.toString;
+  t.mock.method(
+    Buffer.prototype,
+    "toString",
+    function (this: Buffer, ...args: Parameters<Buffer["toString"]>) {
+      if (this.length > limit) throw new RangeError("String too large");
+      return original.apply(this, args);
+    },
+  );
+  assert.equal(
+    await worktreeContentDigest(gitPath, root, "."),
+    "codex-security-snapshot/v1:sha256:4bb756e8fdaa295036dca623f61549f949b78879d4f413c830a5987f25277bce",
+  );
+});
 
 test("local diffs keep a file replacing a staged directory", async (t) => {
   const { root, git } = await checkout(t);
@@ -170,18 +196,45 @@ test("unborn snapshots follow case-only changes to indexed paths", async (t) => 
   writeFileSync(join(root, "src", "ignored"), "cache");
   assert.equal(await snapshot(), before);
   const { directoryPaths } = await importSource("src/helpers/inventory-git.ts");
+  const scoped = () =>
+    directoryContentDigest(join(root, "src"), [], "checkout", gitPath);
   assert.deepEqual(await directoryPaths(join(root, "src")), [file]);
+  const selected = await scoped();
+  assert.ok(selected);
   writeFileSync(file, "changed");
   assert.notEqual(await snapshot(), before);
+  assert.notEqual(await scoped(), selected);
   if (process.platform === "linux") {
     writeFileSync(join(root, "src", "FILE"), "ambiguous");
     await assert.rejects(snapshot(), /Ambiguous Git working tree path/);
+    await assert.rejects(scoped(), /Ambiguous Git working tree path/);
     git("config", "core.ignorecase", "false");
     const deleted = await snapshot();
     writeFileSync(file, "ignored");
     assert.equal(await snapshot(), deleted);
   }
 });
+
+test(
+  "scoped snapshots preserve undecodable directory names",
+  linux,
+  async (t) => {
+    const { root, git } = await checkout(t);
+    const { fsPath } = await importSource("src/helpers/helper-files.ts");
+    const scope = join(root, "\udcff");
+    const file = fsPath(join(scope, "source.py"));
+    mkdirSync(fsPath(scope));
+    writeFileSync(file, "before");
+    git("add", ".");
+    git("config", "core.ignorecase", "true");
+    const snapshot = () =>
+      directoryContentDigest(scope, [], "checkout", gitPath);
+    const before = await snapshot();
+    assert.ok(before);
+    writeFileSync(file, "after");
+    assert.notEqual(await snapshot(), before);
+  },
+);
 
 test(
   "checkout snapshots skip tracked and untracked .svn metadata and absent indexed files",
@@ -259,7 +312,7 @@ test(
     const alias = join(dir, "alias");
     symlinkSync(root, alias);
     assert.equal(generation(alias).generation, main.generation);
-    const linked = join(dir, "linked ");
+    const linked = join(dir, "linked\nworktree ");
     mkdirSync(linked.trimEnd());
     git("worktree", "add", "--quiet", "--detach", linked);
     assert.equal(generation(linked).generation, main.generation);
@@ -453,6 +506,47 @@ test(
         ?.repository_identity,
       "replacement",
     );
+  },
+);
+
+test(
+  "a filesystem-root launch directory does not hide the installed Git",
+  linux,
+  async (t) => {
+    const { root } = await checkout(t);
+    const { record, list, scope } = registration(t);
+    const cwd = process.cwd();
+    t.after(() => process.chdir(cwd));
+    process.chdir("/");
+    record(root, "first");
+    for (const configured of [gitPath, undefined]) {
+      const restore = replaceEnvironment({ CODEX_SECURITY_GIT: configured });
+      try {
+        assert.equal(scope(root)?.checkout?.root, root);
+        assert.deepEqual(list(root), ["first"]);
+      } finally {
+        restore();
+      }
+    }
+  },
+);
+
+test(
+  "a deleted checkout behind a moved parent does not hide another checkout's scans",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { dir, root, init } = await checkout(t);
+    const { record, list } = registration(t);
+    const parent = join(dir, "projects");
+    const peer = init("projects/peer").root;
+    record(root, "first");
+    record(peer, "second");
+
+    rmSync(peer, { recursive: true });
+    renameSync(parent, parent + "-moved");
+    symlinkSync(parent + "-moved", parent);
+    delete process.env.CODEX_SECURITY_GIT;
+    assert.deepEqual(list(root), ["first"]);
   },
 );
 

@@ -1,7 +1,13 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import { execFileSync } from "node:child_process";
+import { chmod } from "node:fs/promises";
+import { join } from "node:path";
 import type { TestContext } from "node:test";
-import { replaceEnvironment } from "./support/fake-codex-source.ts";
-import { createWorkbenchFixture } from "./workbench-command-fixture.ts";
+import { replaceEnvironment } from "./support/environment.ts";
+import {
+  createWorkbenchFixture,
+  writePrivateFile,
+} from "./workbench-command-fixture.ts";
 
 export const gitPath = "/usr/bin/git";
 
@@ -10,7 +16,11 @@ export async function createRepositoryHistory(t: TestContext) {
   const { command, request, targetPath, openDatabase } = fixture;
   t.after(replaceEnvironment({ CODEX_SECURITY_GIT: gitPath }));
   function git(...args: string[]) {
-    return execFileSync(gitPath, args, { cwd: targetPath, encoding: "utf8" });
+    return execFileSync(gitPath, args, {
+      cwd: targetPath,
+      encoding: "utf8",
+      env: gitFixtureEnv(),
+    });
   }
   function commit(...args: string[]) {
     git(
@@ -41,6 +51,27 @@ export async function createRepositoryHistory(t: TestContext) {
     return deepScan.scanId;
   }
   return { ...fixture, git, commit, start };
+}
+
+// Earlier Node workbenches sorted a/x before a.txt in Git inventories.
+export async function legacyCheckout(t: TestContext, nested: boolean) {
+  const fixture = await createRepositoryHistory(t);
+  const repo = join(fixture.targetPath, "nested");
+  fixture.git("init", "-q", repo);
+  await chmod(repo, 0o700);
+  const sibling = join(repo, "a.txt");
+  const file = join(repo, "a/x");
+  await writePrivateFile(file, "before\n");
+  await writePrivateFile(sibling, "sibling\n");
+  const hash = nested
+    ? "8233072d94f84378157ec653b8ef504064919168b86dd5310997aa067457a73d"
+    : "4df038724fb04322ce9718457cce682d5dfc3fd0b7249d7fbbfaaaa12b63a341";
+  const request = {
+    ...fixture.request,
+    targetPath: nested ? fixture.targetPath : repo,
+  };
+  const legacy = "codex-security-snapshot/v1:sha256:" + hash;
+  return { ...fixture, request, repo, file, sibling, legacy };
 }
 
 export async function createLinkedHistory(t: TestContext) {

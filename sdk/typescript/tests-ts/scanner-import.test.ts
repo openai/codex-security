@@ -3,7 +3,6 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
-  hasSarifExternalPropertyReferences,
   parseJsonOrJsonl,
   readScannerJson,
   readScannerText,
@@ -12,6 +11,42 @@ import {
   validateSarifRun,
 } from "../src/scanner-import.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
+import { normalizeGitHubCodeScanningAlerts } from "../src/github-findings.js";
+import { normalizeOpenGrepFindings } from "../src/opengrep-findings.js";
+import { normalizeWizJson } from "../src/wiz-findings.js";
+import { importedAlert } from "./support/github-import-fixtures.js";
+import { opengrepJson } from "./support/opengrep-import-fixtures.js";
+
+test("readers with custom row exclusions stop when retaining evidence exhausts the stack", () => {
+  const overflow = new RangeError("Maximum call stack size exceeded");
+  const nested = {
+    get value() {
+      throw overflow;
+    },
+  };
+  const alert = { ...importedAlert("refs/heads/other"), nested };
+  expect(() =>
+    normalizeGitHubCodeScanningAlerts([importedAlert(), alert], "local"),
+  ).toThrow(overflow);
+
+  const evidence = { title: "Synthetic", severity: "high" };
+  const rows = [
+    { source_finding_id: "first", evidence },
+    {
+      source_finding_id: "second",
+      evidence: { ...evidence, source_data: { nested } },
+    },
+  ];
+  expect(() => normalizeWizJson(rows, "local")).toThrow(overflow);
+
+  const input = opengrepJson();
+  const other = { ...input.results[0]!, check_id: "example.other", nested };
+  input.results.push(other);
+  const options = { sourceRepositoryUrl: "https://github.com/example/project" };
+  expect(() => normalizeOpenGrepFindings(input, options, "local")).toThrow(
+    overflow,
+  );
+});
 
 test("scanner readers detect gzip by content and preserve BOM handling", async () => {
   await using root = await scopedTemporaryDirectory("scanner-report-");
@@ -19,6 +54,20 @@ test("scanner readers detect gzip by content and preserve BOM handling", async (
   await writeFile(path, gzipSync('\uFEFF\uFEFF"λ"'));
   expect(await readScannerText(path)).toBe('\uFEFF"λ"');
   expect(await readScannerJson(path)).toBe("λ");
+});
+
+test("scanner readers accept UTF-16 reports with a byte order mark", async () => {
+  await using root = await scopedTemporaryDirectory("scanner-report-");
+  const path = join(root.path, "report.json");
+  const little = Buffer.from('\uFEFF{"title":"λ"}\r\n', "utf16le");
+  const big = Buffer.from(little).swap16();
+  for (const bytes of [little, big, gzipSync(little)]) {
+    await writeFile(path, bytes);
+    expect(await readScannerJson(path)).toEqual({ title: "λ" });
+    expect(await readScannerText(path)).toBe('{"title":"λ"}\r\n');
+  }
+  await writeFile(path, little.subarray(0, -1));
+  await expect(readScannerJson(path)).rejects.toThrow("not valid UTF-16LE");
 });
 
 test("distinguishes unreadable bytes from decoding and JSON errors", async () => {
@@ -202,23 +251,24 @@ test("scanner repository paths retain colons outside Windows drive prefixes", ()
     expect(relativePath(path)).toBeNull();
 });
 
-test("empty lists and property bags do not externalize SARIF data", () => {
+test("SARIF taxonomy links cannot mask external rules, results or properties", () => {
   const inline = {
     artifacts: [],
     results: [],
+    taxonomies: [{ location: { uri: "https://example.com/CWE.sarif" } }],
     properties: { producer: "example" },
   };
-  expect(hasSarifExternalPropertyReferences(inline)).toBe(false);
-  const external = { location: { uri: "results.sarif" } };
-  expect(
-    hasSarifExternalPropertyReferences({ ...inline, results: [external] }),
-  ).toBe(true);
-  expect(
-    hasSarifExternalPropertyReferences({
-      ...inline,
-      externalizedProperties: external,
-    }),
-  ).toBe(true);
+  const validate = (externalPropertyFileReferences: object) =>
+    validateSarifRun({ externalPropertyFileReferences }, "scanner");
+  validate(inline);
+  const external = { location: { uri: "external.sarif" } };
+  for (const refs of [
+    { driver: external },
+    { extensions: [external] },
+    { results: [external] },
+    { externalizedProperties: external },
+  ])
+    expect(() => validate({ ...inline, ...refs })).toThrow("self-contained");
 });
 
 const artifacts = [
@@ -266,6 +316,19 @@ test("retains original artifact indexes in nested evidence and run context", () 
     expect(
       sarifRunContextSelector({ ...context, artifacts })({})["artifacts"],
     ).toEqual(artifacts);
+});
+
+test("keeps an artifact referenced at the end of a wide SARIF response file list", () => {
+  const responseFiles = Array<{ uri: string }>(1_000_000).fill({
+    uri: "unrelated.ts",
+  });
+  responseFiles.push({ uri: "src/main.ts" });
+  const invocation = { executionSuccessful: true, responseFiles };
+  const selectRun = sarifRunContextSelector({
+    artifacts,
+    invocations: [invocation],
+  });
+  expect(selectRun({})["artifacts"]).toBe(artifacts);
 });
 
 test("retains inventory when URI resolution could identify a source artifact", () => {
