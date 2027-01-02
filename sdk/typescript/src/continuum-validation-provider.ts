@@ -32,7 +32,6 @@ import {
   validationText as text,
 } from "./validation-provider.js";
 
-const TERMINAL_WITHOUT_ISSUE = new Set(["DISCARDED", "NOT_PURSUED"]);
 type Submission = ContinuumReceipt & {
   issueId?: string;
   issueArn?: string;
@@ -689,11 +688,10 @@ export class ContinuumValidationProvider implements ValidationProvider {
         "Continuum returned another source finding while polling.",
       );
     const status = text(current["status"]);
-    // AWS also discards a finding that it folds into an open issue.
-    const folded =
-      status === "DISCARDED" &&
-      current["discardReason"] === "DUPLICATE_OF_OPEN_ISSUE";
-    const terminal = status && TERMINAL_WITHOUT_ISSUE.has(status) && !folded;
+    const discarded = status === "DISCARDED";
+    const openDuplicate =
+      discarded && current["discardReason"] === "DUPLICATE_OF_OPEN_ISSUE";
+    const terminal = status === "NOT_PURSUED" || (discarded && !openDuplicate);
     const [issueId] = linkedIssueIds(current);
     if (terminal || !continuumId.validate(issueId)) {
       delete submission.issueId;
@@ -730,6 +728,8 @@ export class ContinuumValidationProvider implements ValidationProvider {
       throw new Error("Continuum returned a different issue while polling.");
     const ids = issue["findingIds"];
     if (!Array.isArray(ids)) return;
+    // Only the issue AWS names as the duplicate can omit this finding.
+    const folded = openDuplicate && current["duplicateOfIssueId"] === issueId;
     if (!folded && !ids.includes(findingId)) {
       submission.issueUnlinked = true;
       return;

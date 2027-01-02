@@ -134,9 +134,9 @@ Codex checks membership and uses the newest applicable run, even after an
 earlier success. Ties defer the verdict. During validation, only current
 finding-specific evidence can end polling.
 
-AWS can discard a finding as a duplicate of an open issue. Codex then reports
-the result of that issue instead of `not_applicable`, even if the issue does not
-list the finding as a member.
+When AWS discards a finding as a duplicate of an open issue, Codex can report
+the verdict of the issue named by `duplicateOfIssueId` even if its member list
+omits the finding. Other issue links still require membership.
 
 ## Resume without starting a new scan
 
