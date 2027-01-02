@@ -1169,8 +1169,8 @@ for (const kind of [
         if (!resumeScanId)
           await writeSession(home, "primary", {}, { cwd: scanDir });
         resumeScanId = scanId;
-        if (mixed) {
-          await saveStandard(
+        const save = () =>
+          saveStandard(
             workbench,
             scanDir,
             scanId,
@@ -1188,10 +1188,12 @@ for (const kind of [
                 }
               : ordinary,
           );
-        }
+        if (mixed) await save();
         async function* disconnected() {
           yield { type: "thread.started" as const, thread_id: "primary" };
           await reviewed.promise;
+          // Standard may publish again after the lead submission was accepted.
+          if (overlap) await save();
           yield {
             type: "error" as const,
             message:
