@@ -170,6 +170,24 @@ function generate(
     .run({ ...request, ...base, time });
 }
 
+// Only verification binds the edited checkout, including reviewed files
+// that the edit itself may have hidden from Git.
+export function attemptCheckout(
+  database: DatabaseSync,
+  scanId: string,
+  current: Attempt,
+  action: NonNullable<Attempt["pending_action"]>,
+) {
+  const verify = action === "verify";
+  return remediationCheckoutSnapshot(
+    database,
+    scanId,
+    current.base_revision,
+    verify ? current.applied_content_digest : current.base_content_digest,
+    verify ? current.replay_paths_json : null,
+  );
+}
+
 type Action = z.infer<typeof action>;
 
 // Compute the checkout proof before acquiring the writer lock. The caller
@@ -208,18 +226,7 @@ export async function prepareRequest(
     current.patch_path,
     current.patch_digest,
   );
-  const digest = verify
-    ? current.applied_content_digest
-    : current.base_content_digest;
-  if (
-    !(await remediationCheckoutSnapshot(
-      database,
-      scanId,
-      current.base_revision,
-      digest,
-      verify ? current.replay_paths_json : null,
-    ))
-  )
+  if (!(await attemptCheckout(database, scanId, current, request.action)))
     return;
   return (time: string) => {
     const { changes } = database

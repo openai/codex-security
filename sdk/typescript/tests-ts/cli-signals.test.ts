@@ -1,14 +1,11 @@
 import { describe, expect, test, mock } from "bun:test";
-import { main } from "../src/cli.js";
 import { ScanInterruptedError } from "../src/errors.js";
 import {
   FakeSignals,
-  capture,
   dependencies,
   fakeResult,
   fakeSecurity,
 } from "./cli-fixtures.js";
-import { throwing } from "./support/errors.js";
 import { expectCliExit } from "./support/cli-expect.js";
 
 describe("CLI signals", () => {
@@ -115,57 +112,48 @@ describe("CLI signals", () => {
     expect(signals.listeners.get("SIGTERM")?.size).toBe(0);
   });
 
-  test("forces exit at 500 ms from the first interrupt and ignores delivery at 499 ms", async () => {
-    const signals = new FakeSignals();
-    const forced: { signal: string; at: number; listeners: number }[] = [];
-    const synchronousWrites: string[] = [];
-    let now = 1000;
-    const deps = dependencies({ signals });
-    deps.now = () => now;
-    deps.writeSynchronously = (_stream, value) => synchronousWrites.push(value);
-    deps.forceExit = (signal) =>
-      forced.push({
-        signal,
-        at: now,
-        listeners:
-          (signals.listeners.get("SIGINT")?.size ?? 0) +
-          (signals.listeners.get("SIGTERM")?.size ?? 0),
+  test.each([
+    ["SIGINT", 500, 130, 1000],
+    ["SIGTERM", 100, 143, 0],
+  ] as const)(
+    "forces %s after %i ms and removes both listeners before exit",
+    async (last, delay, exit, start) => {
+      const signals = new FakeSignals();
+      let elapsed = 0;
+      const deps = dependencies({
+        signals,
+        onRun() {
+          signals.emit("SIGINT");
+          if (last === "SIGINT") {
+            elapsed = 499;
+            signals.emit("SIGINT");
+          }
+          elapsed = delay;
+          signals.emit(last);
+        },
       });
-    deps.createSecurity = () =>
-      fakeSecurity(async () => {
-        signals.emit("SIGINT");
-        now = 1499;
-        signals.emit("SIGINT");
-        now = 1500;
-        signals.emit("SIGINT");
-        return fakeResult();
+      deps.now = () => start + elapsed;
+      const writes: string[] = [];
+      deps.writeSynchronously = (_stream, value) => {
+        writes.push(value);
+        if (last === "SIGTERM") throw new Error("terminal unavailable");
+      };
+      const forced: { signal: string; elapsed: number; listeners: number }[] =
+        [];
+      deps.forceExit = (signal) =>
+        forced.push({
+          signal,
+          elapsed,
+          listeners:
+            (signals.listeners.get("SIGINT")?.size ?? 0) +
+            (signals.listeners.get("SIGTERM")?.size ?? 0),
+        });
+      const { stderr } = await expectCliExit(exit, ["scan", "."], deps, {
+        stderr: true,
       });
-
-    const { stderr } = await expectCliExit(130, ["scan", "."], deps, {
-      stderr: true,
-    });
-    expect(forced).toEqual([{ signal: "SIGINT", at: 1500, listeners: 0 }]);
-    expect(synchronousWrites).toEqual(["\u001B[?25h"]);
-    expect(stderr).toContain("\u001B[?25h");
-  });
-
-  test("forces exit for a different signal within the debounce window even if terminal restoration fails", async () => {
-    const signals = new FakeSignals();
-    const forced: string[] = [];
-    let now = 0;
-    const deps = dependencies({ signals });
-    deps.now = () => now;
-    deps.writeSynchronously = throwing("terminal unavailable");
-    deps.forceExit = (signal) => forced.push(signal);
-    deps.createSecurity = () =>
-      fakeSecurity(async () => {
-        signals.emit("SIGINT");
-        now = 100;
-        signals.emit("SIGTERM");
-        return fakeResult();
-      });
-
-    await main(["scan", "."], capture().stream, capture(true).stream, deps);
-    expect(forced).toEqual(["SIGTERM"]);
-  });
+      expect(forced).toEqual([{ signal: last, elapsed: delay, listeners: 0 }]);
+      expect(writes).toEqual(["\u001B[?25h"]);
+      expect(stderr).toContain("\u001B[?25h");
+    },
+  );
 });
