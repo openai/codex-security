@@ -772,7 +772,7 @@ function checkGroupedFindings(
 }
 
 // Only omitted ownership can be inferred for legacy checkpoints.
-function scanReceiptList(surface: JsonObject): unknown[] | undefined {
+export function scanReceiptList(surface: JsonObject): unknown[] | undefined {
   const { scanReceiptRefs = [] } = asRecord(surface.provenance) ?? {};
   return Array.isArray(scanReceiptRefs) ? scanReceiptRefs : undefined;
 }
