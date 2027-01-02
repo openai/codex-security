@@ -575,9 +575,20 @@ test("a captured stack keeps sparse original indices and jumps only to a unique 
     noMatch: 0,
     noCoverage: 0,
   };
-  const frame = (index: number, version: string, pkg = "sample-codec") => ({
+  const selected = (index: number) => ({
     receiptId: "capture",
-    selection: { record: ["stack", "frames", index] },
+    originalPayloadSha256: "a".repeat(64),
+    selection: { textBlock: null, record: ["stack", "frames", index] },
+  });
+  for (const index of [3, 1])
+    issue.findings[0]!.decidingEvidence.push({
+      kind: "receipt",
+      ...selected(index),
+    });
+  const frame = (index: number, version: string, pkg = "sample-codec") => ({
+    ...selected(index),
+    server: "stack-packet",
+    tool: "capture",
     result: {
       name: "decode",
       package: { name: pkg, version },

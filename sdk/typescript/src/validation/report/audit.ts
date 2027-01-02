@@ -1,4 +1,5 @@
 import * as model from "./model.js";
+import type { PremiseRef } from "../analyzers/repository/review-queue.js";
 
 const escapes: Record<string, string> = {
   "&": "&amp;",
@@ -190,11 +191,14 @@ function target(f: model.Finding) {
   ]);
   return group("Target and dependency", fields);
 }
+function claimLabel(ref: PremiseRef) {
+  return `${code(ref.id)} · r${ref.revision} · ${code(ref.hash)}`;
+}
 function checkClaims(f: model.Finding) {
   const entries = (f.claimDecisions ?? []).map(
     ({ ref, reason }) =>
       (reason === undefined ? "Missing claim: " : "") +
-      `${code(ref.id)} · r${ref.revision} · ${code(ref.hash)}` +
+      claimLabel(ref) +
       para(reason),
   );
   return group("Claim decisions", list(entries));
