@@ -120,9 +120,8 @@ On deployments that omit the checkpoint, changed evidence can return
 
 Issue imports use the issue ARN. The primary location can show its linked
 finding's snippet and end line. When the issue summary is empty, the first
-linked mitigation in issue order supplies remediation instructions. The issue also
-lists the CWEs of its linked findings. Validation is stored alongside each
-contributing finding in `evidence.source_data.findings`.
+linked mitigation in issue order supplies remediation instructions. Validation
+is stored alongside each contributing finding in `evidence.source_data.findings`.
 
 The export keeps the AWS artifact responses in `issues[].issue.artifacts`.
 The importer checks patch SHA-256 and byte count and stores matching patches
@@ -135,10 +134,10 @@ observation's `details.scanner_verdict` uses the AWS exploitability verdict for
 signals whose subject is the issue. Conflicting issue-level verdicts appear as
 `MIXED`.
 
-For issues with structured details, Cloud lists the first 100 distinct CWEs in
-issue order in `details.weakness_ids`. Each linked finding keeps all its IDs in
-`source_data.findings`. Cloud omits linked CWEs if adding them would displace
-evidence or patches.
+For issues with structured details, `details.weakness_ids` lists distinct CWEs
+in the order of the issue's `findingIds`. Cloud shows the first 100. Each linked
+finding keeps all its IDs in `source_data.findings`. Cloud omits linked CWEs
+if adding them would displace evidence or patches.
 
 In Cloud, up to 100 locations are navigable. If the full linked evidence exceeds
 the Cloud record size limit, publication tries to keep each linked finding's

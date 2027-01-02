@@ -376,11 +376,6 @@ function subcategoryCwe(row: Record<string, unknown>) {
   return /^(CWE-[1-9]\d*):/u.exec(text(row["subCategory"]) ?? "")?.[1];
 }
 
-function findingCwes(row: Record<string, unknown>) {
-  const ids = strings(row["cweIds"]);
-  return ids.length ? ids : strings([subcategoryCwe(row)]);
-}
-
 function statusUpdatedAt(value: unknown) {
   const seconds = Math.floor(awsTimestampSeconds(value));
   return Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : null;
@@ -505,27 +500,22 @@ function addIssueWeaknesses(
   linked: Record<string, unknown>[],
   target: ExternalImportTarget,
 ) {
-  const ids = linked.map(findingCwes);
-  const weaknesses = [...new Set(ids.flat())];
-  if (!weaknesses.length) return evidence;
-  const source = evidence.source_data!;
-  const findings = array(source["findings"], "Continuum issue findings").map(
-    (finding, index) => {
-      const cweIds = ids[index]!;
-      return cweIds.length
-        ? { ...record(finding, "Continuum finding"), cweIds }
-        : finding;
-    },
-  );
+  const { details, source_data } = evidence;
+  const retained = array(source_data?.["findings"], "Continuum issue findings");
+  const weaknesses = new Set<string>();
+  const findings = linked.map((row, index) => {
+    const explicit = strings(row["cweIds"]);
+    const cweIds = explicit.length ? explicit : strings([subcategoryCwe(row)]);
+    if (!cweIds.length) return retained[index];
+    for (const id of cweIds) weaknesses.add(id);
+    return { ...record(retained[index], "Continuum finding"), cweIds };
+  });
+  if (!weaknesses.size) return evidence;
+  const ids = [...weaknesses];
+  const weakness_ids = target === "cloud" ? ids.slice(0, 100) : ids;
   return validateEnrichedExternalEvidence({ ...evidence }, target, {
-    ...(evidence.details && {
-      details: {
-        ...evidence.details,
-        weakness_ids:
-          target === "cloud" ? weaknesses.slice(0, 100) : weaknesses,
-      },
-    }),
-    source_data: { ...source, findings },
+    ...(details && { details: { ...details, weakness_ids } }),
+    source_data: { ...source_data, findings },
   });
 }
 

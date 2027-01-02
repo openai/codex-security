@@ -540,22 +540,20 @@ test("linked CWEs cannot displace validation at the Cloud issue limit", () => {
   const finding = continuumDetail();
   const ids = finding.cweIds;
   finding.cweIds = [];
-  const snippets = Array.from({ length: 32 }, (_, index) => ({
-    file: finding.filePath,
-    line: finding.lineNumber,
+  const snippet = finding.validation.evidence[0]!;
+  finding.validation.evidence = Array.from({ length: 32 }, (_, index) => ({
+    ...snippet,
     snippet: index < 31 ? "x".repeat(8192) : "",
   }));
-  finding.validation.evidence = snippets;
   const report = withIssue({ findings: [issueRow.findings[0], finding] });
-  const bytes = Buffer.byteLength(
-    JSON.stringify(normalize(report).findings[0]!.evidence),
-  );
-  snippets[31]!.snippet = "x".repeat(256 * 1024 - bytes);
-  const original = normalize(report).findings[0]!.evidence;
+  const project = () => normalize(report).findings[0]!.evidence;
+  const bytes = Buffer.byteLength(JSON.stringify(project()));
+  finding.validation.evidence[31]!.snippet = "x".repeat(256 * 1024 - bytes);
+  const original = project();
   expect(Buffer.byteLength(JSON.stringify(original))).toBe(256 * 1024);
 
   finding.cweIds = ids;
-  const cloud = normalize(report).findings[0]!.evidence;
+  const cloud = project();
   expect(cloud.details?.weakness_ids).toEqual([]);
   expect(cloud).toEqual(original);
   const stored = local(report).findings[0]!;
