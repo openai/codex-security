@@ -806,6 +806,24 @@ export async function normalizeScanScope(
   const covered = (path: string) =>
     path !== "." &&
     pathAncestors(posix.dirname(path)).some((parent) => exclusions.has(parent));
+  const directories = new Map<string, Map<string, string[]>>();
+  function storedName(parent: string, part: string) {
+    const siblings = directories.get(parent)?.get(foldExclusion(part));
+    return siblings?.includes(part)
+      ? part
+      : siblings?.find((name) => sameExclusionAlias(parent, part, name));
+  }
+  // Reuse only listings needed for exclusions. Git and realpath can both
+  // return the old spelling after a case-only rename.
+  function storedPath(parent: string, path: string) {
+    const parts = path.split("/");
+    for (const [index, part] of parts.entries()) {
+      const stored = storedName(parent, part) ?? part;
+      parts[index] = stored;
+      parent = join(parent, stored);
+    }
+    return parts.join("/");
+  }
   // Findings are matched against the saved names without reading the checkout.
   // Keep missing paths literal and never follow links supplied as exclusions.
   if (
@@ -815,7 +833,6 @@ export async function normalizeScanScope(
   ) {
     const variants = Map.groupBy(exclusions, foldExclusion);
     const selections = overlapIndex(resolved.paths);
-    const directories = new Map<string, Map<string, string[]>>();
     async function directoryNames(parent: string) {
       let names = directories.get(parent);
       if (!names) {
@@ -830,12 +847,6 @@ export async function normalizeScanScope(
         directories.set(parent, names);
       }
       return names;
-    }
-    function storedName(parent: string, part: string) {
-      const siblings = directories.get(parent)?.get(foldExclusion(part));
-      return siblings?.includes(part)
-        ? part
-        : siblings?.find((name) => sameExclusionAlias(parent, part, name));
     }
     paths: for (const path of [...exclusions]) {
       if (covered(path)) continue;
@@ -910,27 +921,17 @@ export async function normalizeScanScope(
       }
       exclusions.add(relative(root, current).split(sep).join("/"));
     }
-    // Register selections with the same spelling as their exclusions. Only
-    // use directory listings already needed to resolve those exclusions.
     if (resolved.kind === "paths" && directories.size) {
-      const paths = new Set<string>();
-      for (const path of resolved.paths) {
-        const parts = path.split("/");
-        let parent = root;
-        for (const [index, part] of parts.entries()) {
-          const stored = storedName(parent, part) ?? part;
-          parts[index] = stored;
-          parent = join(parent, stored);
-        }
-        paths.add(parts.join("/"));
-      }
-      const [first, ...rest] = paths;
+      const [first, ...rest] = new Set(
+        resolved.paths.map((path) => storedPath(root, path)),
+      );
       resolved.paths = [first!, ...rest];
     }
   }
   return {
     repository: root,
     normalized: resolved,
+    storedPath,
     // Keep all literal names. A later selection or stored spelling can
     // cover earlier projections, which needn't inflate the worker environment.
     excludePaths: [...exclusions].filter(
@@ -1160,9 +1161,15 @@ export async function directGitChild(repository: string, name: string) {
     throw new InvalidTargetError("Could not inspect the Git submodule path.");
   const canonical = await realpath(child).catch(nullIfMissingPath);
   if (!canonical) return;
-  if (relative(child, canonical))
-    throw new InvalidTargetError("The Git submodule path is linked.");
-  return child;
+  // Git and the disk can spell one path differently, in letter case or in how
+  // macOS encodes accents. Look for a real link instead of comparing names.
+  let linked = !relativeWithin(repository, canonical);
+  for (const path of pathAncestors(child)) {
+    if (linked || path === repository) break;
+    linked = (await lstat(path)).isSymbolicLink();
+  }
+  if (linked) throw new InvalidTargetError("The Git submodule path is linked.");
+  return canonical;
 }
 
 // Multi-pass workers copy even ignored files inside populated submodules.

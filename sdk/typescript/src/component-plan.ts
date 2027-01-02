@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, posix } from "node:path";
@@ -76,23 +77,23 @@ export async function normalizeComponentPlan(
 }
 
 export async function planComponents(
-  repository: string,
+  root: string,
   options: ComponentPlanningOptions = {},
 ): Promise<ComponentPlan> {
-  const scope = await normalizeScanScope(
-    repository,
+  const { signal } = options;
+  const { repository, storedPath, excludePaths } = await normalizeScanScope(
+    root,
     "repository",
     options.excludePaths,
-    options.signal,
+    signal,
   );
-  repository = scope.repository;
-  // Git lists raw bytes. Match ancestors before requiring descendant names
-  // to be valid UTF-8, including any on-disk spellings from the scan scope.
-  const excluded = new Set(scope.excludePaths.map(pathBytes));
-  const skip = excluded.size
-    ? (path: string) => coveredPath(path, excluded)
-    : undefined;
-  const files = (await inventoryFiles(repository, skip, options.signal)).sort();
+  const excluded = new Set(excludePaths);
+  const files = await inventoryFiles(repository, {
+    excluded,
+    storedPath,
+    signal,
+  });
+  files.sort();
   if (files.length === 0)
     throw new Error("No files found to divide into components.");
   return withReadOnlyCodex(
@@ -108,8 +109,7 @@ export async function planComponents(
       threadSource: CODEX_SECURITY_THREAD_SOURCES.scan,
     },
     z.toJSONSchema(componentPlanSchema, { target: "openapi-3.0" }),
-    (startThread) =>
-      planBatches(repository, files, options.signal, startThread),
+    (startThread) => planBatches(repository, files, signal, startThread),
   );
 }
 
@@ -288,17 +288,32 @@ function directoryCounts(files: readonly string[]): Map<string, number> {
   return counts;
 }
 
-function pathBytes(path: string): string {
-  return Buffer.from(path).toString("latin1");
+// An excluded directory can contain names that are not valid UTF-8.
+// Only a complete, decodable prefix can match a configured exclusion.
+function gitPathPrefix(bytes: Buffer): string {
+  while (!isUtf8(bytes)) {
+    const slash = bytes.lastIndexOf("/");
+    if (slash < 0) return "";
+    bytes = bytes.subarray(0, slash);
+  }
+  return bytes.toString();
 }
 
 async function inventoryFiles(
   repository: string,
-  skip: ((pathBytes: string) => boolean) | undefined,
-  signal?: AbortSignal,
+  scope: {
+    excluded: ReadonlySet<string>;
+    storedPath: (parent: string, path: string) => string;
+    signal?: AbortSignal;
+  },
+  prefix = "",
 ): Promise<string[]> {
+  const { excluded, storedPath, signal } = scope;
   signal?.throwIfAborted();
-  if (skip?.(".")) return [];
+  if (excluded.has(".")) return [];
+  const skip = excluded.size
+    ? (path: string) => coveredPath(prefix + path, excluded)
+    : undefined;
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   if (
     await enclosingGitWorktreeRoot(repository, signal, {
@@ -322,12 +337,15 @@ async function inventoryFiles(
       { encoding: "buffer" },
     );
     const files: string[] = [];
-    const rootBytes = pathBytes(repository);
+    const rootBytes = Buffer.from(repository).toString("latin1");
     for (const entry of stdout.toString("latin1").split("\0").filter(Boolean)) {
       signal?.throwIfAborted();
       const path = entry.replace(/\/$/u, "");
-      if (skip?.(path)) continue;
       const bytes = Buffer.from(path, "latin1");
+      if (skip) {
+        const name = gitPathPrefix(bytes);
+        if (skip(name) || skip(storedPath(repository, name))) continue;
+      }
       const metadata = await lstat(
         Buffer.from(join(rootBytes, path), "latin1"),
       ).catch(nullIfMissingFile);
@@ -335,22 +353,22 @@ async function inventoryFiles(
       else if (metadata?.isDirectory()) {
         // Git reports a nested checkout as one entry. Keep exclusions relative
         // to the scan root while using the checkout's own index and ignore rules.
-        const name = utf8.decode(bytes);
+        const name = storedPath(repository, utf8.decode(bytes));
         const nested = await directGitChild(repository, name);
         if (
           !nested ||
           !(await lstat(join(nested, ".git")).catch(nullIfMissingFile))
         )
           continue;
-        const skipChild = skip && ((child: string) => skip(path + "/" + child));
-        for (const file of await inventoryFiles(nested, skipChild, signal))
+        const childPrefix = prefix + name + "/";
+        for (const file of await inventoryFiles(nested, scope, childPrefix))
           files.push(join(nested, file));
       }
     }
     if (!files.length) return [];
     const { paths } = await normalizeTarget(repository, files, signal);
     // Git's spelling may differ from the canonical path after a rename.
-    return skip ? paths.filter((file) => !skip(pathBytes(file))) : [...paths];
+    return skip ? paths.filter((file) => !skip(file)) : [...paths];
   }
   const files: string[] = [];
   const pending = [""];
@@ -364,7 +382,7 @@ async function inventoryFiles(
       const name = utf8.decode(targetNameBytes(entry.name));
       if (name === ".git") continue;
       const path = directory ? `${directory}/${name}` : name;
-      if (skip?.(pathBytes(path))) continue;
+      if (skip?.(path)) continue;
       if (entry.isDirectory()) pending.push(path);
       else files.push(path);
     }
