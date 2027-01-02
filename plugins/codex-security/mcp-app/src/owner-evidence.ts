@@ -2,18 +2,15 @@ import { execFile as execFileCallback } from "node:child_process";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { CodexSecurityError, InvalidTargetError } from "./errors.js";
-import { localToolEnvironment } from "./codex-sdk-environment.js";
-import { normalizedScanRelativePath } from "./contract-values.js";
-import type { OwnerFinding } from "./suggest-owners.js";
 import {
-  nullIfMissingFile,
-  enclosingGitWorktreeRoot,
-  gitMetadataDirectories,
-  normalizeRepository,
-  validatedGitEnvironment,
-} from "./targets.js";
-import { isWithin, resolveTrustedExecutable } from "./trusted-executable.js";
+  CodexSecurityError,
+  errorMessage,
+  InvalidTargetError,
+} from "./errors.js";
+import { normalizedScanRelativePath } from "./contract-values.js";
+import { isWithin } from "./windows-path.js";
+import { gitObjectDirectories, nullIfMissingFile } from "./git-objects.js";
+import type { OwnerFinding } from "./owner-report.js";
 import {
   codeownersForPath,
   parseCodeowners,
@@ -21,7 +18,7 @@ import {
 } from "./codeowners.js";
 
 const execFile = promisify(execFileCallback);
-
+export type OwnerRepository = Awaited<ReturnType<typeof readOwnerRepository>>;
 export interface OwnerIdentity {
   name: string;
   email: string;
@@ -34,6 +31,7 @@ export interface OwnerEvidence {
   commit: string;
   /** Original blamed commit; blame citations keep commit at the checkout revision. */
   blameCommit?: string;
+  commitTime?: number;
   startLine?: number;
   endLine?: number;
   rule?: string;
@@ -46,35 +44,19 @@ export interface OwnerContext {
   identities: OwnerIdentity[];
   evidence: OwnerEvidence[];
   limitations: string[];
-  codeowner: CodeownerIdentity | null;
+  declaredOwners: { owner: CodeownerIdentity; citation: OwnerEvidence }[];
 }
 
-/** Read committed objects, so dirty files and source symlinks are never followed. */
-export async function ownerRepository(
-  repository: string,
-  environment: NodeJS.ProcessEnv,
+export async function readOwnerRepository(
+  executable: string,
+  env: NodeJS.ProcessEnv,
+  gitDirectory: string,
+  commonDirectory: string,
   signal?: AbortSignal,
 ) {
-  repository = await normalizeRepository(repository, signal);
-  validatedGitEnvironment(environment);
-  repository =
-    (await enclosingGitWorktreeRoot(repository, signal, {
-      requireIfPresent: true,
-    })) ?? repository;
-  const executable = await resolveTrustedExecutable(
-    "git",
-    environment,
-    repository,
-  );
-  if (executable === null)
-    throw new CodexSecurityError("Git is required to suggest owners.");
-  const env = localToolEnvironment({
-    ...executable.environment,
-    GIT_NO_LAZY_FETCH: "1",
-  });
   const run = async (cwd: string, args: string[], encoding: BufferEncoding) => {
     signal?.throwIfAborted();
-    const { stdout } = await execFile(executable.executable, args, {
+    const { stdout } = await execFile(executable, args, {
       cwd,
       env,
       signal,
@@ -83,11 +65,12 @@ export async function ownerRepository(
     });
     return stdout.toString(encoding);
   };
-  const [gitDirectory, commonDirectory, ...objectDirectories] =
-    await gitMetadataDirectories(repository, signal, {
-      includeLocalObjects: true,
-    });
   const metadataDirectories = [...new Set([gitDirectory, commonDirectory])];
+  const objectDirectories = await gitObjectDirectories(
+    metadataDirectories,
+    signal,
+    { includeLocalObjects: true },
+  );
   if (
     objectDirectories.some((path) =>
       metadataDirectories.every((root) => !isWithin(root, path)),
@@ -98,15 +81,20 @@ export async function ownerRepository(
     );
   }
   await requireBoundMetadata(metadataDirectories, objectDirectories, signal);
-  // Blame otherwise reads an uncommitted .mailmap from the working directory.
+  // Use the scanned objects and raw authors even when Git has local overrides.
   const gitOutput = (encoding: BufferEncoding, ...args: string[]) =>
     run(
       gitDirectory,
       [
         `--git-dir=${gitDirectory}`,
         "--literal-pathspecs",
+        "--no-replace-objects",
         "-c",
         "core.bare=true",
+        "-c",
+        "mailmap.file=",
+        "-c",
+        "mailmap.blob=",
         "-c",
         "i18n.logOutputEncoding=UTF-8",
         ...args,
@@ -139,14 +127,43 @@ export async function ownerRepository(
         Buffer.byteLength(source) >= 3_000_000 ? null : parseCodeowners(source),
     };
   };
-  let codeowners: ReturnType<typeof loadCodeowners> | undefined;
+  let codeowners: Awaited<ReturnType<typeof loadCodeowners>> | undefined;
+  // Multiple findings may refer to the same file-only history window.
+  const histories = new Map<string, string[]>();
+  async function recentFileHistory(path: string) {
+    let history = histories.get(path);
+    if (!history) {
+      history = (
+        await git(
+          "log",
+          "-100",
+          "--no-merges",
+          "--no-use-mailmap",
+          "--no-show-signature",
+          "--no-notes",
+          "--no-decorate",
+          "-z",
+          "--format=%H%x00%an%x00%ae%x00%ct",
+          revision,
+          "--",
+          path,
+        )
+      ).split("\0");
+      histories.set(path, history);
+    }
+    return history;
+  }
   return {
     git,
+    recentFileHistory,
     revision,
     hasFile,
     shallow,
     // Keep the load lazy so failures remain inside per-finding error handling.
-    codeowners: () => (codeowners ??= loadCodeowners()),
+    codeowners: async () => {
+      if (codeowners === undefined) codeowners = await loadCodeowners();
+      return codeowners;
+    },
   };
 }
 
@@ -187,13 +204,15 @@ async function requireBoundMetadata(
 
 export async function collectOwnerEvidence(
   finding: OwnerFinding,
-  repository: Awaited<ReturnType<typeof ownerRepository>>,
-): Promise<OwnerContext> {
-  const { git, revision, hasFile, shallow } = repository;
+  repository: OwnerRepository,
+  scan: boolean,
+  warn?: (warning: string) => void,
+) {
+  const { revision, hasFile, shallow } = repository;
   const context: OwnerContext = {
     identities: [],
     evidence: [],
-    codeowner: null,
+    declaredOwners: [],
     limitations: [
       "Git authors are not verified tracker accounts or proof of current employment.",
     ],
@@ -210,16 +229,6 @@ export async function collectOwnerEvidence(
     );
   if (finding.locations.length === 0)
     context.limitations.push("No source locations were supplied.");
-  const identityIndex = (name: string, email: string) => {
-    const index = context.identities.findIndex(
-      (identity) => identity.email === email,
-    );
-    if (index !== -1) return index;
-    return context.identities.push({ name, email }) - 1;
-  };
-  const add = (item: Omit<OwnerEvidence, "id">) => {
-    context.evidence.push({ id: `e${context.evidence.length + 1}`, ...item });
-  };
   const locationsByPath = Map.groupBy(
     finding.locations,
     ({ path }) => normalizedScanRelativePath(path) ?? path,
@@ -235,13 +244,8 @@ export async function collectOwnerEvidence(
         if (!hasFile(path)) continue;
         const rule = codeownersForPath(codeowners.rules, path);
         if (rule === undefined) continue;
-        const owner = rule.owners[0];
-        if (owner === undefined) continue;
-        context.codeowner = owner;
-        context.limitations.push(
-          "CODEOWNERS identities are declarations; their existence and repository access are not verified.",
-        );
-        add({
+        if (rule.owners.length === 0) continue;
+        const citation = addOwnerEvidence(context, {
           kind: "codeowners",
           path: codeowners.path,
           commit: revision,
@@ -252,13 +256,98 @@ export async function collectOwnerEvidence(
           content: rule.rule,
           identityIndex: null,
         });
-        return context;
+        for (const owner of rule.owners)
+          context.declaredOwners.push({ owner: { ...owner }, citation });
       }
     }
   }
-  for (const [path, locations] of locationsByPath) {
+  if (context.declaredOwners.length > 0)
+    context.limitations.push(
+      "CODEOWNERS identities are declarations; their existence and repository access are not verified.",
+    );
+  if (scan || !context.declaredOwners.length) {
+    try {
+      await collectGitOwnerEvidence(
+        locationsByPath,
+        repository,
+        context,
+        stale,
+        scan,
+      );
+    } catch (error) {
+      if (!context.declaredOwners.length) throw error;
+      const warning = "Git owner lookup failed: " + errorMessage(error);
+      context.limitations.push(warning);
+      warn?.(warning);
+      return { context, gitComplete: false };
+    }
+  }
+  const gitComplete =
+    scan &&
+    new Set(
+      context.evidence
+        .filter((e) => e.commitTime !== undefined)
+        .map((e) => e.path),
+    ).size === locationsByPath.size;
+  return { context, gitComplete };
+}
+
+function addOwnerEvidence(
+  context: OwnerContext,
+  item: Omit<OwnerEvidence, "id">,
+): OwnerEvidence {
+  const evidence = { id: `e${context.evidence.length + 1}`, ...item };
+  context.evidence.push(evidence);
+  return evidence;
+}
+
+async function collectGitOwnerEvidence(
+  locationsByPath: Map<string, OwnerFinding["locations"]>,
+  repository: OwnerRepository,
+  context: OwnerContext,
+  stale: boolean,
+  scan: boolean,
+): Promise<void> {
+  const { git, revision, hasFile } = repository;
+  const identityIndex = (name: string, email: string) => {
+    const index = context.identities.findIndex(
+      // Scans deduplicate by email after selecting the most recent citation.
+      (identity) =>
+        identity.email === email && (!scan || identity.name === name),
+    );
+    if (index !== -1) return index;
+    return context.identities.push({ name, email }) - 1;
+  };
+  const add = (item: Omit<OwnerEvidence, "id">) =>
+    addOwnerEvidence(context, item);
+  for (const [path, matching] of locationsByPath) {
     if (!hasFile(path)) {
       context.limitations.push(`Not a regular file at HEAD: ${path}`);
+      continue;
+    }
+    const locations = stale ? [{ path }] : matching;
+    const lineLocations = locations.filter(
+      (location) => location.startLine !== undefined,
+    );
+    if (scan && !lineLocations.length) {
+      const history = await repository.recentFileHistory(path);
+      for (let i = 0; i + 3 < history.length; i += 4) {
+        const [commit, name, email, timestamp] = history.slice(i, i + 4) as [
+          string,
+          string,
+          string,
+          string,
+        ];
+        if (name && email.trim())
+          add({
+            kind: "history",
+            path,
+            commit,
+            commitTime: Number(timestamp),
+            content: "",
+            identityIndex: identityIndex(name, email),
+          });
+      }
       continue;
     }
     const source = await git("cat-file", "blob", `${revision}:${path}`);
@@ -267,8 +356,12 @@ export async function collectOwnerEvidence(
       continue;
     }
     const lines = source.replace(/\n$/u, "").split("\n");
-    for (const location of stale ? [{ path }] : locations) {
+    for (const location of scan ? lineLocations : locations) {
       const start = location.startLine ?? 1;
+      if (scan && (location.endLine ?? start) > lines.length)
+        throw new CodexSecurityError(
+          `Finding lines are outside the committed file: ${path}`,
+        );
       if (start > lines.length) {
         context.limitations.push(
           `Finding line is outside the committed file: ${path}:${start}`,
@@ -282,18 +375,19 @@ export async function collectOwnerEvidence(
       );
       const excerptStart = Math.max(1, start - 10);
       const excerptEnd = Math.min(lines.length, end + 10);
-      add({
-        kind: "source",
-        path,
-        commit: revision,
-        startLine: excerptStart,
-        endLine: excerptEnd,
-        content: lines
-          .slice(excerptStart - 1, excerptEnd)
-          .map((line, index) => `${excerptStart + index}: ${line}`)
-          .join("\n"),
-        identityIndex: null,
-      });
+      if (!scan)
+        add({
+          kind: "source",
+          path,
+          commit: revision,
+          startLine: excerptStart,
+          endLine: excerptEnd,
+          content: lines
+            .slice(excerptStart - 1, excerptEnd)
+            .map((line, index) => `${excerptStart + index}: ${line}`)
+            .join("\n"),
+          identityIndex: null,
+        });
       const blame = await git(
         "blame",
         "--line-porcelain",
@@ -308,7 +402,8 @@ export async function collectOwnerEvidence(
       let commit = "",
         name = "",
         email = "",
-        line = 0;
+        line = 0,
+        commitTime = 0;
       for (const value of blame.split("\n")) {
         const header = /^([a-f0-9]{40,64}) \d+ (\d+)(?: \d+)?$/u.exec(value);
         if (header) {
@@ -316,11 +411,14 @@ export async function collectOwnerEvidence(
           line = Number(header[2]);
         } else if (value.startsWith("author ")) name = value.slice(7);
         else if (value.startsWith("author-mail <")) email = value.slice(13, -1);
+        else if (value.startsWith("committer-time "))
+          commitTime = Number(value.slice(15));
         else if (value.startsWith("\t") && email.trim()) {
           const index = identityIndex(name, email);
           const previous = context.evidence.at(-1);
           if (
             previous?.kind === "blame" &&
+            previous.path === path &&
             previous.blameCommit === commit &&
             previous.identityIndex === index &&
             previous.endLine === line - 1
@@ -332,6 +430,7 @@ export async function collectOwnerEvidence(
               path,
               commit: revision,
               blameCommit: commit,
+              ...(scan && { commitTime }),
               startLine: line,
               endLine: line,
               content: `Authored in ${commit}.`,
@@ -341,6 +440,7 @@ export async function collectOwnerEvidence(
         }
       }
     }
+    if (scan) continue;
     const history = (
       await git(
         "log",
@@ -370,5 +470,4 @@ export async function collectOwnerEvidence(
         });
     }
   }
-  return context;
 }

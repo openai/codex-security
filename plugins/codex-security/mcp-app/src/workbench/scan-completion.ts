@@ -1,3 +1,5 @@
+import { scanRecipe } from "./scan-contract";
+import { verifyOwners } from "./scan-owners";
 import { storedCompletionWarnings } from "./scan-summary";
 import { hash } from "node:crypto";
 import { join } from "node:path";
@@ -6,7 +8,7 @@ import * as z from "zod/v4";
 import { recordSealedFindingUpdates } from "./finding-updates";
 import { canonicalManifestBytes } from "../contract-json";
 import { SealedContractError } from "../contract-values";
-import { isArray, isRecord } from "../record";
+import { asRecord, isArray, isRecord } from "../record";
 import {
   bindFinalizationInputs,
   prepareScanFinalization,
@@ -112,6 +114,7 @@ const schemas = {
   }),
   "complete-scan": z.strictObject({
     ...ids,
+    ownerSuggestions: z.boolean().optional(),
     threadId: z.string().optional(),
     turnId: z.string().optional(),
     costJson: z.string().optional(),
@@ -342,6 +345,15 @@ async function sealScanLocked(
             requireDependencyChainReview: !!scan.include_dependencies && !stop,
             allowMissingWriteups: true,
             draftDocuments,
+            verifyOwners:
+              !stop &&
+              scan.mode === "standard" &&
+              scan.launch_kind !== "import" &&
+              (scanRecipe(scan)?.ownerSuggestions ?? req.ownerSuggestions) ===
+                true
+                ? (findings, warnings) =>
+                    verifyOwners(db, scan, findings, warnings)
+                : undefined,
           }
         : {}),
     });
@@ -375,6 +387,12 @@ async function sealScanLocked(
   const { coverageRef: external, artifacts } = prepared.manifest.scan;
   const { surfaces } = prepared.coverage;
   const draftDigest = prepared.inputDigests.get("scan-manifest.json");
+  const hasOwners =
+    !completed &&
+    prepared.findings.findings.some(({ extensions }) => {
+      const hint = extensions?.["ownerSuggestion"];
+      return isRecord(hint) && ("suggestions" in hint || "revision" in hint);
+    });
   // Separate coverage already binds the deferred work. Inline publication
   // has to keep it alongside the selected checkpoint.
   let selection: Record<string, unknown> | undefined;
@@ -385,6 +403,7 @@ async function sealScanLocked(
         unlinkedFollowUp: unlinkedFollowUp(prepared.coverage),
       };
     else if (run) selection = {};
+    if (hasOwners) (selection ??= {}).ownerSuggestions = true;
   } else if (run && !stop) {
     selection = verifiedReviewUpdate(scan, "sha256:" + draftDigest);
     if (external && scan.finalized_review_json === null) {
@@ -411,6 +430,18 @@ async function sealScanLocked(
       throw Object.assign(error, { exitCode: 75 });
     }
     throw error;
+  }
+  if (!completed && prepared.wasSealed) {
+    // An artifact digest alone cannot prove who supplied the owners. Bind both
+    // their presence and the exact seal to the workbench's saved decision.
+    const saved = asRecord(JSON.parse(String(scan.finalized_review_json)));
+    if (
+      hasOwners !== (saved?.ownerSuggestions === true) ||
+      (hasOwners && saved?.manifestDigest !== "sha256:" + draftDigest)
+    )
+      throw new RecoverableContractError(
+        "The prepared owner suggestions could not be verified. Restore the original seal or save a new scan draft.",
+      );
   }
   for (const message of prepared.warnings) warn(message);
   // Attribute missing source to a citation only if both target checks agree.
@@ -474,13 +505,12 @@ async function sealScanLocked(
         saveSurfaceCount();
     });
   function beforeSeal(bytes: Buffer) {
-    if (!run || !selection || stop) return;
+    if ((!run && !hasOwners) || !selection || stop) return;
     const digestOf = (path: string) =>
       artifacts.find((row) => row.path === path)?.sha256;
-    const head = external
-      ? null
-      : readCompletionFile(dir, "checkpoint-head.json");
-    if (!external) {
+    const head =
+      !run || external ? null : readCompletionFile(dir, "checkpoint-head.json");
+    if (run && !external) {
       const chosen = head && completionDocument(head);
       // Old records omit the field. Null must never admit a later head.
       selection.checkpoint = chosen?.checkpoint ?? null;
@@ -488,17 +518,19 @@ async function sealScanLocked(
     }
     transaction(db, "BEGIN IMMEDIATE", () => {
       current();
-      saveSurfaceCount();
+      if (run) saveSurfaceCount();
       db.prepare("UPDATE scans SET finalized_review_json=? WHERE id=?").run(
         JSON.stringify({
           manifestDigest: "sha256:" + hash("sha256", bytes),
           ...selection,
-          pendingDraft: {
-            manifest: draftDigest,
-            findings: digestOf("findings.json"),
-            head: head && hash("sha256", head),
-            coverage: external ? digestOf(external) : undefined,
-          },
+          pendingDraft: run
+            ? {
+                manifest: draftDigest,
+                findings: digestOf("findings.json"),
+                head: head && hash("sha256", head),
+                coverage: external ? digestOf(external) : undefined,
+              }
+            : undefined,
         }),
         id,
       );

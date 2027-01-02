@@ -1,5 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
+import { suggestOwnersFromScan } from "../src/suggest-owners.js";
+import { mkdir, readFile, writeFile, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { ScanResult } from "../src/result.js";
 import { writeScanOwnerSuggestions } from "../src/scan-owner-suggestions.js";
@@ -49,6 +51,34 @@ async function fixture(mode: ScanResult["mode"]) {
     writeScanOwnerSuggestions(repository, scan, { restore }, options);
   return { root, revision, result, restore, startThread, write };
 }
+
+test.skipIf(process.platform === "win32")(
+  "owner lookup respects each concurrent campaign’s protected Git roots",
+  async () => {
+    const { root: repository } = await fixture("diff");
+    const sibling = await temporaryDirectory();
+    // The only candidate is an alias for the real Git. Its directory is
+    // selectable by one caller but belongs to the other caller's campaign.
+    const systemGit = Bun.which("git");
+    if (!systemGit) throw new Error("This fixture needs Git.");
+    await symlink(systemGit, join(sibling, "git"));
+    const prepare = () =>
+      suggestOwnersFromScan(repository, [], {
+        environment: { ...process.env, PATH: sibling },
+      });
+    const revision = git(repository, "rev-parse", "HEAD");
+    expect((await prepare()).revision).toBe(revision);
+    await Promise.all([
+      withProtectedExecutableRoots([repository, sibling], async () => {
+        await expect(prepare()).rejects.toThrow("Git is required");
+      }),
+      withProtectedExecutableRoots([repository], async () => {
+        expect((await prepare()).revision).toBe(revision);
+      }),
+    ]);
+    expect((await prepare()).revision).toBe(revision);
+  },
+);
 
 test("uses the diff head and service path to resolve colliding CODEOWNERS entries", async () => {
   const { root, revision, result, restore, startThread, write } =

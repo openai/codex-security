@@ -252,7 +252,7 @@ export const commands = {
   "prepare-scan-completion": command("scan-id", "claim-token"),
   "complete-scan": longCommand(
     "scan-id",
-    "model-thread-id claim-token cost-json thread-id turn-id",
+    "model-thread-id claim-token cost-json thread-id turn-id owner-suggestions",
   ),
   "finalize-scan-usage": command("scan-id thread-id turn-id", "turn-status", {
     choices: { "turn-status": ["completed", "interrupted", "failed"] },

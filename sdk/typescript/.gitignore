@@ -16,6 +16,10 @@
 /multi-pass/
 /src/artifact-format.ts
 /src/checkmarx-encoding.ts
+/src/codeowners.ts
+/src/git-objects.ts
+/src/owner-evidence.ts
+/src/owner-report.ts
 /src/contract-helpers.ts
 /src/contract-values.ts
 /src/executable-path.ts

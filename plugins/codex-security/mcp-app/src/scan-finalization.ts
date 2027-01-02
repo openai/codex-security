@@ -64,6 +64,10 @@ export interface FinalizationOptions {
   recoverUnsealed?: boolean;
   requireDependencyChainReview?: boolean;
   allowMissingWriteups?: boolean;
+  verifyOwners?: (
+    findings: FindingsDocument["findings"],
+    warnings: string[],
+  ) => Promise<void>;
   draftDocuments?: readonly [unknown, unknown, unknown];
   findingScope?: FindingScope;
   schemaDirectory?: string;
@@ -548,6 +552,21 @@ export async function prepareScanFinalization(
     }
     findings.findings = selected;
     if (!wasSealed) {
+      // A draft cannot supply verified results. Keep unrelated extension fields.
+      for (const { extensions } of selected) {
+        const hint = extensions?.["ownerSuggestion"];
+        if (extensions && isRecord(hint)) {
+          delete hint.suggestions;
+          delete hint.revision;
+          if (!Object.keys(hint).length) delete extensions["ownerSuggestion"];
+        }
+      }
+      if (
+        selected.length &&
+        scan.status === "completed" &&
+        scan.target.kind === "git_revision"
+      )
+        await options.verifyOwners?.(selected, warnings);
       const refs = supplementary(scan, coverage);
       if (options.requireDependencyChainReview) {
         scan.extensions = {

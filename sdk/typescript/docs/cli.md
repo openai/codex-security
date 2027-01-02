@@ -1000,12 +1000,18 @@ files marked `assume-unchanged` and preserves their Git index flags.
 `--owner-suggestions` writes optional `owner-suggestions.json` after a completed
 committed Git scan, using the same checkout, model, and reasoning effort. Owner
 errors leave the base scan completed. The JSON result includes
-`ownerSuggestionsPath` or `ownerSuggestionsError`; the sealed findings and
-manifest stay unchanged. This option is unsupported for working-tree and
-directory snapshots. It works with `--max-cost`: hints are recorded within the
-existing scan execution and budget, and the report is finalized without another
-model call. Missing hints abstain; invalid hints produce per-finding owner errors.
-Use the separate `suggest-owners` command for explicit owner-only jobs.
+`ownerSuggestionsPath` or `ownerSuggestionsError`. For Standard path scans the
+bundled plugin also saves verified candidates in
+`extensions.ownerSuggestion.suggestions` at first seal. Completion replay
+preserves the sealed bytes. Deep Scan and committed diffs use the separate
+report. Working-tree and directory snapshots are unsupported.
+
+Completion uses the checkout without another model call, including with
+`--max-cost`. It lists declared CODEOWNERS first, then checks Git blame for
+affected lines or the latest 100 non-merge commits per file-only location.
+When Git has evidence for every affected path, up to three distinct author
+emails follow in descending order of newest committer timestamp. Ties use
+email order.
 
 Repeat `--knowledge-base PATH` for context: UTF-8 text files (including JSON and
 SARIF), PDF, DOCX, or directories. Directory traversal skips other binary files;
@@ -3384,8 +3390,11 @@ external object stores such as `git clone --shared` are rejected.
 
 CODEOWNERS declarations take priority over Git history, following
 [GitHub's CODEOWNERS rules](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners).
-The last matching rule wins, and the command returns its first declared owner.
-Git history is the fallback when no declared owner applies.
+The last matching rule wins. Results include ranked `suggestions`. A matching
+declaration returns its owners without contributor inference. When there is no
+declaration, the command can recommend contributors from source, blame and
+history. The existing `owner` is the first suggestion. Git activity does not
+verify membership in a declared team.
 
 Results preserve IDs and report `identified`, `abstained`, or `error`. Identified
 owners include a declared GitHub user, team, or email, or an observed Git

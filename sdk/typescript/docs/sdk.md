@@ -324,11 +324,20 @@ committed Git scan then writes `owner-suggestions.json` using its finding IDs an
 frozen revision. The report does not alter sealed findings or assign users.
 Working-tree and directory snapshots are unsupported.
 
-The scan gathers optional owner hints within its existing session and budget.
-Report finalization applies CODEOWNERS and validates Git evidence without a new
-model call, including when `maxCostUsd` is set. Missing hints abstain; invalid
-hints produce per-finding errors. A report failure leaves the scan completed and
-sets `result.ownerSuggestionsError`; success sets `result.ownerSuggestionsPath`.
+For Standard path scans the bundled plugin records verified candidates in
+`extensions.ownerSuggestion.suggestions` and the scanned commit in
+`extensions.ownerSuggestion.revision` before the first seal. Replaying
+completion preserves those bytes. Deep Scan and committed diffs use the separate
+report. If verification stops early, completed decisions survive. A verified
+empty list means no candidate was identified.
+
+`suggestOwnersFromScan` now derives candidates from committed evidence even
+when a draft has no hint or supplies an invalid hint. CODEOWNERS come first.
+When every affected path has Git evidence, up to three Git authors follow,
+ordered by newest committer timestamp and then email. This requires no extra
+model call, including when `maxCostUsd` is set. A report failure leaves the scan
+completed and sets `result.ownerSuggestionsError`. Success sets
+`result.ownerSuggestionsPath`.
 For owner-only analysis, use `suggestOwners` or `suggest-owners`. Both use the
 same evidence validation and report code.
 
@@ -894,7 +903,9 @@ or `classifySeverityRecords()` with [host-provided execution](classify-severity-
 
 Use `suggest-owners` or the SDK's `suggestOwners()` to suggest contributors based
 on CODEOWNERS, source, and Git history. Declared owners take priority over Git
-contributors. Suggestions do not assign tickets. See
+contributors. Each result includes ranked `suggestions`. Its `owner`, `reason`,
+and `evidence` describe the first candidate when present. Suggestions do not
+assign tickets. See
 [owner suggestions](cli.md#suggest-finding-owners) for input and output examples.
 
 ### Read existing Cloud findings

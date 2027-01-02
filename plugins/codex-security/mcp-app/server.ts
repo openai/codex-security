@@ -1511,14 +1511,23 @@ export function createCodexSecurityServer(): McpServer {
 
   modelTools.write(
     "complete_codex_security_scan",
-    scanMutationSchema,
+    {
+      ...scanMutationSchema,
+      ownerSuggestions: z
+        .boolean()
+        .optional()
+        .describe(
+          "Check CODEOWNERS and Git history for optional owner suggestions before sealing a committed scan.",
+        ),
+    },
     "Complete Codex Security Scan",
     "On a completed scan, call again only if the user explicitly asks to retry or refresh supplemental validation. Finalization only for new scans: validate and seal already-authored scan-manifest.json and findings.json, generate report.md, index findings, and mark the scan complete. For an app-backed running scan, scan-manifest.json is an unsealed draft and must omit scan.artifacts; this tool supplies the exact workbench timestamps, seal, artifact digests, and derived finding identities. Call only after those canonical files exist; this tool does not create missing artifacts or run skipped phases. If it fails, surface the exact error and stop the current response without retrying completion or returning a final, no-findings, structured, or benchmark response.",
-    async ({ scanId, handoffClaimToken }, extra) => {
+    async ({ scanId, handoffClaimToken, ownerSuggestions }, extra) => {
       try {
         const threadId = threadIdFromExtra(extra);
         const completed = await workbench("complete-scan", {
           scanId,
+          ownerSuggestions,
           claimToken: handoffClaimToken,
           threadId,
           modelThreadId: threadId ?? "",

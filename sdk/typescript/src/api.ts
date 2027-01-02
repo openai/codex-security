@@ -4003,7 +4003,6 @@ export class CodexSecurity {
           hosted || options.maxCostUsd !== undefined || leadTeam !== undefined,
           customDiscovery?.prompt,
           modelProvider,
-          options.ownerSuggestions,
           severityRubric,
           standard,
         );
@@ -6900,7 +6899,6 @@ function scanPrompt(
   requireSdkCompletion = false,
   discoveryPrompt?: string,
   modelProvider?: unknown,
-  ownerSuggestions = false,
   severityRubric?: SeverityRubricSnapshot,
   standard = false,
 ): string {
@@ -6908,11 +6906,6 @@ function scanPrompt(
     skillName === "security-scan" ||
     requireSdkCompletion ||
     discoveryPrompt !== undefined;
-  const ownership = ownerSuggestions
-    ? [
-        "Record optional ownership evidence while finalizing each finding, within this scan's existing session and budget. Prefer CODEOWNERS declarations. Otherwise use Git blame/history for the affected committed source and record extensions.ownerSuggestion as {email, commit, reason}, using an observed contributor email, a full supporting commit hash, and a short explanation. Omit the hint when ownership is unclear. Never invent an identity, infer current employment, invoke a separate owner model/command, or start an ownership turn after the scan. Preserve hints in delegated finding results. Owner hints are optional and must not prevent recording security findings. The SDK validates hints against the checkout and writes owner-suggestions.json without inference.",
-      ]
-    : [];
   const knowledge = hasKnowledgeBase
     ? [
         knowledgeBasePriority(),
@@ -6941,7 +6934,6 @@ function scanPrompt(
       `Repository root: ${shellEnvironmentReference("CODEX_SECURITY_REPOSITORY")}`,
       targetDescription,
       ...targetInstructions,
-      ...ownership,
       ...rubric,
       ...additional,
       ...knowledge,
@@ -6960,7 +6952,6 @@ function scanPrompt(
       `Read ${skillPath} and follow that ${skillName} workflow. Resolve all of its plugin-relative references and helpers from ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT")}. This is the readable copy of the selected plugin; its installed cache under CODEX_HOME is intentionally denied.`,
     `For a Codex Security skill invoked by the assigned workflow, remove any codex-security: prefix from its name, read ${shellEnvironmentReference("CODEX_SECURITY_PLUGIN_ROOT", "/skills/<skill-name>/SKILL.md")}, and follow that file. Resolve its relative references from its directory. Give delegated workers the same readable skill paths. Load only skills required by the assigned workflow.`,
     "The following SDK scan runtime instructions supply startup, progress, checkpoint storage and completion for this scan. Run non-interactively in this terminal/chat workflow.",
-    ...ownership,
     ...(isBedrockProvider(modelProvider)
       ? [
           "This scan uses Amazon Bedrock with AWS authentication. Skip the ChatGPT account Daybreak access advisory, including get_codex_security_daybreak_access and get_tac_status; it does not check Bedrock model access or access to local scan results. OpenAI login is not required for this scan. Report any actual provider error unchanged.",

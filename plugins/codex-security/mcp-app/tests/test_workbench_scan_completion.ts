@@ -27,6 +27,101 @@ const { completionCommand } = (await importPluginSource(
 )) as typeof import("../src/workbench/scan-completion");
 const linux = { skip: process.platform !== "linux" };
 
+test(
+  "owner verification replaces draft candidates only at first seal",
+  linux,
+  async (t) => {
+    const { registerDraft, command, git, commit, targetPath } =
+      await createRepositoryHistory(t);
+    await writeFile(join(targetPath, "CODEOWNERS"), "* @first @backup\n");
+    git("add", "CODEOWNERS");
+    commit("-qm", "Declare owners");
+    const { scanId, scanDir, findings } = await registerDraft("owners");
+    const path = join(scanDir, "findings.json");
+    const draft = findings[0];
+    draft.locations = [{ path: "./fixture.py", startLine: 1 }];
+    draft.extensions = {
+      ownerSuggestion: {
+        revision: "draft",
+        suggestions: [{ owner: { handle: "unverified" } }],
+      },
+    };
+    await writeJson(path, { findings });
+    await command("complete-scan", { scanId, ownerSuggestions: true });
+    const bytes = await readFile(path);
+    const sealed = JSON.parse(bytes.toString()).findings[0].extensions
+      .ownerSuggestion;
+    assert.equal(sealed.revision, git("rev-parse", "HEAD").trim());
+    assert.deepEqual(
+      sealed.suggestions.map(
+        ({ owner }: { owner: { handle?: string; email?: string } }) =>
+          owner.handle ?? owner.email,
+      ),
+      ["first", "backup", "fixture@example.invalid"],
+    );
+    commit("--allow-empty", "-qm", "Advance HEAD");
+    await command("complete-scan", { scanId, ownerSuggestions: true });
+    assert.deepEqual(await readFile(path), bytes);
+  },
+);
+
+test(
+  "completion without owner suggestions discards forged results but keeps other extensions",
+  linux,
+  async (t) => {
+    const { registerDraft, command } = await createRepositoryHistory(t);
+    const { scanId, scanDir, findings } = await registerDraft("no-owners");
+    const path = join(scanDir, "findings.json");
+    findings[0].extensions = {
+      ownerSuggestion: {
+        revision: "draft",
+        suggestions: [{ owner: { handle: "forged" } }],
+        note: "unverified",
+      },
+      other: true,
+    };
+    await writeJson(path, { findings });
+    await command("complete-scan", { scanId });
+    const sealed = await readJson(path);
+    assert.deepEqual(sealed.findings[0].extensions, {
+      ownerSuggestion: { note: "unverified" },
+      other: true,
+    });
+  },
+);
+
+test(
+  "a prepared scan cannot gain unverified owners before indexing",
+  linux,
+  async (t) => {
+    const { registerDraft, command, git } = await createRepositoryHistory(t);
+    const { scanId, scanDir, manifest } = await registerDraft("prepared");
+    await command("prepare-scan-completion", { scanId });
+    const { canonicalManifestBytes } = await importSource(
+      "src/contract-json.ts",
+    );
+    const path = join(scanDir, "findings.json");
+    const edited = await readJson(path);
+    edited.findings[0].extensions = {
+      ownerSuggestion: {
+        revision: git("rev-parse", "HEAD").trim(),
+        suggestions: [{ owner: { handle: "forged" } }],
+      },
+    };
+    const bytes = canonicalManifestBytes(edited);
+    const replacement = await readJson(manifest);
+    replacement.scan.artifacts.find(
+      (row: { path: string }) => row.path === "findings.json",
+    ).sha256 = hash("sha256", bytes);
+    await writeFile(path, bytes);
+    await writeFile(manifest, canonicalManifestBytes(replacement));
+    await assert.rejects(
+      command("complete-scan", { scanId }),
+      /owner suggestions/i,
+    );
+  },
+);
+
 for (const candidate of [false, true])
   test(`an empty legacy coverage file keeps the registered inventory and ${candidate ? "candidate" : "finding"}`, async (t) => {
     const { registerDraft, openDatabase, state } =

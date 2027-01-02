@@ -13,11 +13,16 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { delimiter, join, relative } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { InvalidTargetError } from "../src/errors.js";
 import type { OwnerContext } from "../src/owner-evidence.js";
-import { suggestOwners, type OwnerFinding } from "../src/suggest-owners.js";
+import {
+  suggestOwners,
+  suggestOwnersFromScan,
+  type OwnerFinding,
+} from "../src/suggest-owners.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "owner-repository-");
@@ -72,7 +77,14 @@ function ownerContext(prompt: string): OwnerContext {
   return JSON.parse(prompt.split("\n\n").at(-1)!);
 }
 
-function ownerModel(decide: (context: OwnerContext) => unknown = chooseAlex) {
+function recommend(...suggestions: unknown[]) {
+  return { suggestions, reason: "Ranked contributors." };
+}
+
+function ownerModel(
+  decide: (context: OwnerContext) => unknown = (ctx) =>
+    recommend(chooseAlex(ctx)),
+) {
   return recordingCodex((_index: number, prompt: string) =>
     decide(ownerContext(prompt)),
   );
@@ -110,7 +122,7 @@ test("the restricted model sees UTF-8 committed source and contributor history u
     chosen.evidenceIds.push(
       context.evidence.find((item) => item.kind === "source")!.id,
     );
-    return chosen;
+    return recommend(chosen);
   });
   const input = { ...structuredClone(finding), occurrenceId: "occurrence-1" };
   const report = await suggestOwners(repo.path, [input], {
@@ -424,7 +436,7 @@ exec "$REAL_GIT" "$@"
   },
 );
 
-test("renamed-file hints require the cited author and original blame commit but display the checked-out line", async () => {
+test("renamed-file authors come from Git regardless of draft hints", async () => {
   const repo = await repository();
   const path = "record [1].ts";
   const email = "Alex@Example.test";
@@ -470,10 +482,7 @@ test("renamed-file hints require the cited author and original blame commit but 
     summary: finding.summary,
     findingId: "finding-" + index,
     occurrenceId: "occurrence-" + index,
-    locations: [
-      { path, startLine: 1, endLine: 2 },
-      { path, startLine: 3 },
-    ],
+    locations: [{ path, startLine: (index % 3) + 1 }],
     ...(ownerSuggestion && { extensions: { ownerSuggestion } }),
   }));
   const writer = {
@@ -492,27 +501,16 @@ test("renamed-file hints require the cited author and original blame commit but 
     options,
   );
   const report = JSON.parse(await readFile(output, "utf8"));
-  const blame = (line: number) => ({
-    kind: "blame",
-    path,
-    commit: revision,
-    startLine: line,
-    endLine: line,
-  });
-  expect(report.results).toMatchObject([
-    { status: "identified", owner: alex, evidence: [blame(1)] },
-    { status: "identified", owner: alex, evidence: [blame(2)] },
-    { status: "identified", owner: { ...alex, email }, evidence: [blame(3)] },
-    {
-      status: "identified",
-      owner: blair,
-      evidence: [{ kind: "history", path, commit: renameCommit }],
-    },
-    { status: "error", owner: null },
-    { status: "error", owner: null },
-    { status: "error", owner: null },
-    { status: "abstained", owner: null },
-  ]);
+  expect(report.results).toHaveLength(result.findings.findings.length);
+  for (const [index, item] of report.results.entries()) {
+    const line = (index % 3) + 1;
+    expect(item.status).toBe("identified");
+    expect(item.suggestions).toHaveLength(1);
+    expect(item.owner).toEqual(line === 3 ? { ...alex, email } : alex);
+    expect(item.evidence).toMatchObject([
+      { kind: "blame", path, commit: revision, startLine: line, endLine: line },
+    ]);
+  }
   expect(calls).toHaveLength(0);
 });
 
@@ -537,7 +535,10 @@ test("model decisions require an observed identity and its own citations; errors
     }),
   ];
   let index = 0;
-  const { codex } = ownerModel((ctx) => (invalid[index++] ?? chooseAlex)(ctx));
+  const { codex } = ownerModel((ctx) => {
+    const candidate = (invalid[index++] ?? chooseAlex)(ctx);
+    return typeof candidate === "string" ? candidate : recommend(candidate);
+  });
   const findings = Array.from({ length: invalid.length + 1 }, (_, index) => ({
     ...finding,
     findingId: String(index),
@@ -559,9 +560,8 @@ test("ignores stale line ranges, reports shallow history, and preserves model ab
   changeComment(repo);
   await writeFile(join(repo.path, ".git", "shallow"), `${repo.head()}\n`);
   const { codex, calls } = ownerModel(() => ({
-    identityIndex: -1,
+    suggestions: [],
     reason: "History is incomplete.",
-    evidenceIds: [],
   }));
   const report = await suggestOwners(
     repo.path,
@@ -631,7 +631,7 @@ test("committed CODEOWNERS follows priority across revisions and ignores symlink
     evidence: [{ path: "CODEOWNERS" }],
   });
 
-  const rule = "/hand*.ts @org/team @reviewer";
+  const rule = "/hand*.ts @org/team @reviewer alex@example.test";
   repo.write(github, "* @default\n" + rule);
   repo.git("rm", "--cached", github);
   repo.commitAll("Declare owners");
@@ -640,6 +640,11 @@ test("committed CODEOWNERS follows priority across revisions and ignores symlink
   expect(await owner()).toMatchObject({
     status: "identified",
     owner: { kind: "group", provider: "github", handle: "org/team" },
+    suggestions: [
+      { owner: { kind: "group", provider: "github", handle: "org/team" } },
+      { owner: { kind: "person", provider: "github", handle: "reviewer" } },
+      { owner: { kind: "person", email: "alex@example.test" } },
+    ],
     evidence: [
       {
         kind: "codeowners",
@@ -676,11 +681,13 @@ test("subdirectory lookups retain distinct root-relative names for Git inference
     'model="configured"\nmodel_reasoning_effort="low"\n',
   );
   const { codex, calls } = ownerModel((context) =>
-    chooseAlex(
-      context,
-      context.evidence.find((e) => e.kind === "source")?.path === nested
-        ? casey.email
-        : alex.email,
+    recommend(
+      chooseAlex(
+        context,
+        context.evidence.find((e) => e.kind === "source")?.path === nested
+          ? casey.email
+          : alex.email,
+      ),
     ),
   );
   const options = {
@@ -745,4 +752,168 @@ test("a declaration at GitHub's byte limit falls back to Git and a missing blob 
     { findingId: "second", status: "error", owner: null },
   ]);
   expect(calls).toHaveLength(1);
+});
+
+test("scan owner results keep every declared owner ahead of a conflicting Git hint", async () => {
+  const repo = await repository();
+  await writeFile(
+    join(repo.path, "CODEOWNERS"),
+    "/handler.ts @first @second\n",
+  );
+  repo.commitAll("Declare two owners");
+  const { codex, calls } = ownerModel();
+  const report = await suggestOwnersFromScan(
+    repo.path,
+    [
+      {
+        ...finding,
+        extensions: {
+          ownerSuggestion: {
+            email: "invalid@example.test",
+            commit: "0".repeat(40),
+            reason: "Unsupported hint",
+          },
+        },
+      },
+    ],
+    { codex },
+  );
+  expect(report.results[0]?.suggestions).toMatchObject([
+    { owner: { handle: "first" }, evidence: [{ kind: "codeowners" }] },
+    { owner: { handle: "second" }, evidence: [{ kind: "codeowners" }] },
+    { owner: { email: "alex@example.test" }, evidence: [{ kind: "blame" }] },
+  ]);
+  expect(calls).toHaveLength(0);
+});
+
+test("preserves the model's contributor ranking without CODEOWNERS", async () => {
+  const repo = await repository();
+  changeComment(repo);
+  const { codex } = ownerModel((context) => ({
+    suggestions: [
+      {
+        ...chooseAlex(context, "blair@example.test"),
+        reason: "Blair coordinates maintenance.",
+      },
+      {
+        ...chooseAlex(context, "alex@example.test"),
+        reason: "Alex implemented the handler.",
+      },
+    ],
+    reason: "Both contributors have relevant history.",
+  }));
+  const input = { ...finding, occurrenceId: "occurrence-one" };
+  const report = await suggestOwners(repo.path, [input], { codex });
+  const result = report.results[0]!;
+  expect(result).toMatchObject({
+    findingId: input.findingId,
+    occurrenceId: input.occurrenceId,
+    status: "identified",
+    owner: { name: blair.name, email: "blair@example.test" },
+  });
+  expect(result.suggestions.map(({ owner }) => owner)).toEqual([
+    { name: blair.name, email: "blair@example.test" },
+    { name: alex.name, email: "alex@example.test" },
+  ]);
+  expect(result.reason).toBe(result.suggestions[0]!.reason);
+  expect(result.evidence).toEqual(result.suggestions[0]!.evidence);
+  expect(
+    result.suggestions[0]!.evidence.every(({ kind }) => kind === "history"),
+  ).toBe(true);
+});
+
+test("collects one CODEOWNERS citation per distinct affected file", async () => {
+  const repo = await repository();
+  await writeFile(join(repo.path, "other.ts"), "export const other = 1;\n");
+  await writeFile(join(repo.path, "CODEOWNERS"), "* @example/maintainers\n");
+  repo.commitAll("Declare shared ownership");
+  const report = await suggestOwnersFromScan(repo.path, [
+    {
+      ...finding,
+      locations: [
+        ...finding.locations,
+        { path: "./handler.ts", startLine: 4, endLine: 5 },
+        { path: "other.ts" },
+      ],
+    },
+  ]);
+  const [result] = report.results;
+  expect(result!.suggestions).toHaveLength(1);
+  expect(result!.limitations.at(-1)).toContain("outside the committed file");
+  expect(result!.evidence.map(({ matchedPath }) => matchedPath)).toEqual([
+    "handler.ts",
+    "other.ts",
+  ]);
+});
+
+test("deduplicates citation IDs on the first model candidate", async () => {
+  const repo = await repository();
+  const { codex } = ownerModel((context) => {
+    const suggestion = chooseAlex(context);
+    suggestion.evidenceIds.push(...suggestion.evidenceIds);
+    return recommend(suggestion);
+  });
+  const report = await suggestOwners(repo.path, [finding], { codex });
+  const result = report.results[0]!;
+  expect(result.status).toBe("identified");
+  const ids = result.suggestions[0]!.evidence.map(({ id }) => id);
+  expect(ids).toEqual([...new Set(ids)]);
+  expect(result.evidence).toEqual(result.suggestions[0]!.evidence);
+});
+
+test("scan fallback ranks up to three distinct authors by committer time for ranges and file paths", async () => {
+  const repo = await repository();
+  const { codex, calls } = ownerModel();
+  const path = "handler.ts";
+  const file = join(repo.path, path);
+  const base = Number(repo.git("show", "-s", "--format=%ct", "HEAD"));
+  // Author dates run in the opposite direction. Repeated emails and equal
+  // committer timestamps exercise deduplication and the stable tiebreaker.
+  for (const [i, author] of ["zoe", "amy", "zoe", "lee"].entries()) {
+    await writeFile(file, (await readFile(file, "utf8")) + author + "\n");
+    execFileSync(
+      "git",
+      [
+        "-C",
+        repo.path,
+        "-c",
+        "user.name=" + author + i,
+        "-c",
+        "user.email=" + author + "@example.test",
+        "commit",
+        "--no-gpg-sign",
+        "-qam",
+        "Append source",
+      ],
+      {
+        env: {
+          ...process.env,
+          GIT_AUTHOR_DATE: String(base - i - 10) + " +0000",
+          GIT_COMMITTER_DATE: String(base + Math.min(i + 1, 3)) + " +0000",
+        },
+      },
+    );
+  }
+  repo.write(".mailmap", "Other <other@example.test> <lee@example.test>\n");
+  repo.git("config", "mailmap.file", join(repo.path, ".mailmap"));
+  const inputs = [
+    [{ path }],
+    [{ path, startLine: 1, endLine: 8 }],
+    [{ path }, { path: "missing.ts" }],
+  ].map((locations, index) => ({
+    ...finding,
+    findingId: String(index),
+    locations,
+  }));
+  const report = await suggestOwnersFromScan(repo.path, inputs, { codex });
+  for (const [index, kind] of ["history", "blame"].entries()) {
+    expect(report.results[index]!.suggestions).toMatchObject(
+      ["lee3", "zoe2", "amy1"].map((name) => ({
+        owner: { name, email: name.slice(0, -1) + "@example.test" },
+        evidence: [{ kind, path }],
+      })),
+    );
+  }
+  expect(report.results[2]!.suggestions).toEqual([]);
+  expect(calls).toHaveLength(0);
 });
