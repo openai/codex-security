@@ -16,7 +16,11 @@ import {
 import { delimiter, join, relative } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { InvalidTargetError } from "../src/errors.js";
-import type { OwnerContext } from "../src/owner-evidence.js";
+import {
+  ownerEvidenceCollector,
+  ownerRepository,
+  type OwnerContext,
+} from "../src/owner-evidence.js";
 import { suggestOwners, type OwnerFinding } from "../src/suggest-owners.js";
 import { useTestDirectory } from "./support/temporary-directories.js";
 
@@ -93,6 +97,83 @@ const dirLink = process.platform === "win32" ? "junction" : "dir";
 function at(path: string) {
   return { ...finding, findingId: path, locations: [{ path }] };
 }
+
+async function countingRepository(path: string, failOnce?: string) {
+  const repo = await ownerRepository(path, process.env);
+  const calls: string[] = [];
+  const git = async (...args: string[]) => {
+    calls.push(args[0]!);
+    if (args[0] === failOnce) {
+      failOnce = undefined;
+      throw new Error("Transient Git failure");
+    }
+    return repo.git(...args);
+  };
+  return { ...repo, git, calls };
+}
+
+test("repeated findings share Git reads but keep independent owner contexts", async () => {
+  const repo = await repository();
+  const git = await countingRepository(repo.path);
+  const inputs = Array.from({ length: 100 }, (_, i) => ({
+    ...finding,
+    findingId: String(i),
+  }));
+  const collect = ownerEvidenceCollector(git, inputs);
+  const first = await collect(inputs[0]!);
+  for (const input of inputs.slice(1)) {
+    const context = await collect(input);
+    expect(context).toEqual(first);
+    expect(context.identities[0]).not.toBe(first.identities[0]);
+    expect(context.evidence[0]).not.toBe(first.evidence[0]);
+  }
+  expect(git.calls).toEqual(["cat-file", "blame", "log"]);
+  await ownerEvidenceCollector(git, [finding])(finding);
+  expect(git.calls).toHaveLength(6);
+});
+
+test("mixed paths and effective blame ranges match separate owner lookups", async () => {
+  const repo = await repository();
+  repo.write("other.ts", originalSource);
+  changeComment(repo, { ...alex, email: alex.email.toUpperCase() });
+  const git = await countingRepository(repo.path);
+  const uncached = await ownerRepository(repo.path, process.env);
+  const path = "handler.ts";
+  const inputs = [
+    finding,
+    { ...finding, locations: [{ path: "other.ts" }, ...finding.locations] },
+    { ...finding, locations: [{ path: "./handler.ts", startLine: 1 }] },
+    at(path),
+    { ...finding, sourceRevision: "stale" },
+    { ...finding, locations: [{ path, startLine: 1, endLine: 99 }] },
+    { ...finding, locations: [{ path, startLine: 99 }] },
+    finding,
+  ];
+  const collect = ownerEvidenceCollector(git, inputs);
+  for (const input of inputs) {
+    expect(await collect(input)).toEqual(
+      await ownerEvidenceCollector(uncached, [input])(input),
+    );
+  }
+  expect(git.calls.filter((call) => call === "cat-file")).toHaveLength(2);
+  expect(git.calls.filter((call) => call === "blame")).toHaveLength(5);
+  expect(git.calls.filter((call) => call === "log")).toHaveLength(2);
+});
+
+test.each(["cat-file", "blame", "log"])(
+  "a failed %s is retried for the next finding",
+  async (command) => {
+    const repo = await repository();
+    const git = await countingRepository(repo.path, command);
+    const collect = ownerEvidenceCollector(git, [finding, finding, finding]);
+    await expect(collect(finding)).rejects.toThrow("Transient Git failure");
+    const recovered = await collect(finding);
+    expect(recovered.identities).toEqual([alex]);
+    expect(await collect(finding)).toEqual(recovered);
+    expect(git.calls.filter((call) => call === command)).toHaveLength(2);
+    expect(git.calls).toHaveLength(4);
+  },
+);
 
 test("the restricted model sees UTF-8 committed source and contributor history under a foreign Git encoding", async () => {
   const repo = await repository();
@@ -737,7 +818,17 @@ test("a declaration at GitHub's byte limit falls back to Git and a missing blob 
   expect(owner.owner).toEqual(alex);
   expect(owner.limitations.join(" ")).toContain("3 MB");
   const blob = repo.git("rev-parse", "HEAD:CODEOWNERS");
-  await rm(join(repo.path, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
+  const object = join(
+    repo.path,
+    ".git",
+    "objects",
+    blob.slice(0, 2),
+    blob.slice(2),
+  );
+  const git = await ownerRepository(repo.path, process.env);
+  const bytes = await readFile(object);
+  await rm(object);
+  await expect(git.codeowners()).rejects.toThrow();
   expect((await resolve([])).results).toEqual([]);
   const second = { ...finding, findingId: "second" };
   expect((await resolve([finding, second])).results).toMatchObject([
@@ -745,4 +836,6 @@ test("a declaration at GitHub's byte limit falls back to Git and a missing blob 
     { findingId: "second", status: "error", owner: null },
   ]);
   expect(calls).toHaveLength(1);
+  await writeFile(object, bytes);
+  expect(await git.codeowners()).toMatchObject({ path: "CODEOWNERS" });
 });

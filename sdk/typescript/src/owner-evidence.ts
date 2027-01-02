@@ -139,14 +139,17 @@ export async function ownerRepository(
         Buffer.byteLength(source) >= 3_000_000 ? null : parseCodeowners(source),
     };
   };
-  let codeowners: ReturnType<typeof loadCodeowners> | undefined;
+  let codeowners: Awaited<ReturnType<typeof loadCodeowners>> | undefined;
   return {
     git,
     revision,
     hasFile,
     shallow,
     // Keep the load lazy so failures remain inside per-finding error handling.
-    codeowners: () => (codeowners ??= loadCodeowners()),
+    codeowners: async () => {
+      if (codeowners === undefined) codeowners = await loadCodeowners();
+      return codeowners;
+    },
   };
 }
 
@@ -185,9 +188,51 @@ async function requireBoundMetadata(
   }
 }
 
-export async function collectOwnerEvidence(
+type OwnerRepository = Awaited<ReturnType<typeof ownerRepository>>;
+
+interface FileEvidence {
+  lines?: string[];
+  path: string;
+  remaining: number;
+  blame?: { range: string; text: string };
+  history?: string[];
+}
+
+function locationPath({ path }: OwnerFinding["locations"][number]) {
+  return normalizedScanRelativePath(path) ?? path;
+}
+
+/** Share only successful Git reads for this request's fixed checkout revision. */
+export function ownerEvidenceCollector(
+  repository: OwnerRepository,
+  findings: readonly OwnerFinding[],
+) {
+  const files = new Map<string, FileEvidence>();
+  for (const { locations } of findings) {
+    for (const location of locations) {
+      const path = locationPath(location);
+      const file = files.get(path);
+      if (file) file.remaining++;
+      else files.set(path, { path, remaining: 1 });
+    }
+  }
+  return (finding: OwnerFinding) => {
+    const groups = Map.groupBy(finding.locations, (location) =>
+      files.get(locationPath(location))!,
+    );
+    // Only the current call needs to retain files at their last occurrence.
+    for (const [file, locations] of groups) {
+      file.remaining -= locations.length;
+      if (!file.remaining) files.delete(file.path);
+    }
+    return collectOwnerEvidence(finding, repository, groups);
+  };
+}
+
+async function collectOwnerEvidence(
   finding: OwnerFinding,
-  repository: Awaited<ReturnType<typeof ownerRepository>>,
+  repository: OwnerRepository,
+  locationsByPath: Map<FileEvidence, OwnerFinding["locations"]>,
 ): Promise<OwnerContext> {
   const { git, revision, hasFile, shallow } = repository;
   const context: OwnerContext = {
@@ -220,10 +265,6 @@ export async function collectOwnerEvidence(
   const add = (item: Omit<OwnerEvidence, "id">) => {
     context.evidence.push({ id: `e${context.evidence.length + 1}`, ...item });
   };
-  const locationsByPath = Map.groupBy(
-    finding.locations,
-    ({ path }) => normalizedScanRelativePath(path) ?? path,
-  );
   const codeowners = await repository.codeowners();
   if (codeowners !== null) {
     if (codeowners.rules === null) {
@@ -231,13 +272,13 @@ export async function collectOwnerEvidence(
         "CODEOWNERS meets or exceeds GitHub's 3 MB file-size limit and was ignored.",
       );
     } else {
-      for (const path of locationsByPath.keys()) {
+      for (const { path } of locationsByPath.keys()) {
         if (!hasFile(path)) continue;
         const rule = codeownersForPath(codeowners.rules, path);
         if (rule === undefined) continue;
         const owner = rule.owners[0];
         if (owner === undefined) continue;
-        context.codeowner = owner;
+        context.codeowner = { ...owner };
         context.limitations.push(
           "CODEOWNERS identities are declarations; their existence and repository access are not verified.",
         );
@@ -256,17 +297,24 @@ export async function collectOwnerEvidence(
       }
     }
   }
-  for (const [path, locations] of locationsByPath) {
+  for (const [file, locations] of locationsByPath) {
+    const { path } = file;
     if (!hasFile(path)) {
       context.limitations.push(`Not a regular file at HEAD: ${path}`);
       continue;
     }
-    const source = await git("cat-file", "blob", `${revision}:${path}`);
-    if (!source || source.includes("\0")) {
+    if (!file.lines) {
+      const source = await git("cat-file", "blob", `${revision}:${path}`);
+      file.lines =
+        !source || source.includes("\0")
+          ? []
+          : source.replace(/\n$/u, "").split("\n");
+    }
+    const { lines } = file;
+    if (lines.length === 0) {
       context.limitations.push(`Source is empty or binary: ${path}`);
       continue;
     }
-    const lines = source.replace(/\n$/u, "").split("\n");
     for (const location of stale ? [{ path }] : locations) {
       const start = location.startLine ?? 1;
       if (start > lines.length) {
@@ -294,22 +342,27 @@ export async function collectOwnerEvidence(
           .join("\n"),
         identityIndex: null,
       });
-      const blame = await git(
-        "blame",
-        "--line-porcelain",
-        "--no-textconv",
-        "--ignore-revs-file=",
-        "-L",
-        `${start},${end}`,
-        revision,
-        "--",
-        path,
-      );
+      const range = `${start},${end}`;
+      // Porcelain output can dwarf the file. Keep only its last range.
+      if (file.blame?.range !== range) {
+        const text = await git(
+          "blame",
+          "--line-porcelain",
+          "--no-textconv",
+          "--ignore-revs-file=",
+          "-L",
+          range,
+          revision,
+          "--",
+          path,
+        );
+        file.blame = { range, text };
+      }
       let commit = "",
         name = "",
         email = "",
         line = 0;
-      for (const value of blame.split("\n")) {
+      for (const value of file.blame.text.split("\n")) {
         const header = /^([a-f0-9]{40,64}) \d+ (\d+)(?: \d+)?$/u.exec(value);
         if (header) {
           commit = header[1]!;
@@ -341,7 +394,7 @@ export async function collectOwnerEvidence(
         }
       }
     }
-    const history = (
+    const history = (file.history ??= (
       await git(
         "log",
         "--no-use-mailmap",
@@ -354,7 +407,7 @@ export async function collectOwnerEvidence(
         "--",
         path,
       )
-    ).split("\0");
+    ).split("\0"));
     for (let index = 0; index + 4 < history.length; index += 5) {
       const [commit, name, email, date, subject] = history.slice(
         index,

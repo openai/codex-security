@@ -3,7 +3,7 @@ import { z } from "zod";
 import { configuredCodexHome } from "./auth.js";
 import {
   ownerRepository,
-  collectOwnerEvidence,
+  ownerEvidenceCollector,
   type OwnerEvidence,
   type OwnerContext,
   type OwnerIdentity,
@@ -136,6 +136,7 @@ export async function suggestOwnersInternal(
     reasoningEffort,
     results: [],
   };
+  const collectEvidence = ownerEvidenceCollector(git, inputs);
   for (const finding of inputs) {
     options.signal?.throwIfAborted();
     const result: OwnerSuggestion = {
@@ -149,7 +150,7 @@ export async function suggestOwnersInternal(
     };
     report.results.push(result);
     try {
-      const context = await collectOwnerEvidence(finding, git);
+      const context = await collectEvidence(finding);
       result.limitations = context.limitations;
       if (context.codeowner !== null) {
         result.owner = context.codeowner;
