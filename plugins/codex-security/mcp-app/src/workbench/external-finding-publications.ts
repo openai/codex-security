@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { requireRepository, requireText } from "./external-findings";
+import { findingRepository } from "./external-checkout";
 import { transaction } from "./transaction";
 
 export interface ExternalPublicationLinks {
@@ -30,6 +31,11 @@ export function recordExternalFindingPublications(
   return transaction(database, "BEGIN IMMEDIATE", () => {
     // The reviewed version may have been superseded during upload. Every
     // positive revision through the current version existed in this repository.
+    const repository = findingRepository(
+      database,
+      input.repository,
+      "publication",
+    );
     const lookup = database.prepare(
       "SELECT 1 FROM external_source_reports WHERE id = ? AND repository = ? AND version >= ?",
     );
@@ -53,7 +59,7 @@ export function recordExternalFindingPublications(
       if (
         !Number.isSafeInteger(version) ||
         version < 1 ||
-        !lookup.get(id, input.repository, version)
+        !lookup.get(id, repository, version)
       )
         throw new Error(
           `No finding ${id} at version ${version} in the selected repository.`,
@@ -92,10 +98,11 @@ export function listExternalFindingPublications(
        ${input.id === undefined ? "" : "AND p.finding_id = ?"}
        ORDER BY p.created_at DESC, p.receipt_id, p.finding_id`,
   );
+  const repository = findingRepository(database, input.repository, "history");
   const rows =
     input.id === undefined
-      ? query.all(input.repository)
-      : query.all(input.repository, input.id);
+      ? query.all(repository)
+      : query.all(repository, input.id);
   return {
     publications: rows.map(({ cloudFindingId, ...row }) => ({
       ...row,

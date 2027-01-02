@@ -1273,37 +1273,6 @@ describe("rolling release reconciliation", () => {
     });
   });
 
-  test.each(["chore(release): 0.1.24", "release: prepare a release"])(
-    "does not touch another %s PR",
-    async (title) => {
-      const fixture = new Fixture();
-      fixture.merge("feat: initial feature");
-      const manual = fixture.github.addPull(
-        "manual-release",
-        title,
-        fixture.head()!,
-      );
-      const held = await fixture.run();
-      expect(held.action).toBe("held");
-      expect(held.reason).toContain(`#${manual.number}`);
-      expect(fixture.github.writes).toHaveLength(0);
-    },
-  );
-
-  test("does not create a duplicate when a manual release PR opens during preparation", async () => {
-    const fixture = new Fixture();
-    fixture.merge("feat: initial feature");
-    fixture.github.after.set("POST git/refs", () => {
-      fixture.github.addPull(
-        "manual-release",
-        "release: prepare a manual release",
-        fixture.head()!,
-      );
-    });
-    expect((await fixture.run()).action).toBe("held");
-    expect(fixture.github.open).toHaveLength(1);
-  });
-
   test("respects deletions of notes on the proposal and optional metadata on main", async () => {
     const { fixture, first } = await Fixture.withInitialPull();
     fixture.commit(
@@ -1481,28 +1450,43 @@ describe("release proposal pauses", () => {
     expect(fixture.head(first.plan.branch)).toBe(first.headSha!);
   });
 
-  test.each(["new", "existing"])(
-    "pauses before writing a %s release branch when another release opens",
-    async (proposal) => {
-      const hasPull = proposal === "existing";
-      const fixture = new Fixture();
-      fixture.merge("feat: initial feature");
-      const first = hasPull ? await fixture.run() : null;
-      if (first) fixture.merge("fix: later fix");
-      const branch = first?.plan.branch ?? "release/next-0.1.23";
-      const previousHead = fixture.head(branch);
-      fixture.github.after.set("POST git/commits", () => {
-        fixture.github.addPull(
-          "manual-release",
-          "release: prepare a manual release",
-          fixture.head()!,
-        );
-      });
+  const manualTitle = "release: prepare a manual release";
+  test.each([
+    ["new", "before planning", "chore(release): 0.1.24"],
+    ["new", "before planning", "release: prepare a release"],
+    ["new", "POST git/commits", manualTitle],
+    ["new", "POST git/refs", manualTitle],
+    ["existing", "POST git/commits", manualTitle],
+  ] as const)(
+    "pauses a competing release (%s proposal, %s, %s)",
+    async (proposal, boundary, title) => {
+      const initial =
+        proposal === "existing" ? await Fixture.withInitialPull() : undefined;
+      const fixture = initial?.fixture ?? new Fixture();
+      const main = fixture.merge(
+        initial ? "fix: later fix" : "feat: initial feature",
+      );
+      const { github } = fixture;
+      let writes = 0;
+      let number: number | undefined;
+      const open = () => {
+        writes = github.writes.length;
+        number = github.addPull("manual-release", title, main).number;
+      };
+      if (boundary === "before planning") open();
+      else github.after.set(boundary, open);
+
       const held = await fixture.run();
       expect(held.action).toBe("held");
       expect(held.reason).toContain("Another release PR");
-      expect(fixture.head(branch)).toBe(previousHead);
-      expect(fixture.github.open).toHaveLength(hasPull ? 2 : 1);
+      expect(held.reason).toContain(`#${number}`);
+      expect(github.open).toHaveLength(initial ? 2 : 1);
+      expect(github.writes).toHaveLength(writes);
+      expect(fixture.head("release/next-0.1.23")).toBe(
+        boundary === "POST git/refs"
+          ? held.headSha!
+          : (initial?.first.headSha ?? null),
+      );
     },
   );
 });

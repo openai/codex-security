@@ -1,3 +1,4 @@
+import { gitFixtureEnv } from "./support/git-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -16,7 +17,8 @@ const { activeClaim } = await importSource(
 async function fixture(t: TestContext, format = "sha1") {
   const dirs = testDirectories(t);
   const root = await dirs.create("patch-");
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: root, env: gitFixtureEnv() });
   git("init", "-q", "--object-format=" + format);
   const target = join(root, "nested", "target");
   await mkdir(target, { recursive: true });

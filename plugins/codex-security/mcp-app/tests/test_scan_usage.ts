@@ -306,6 +306,9 @@ test(
     ]);
     await unlink(parent);
     await mkdir(receipts, { recursive: true });
+    // The complete child rollout covers an SDK attempt with no usage.
+    await writeReceipt(receipts, null);
+    assert.equal((await collect()).coverage, "complete");
     const receipt = (usage: typeof tokens) => writeReceipt(receipts, usage);
     // Three other threads contribute five tokens each. Overflow can occur
     // within the worker subtotal or only after adding the parent threads.
@@ -331,6 +334,11 @@ test(
     graph.exec(
       "INSERT INTO thread_spawn_edges VALUES('owner','linked'), ('child','owner')",
     );
+    await compare(partialRuntime);
+    // An existing index without the session tables also leaves SDK receipts usable.
+    env.CODEX_STATE_DB = join(state, "state_9.sqlite");
+    await compare(sdkOnly);
+    graph.prepare("VACUUM INTO ?").run(env.CODEX_STATE_DB);
     await compare(partialRuntime);
     env.CODEX_STATE_DB = join(state, "absent");
     await compare(sdkOnly);
@@ -983,10 +991,9 @@ for (const [name, leadSources, phase, validationThreadId, total, count] of [
         reviewState: { surfaces: [], deferred: [] },
       },
     });
-    const { scan } = await command("complete-scan", {
-      scanId,
-      costJson: JSON.stringify({ usage: live }),
-    });
+    // An explicit validator is a parent even when its directory is indexed.
+    assert.equal(live.byRole.parent.totalTokens, validationThreadId ? 40 : 10);
+    const { scan } = await command("complete-scan", { scanId });
     for (const usage of [live, scan.usage]) {
       assert.equal(usage.coverage, "complete");
       assert.equal(usage.totalTokens, total);
