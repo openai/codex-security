@@ -26,10 +26,13 @@ import {
 } from "./artifact-validation.js";
 import {
   scanDraftInputSchema,
+  parsePersistedScanDraft,
   type DeepScanPublication,
   findingsWithinScope,
   type ScanDraftInput,
 } from "../artifact-scan-draft.js";
+import { isWithin } from "../windows-path.js";
+import { readUnfinishedDraft } from "../workbench/worker-checkpoint.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
 import { DeepScanWorkerRunner } from "./worker-runner.js";
 import type { AcceptedDiscovery, DiscoveryOutcome } from "./worker-runner.js";
@@ -695,6 +698,9 @@ export class DeepScanCoordinator {
       persisted.filter((w) => w.mergeState === "merged").map((w) => w.id),
     );
     let batch = accepted.filter((w) => !merged.has(w.id));
+    const unfinished = persisted
+      .filter((w) => w.kind === "discovery" && w.status === "canceled")
+      .map((w) => w.artifactDir);
     const checkpointNumber = (resultPath: string) =>
       workerLabelSequence(
         relative(this.artifacts.dedupRoot, resultPath).split(sep)[0]!,
@@ -835,6 +841,8 @@ export class DeepScanCoordinator {
           !deadline.aborted && streak >= config.stopAfterNoNew
             ? "saturated"
             : "capped";
+        // At the time limit the workbench keeps these findings itself.
+        if (!deadline.aborted) this.noteUnmergedFindings(result, unfinished);
         return { reason, result: resultPath ? result : undefined, resultPath };
       }
 
@@ -858,6 +866,7 @@ export class DeepScanCoordinator {
           acceptedCount++;
         } else if (outcome.status === "failed") {
           recordOutcome({ kind: outcome.kind, message: outcome.error.message });
+          unfinished.push(outcome.artifactDir);
           this.log({
             event: "discovery_worker_replaced",
             scanId,
@@ -870,6 +879,39 @@ export class DeepScanCoordinator {
           );
         }
       }
+    }
+  }
+
+  // A completed scan reports only merged findings. Say where a worker that
+  // never finished left others so the user can still review them.
+  private noteUnmergedFindings(result: ScanUnion, outputs: string[]) {
+    const { scanDir, workersRoot } = this.artifacts;
+    for (const output of outputs) {
+      let note: string;
+      const worker = `Discovery worker ${basename(dirname(output))} stopped before finishing its review.`;
+      try {
+        if (!isWithin(workersRoot, output))
+          throw new Error(
+            "Discovery worker output is outside the workers directory.",
+          );
+        const saved = readUnfinishedDraft(scanDir, output);
+        if (!saved) continue;
+        const draft = parseStoredScanDraft(
+          saved.value,
+          "Unfinished discovery worker",
+          this.state.scanId,
+          parsePersistedScanDraft,
+        );
+        const count = this.scopedFindings(draft).length;
+        if (!count) continue;
+        // Deadline recovery can still publish these findings after this draft.
+        note = `Review its ${count} saved finding${count === 1 ? "" : "s"} in ${saved.path}.`;
+      } catch (error) {
+        this.logFailure("unfinished_worker_unreadable", error);
+        note = "Its saved results could not be read.";
+      }
+      result.scope ??= {};
+      (result.scope.limitations ??= []).push(`${worker} ${note}`);
     }
   }
 

@@ -1848,6 +1848,11 @@ runs. On resume, a scan capped at three can start a fourth run to replace
 one interrupted by coordinator shutdown.
 `--max-time` stops discovery and returns the findings from completed scans.
 
+When discovery stops after enough scans with no new findings or reaches the run
+limit, only merged findings count toward the results and `--fail-on-severity`.
+If an unfinished worker saved findings in scope, the report's limitations point
+to its last saved draft or say the draft could not be read.
+
 For TypeScript, see the [SDK Deep Scan example](sdk.md#configure-deep-scans).
 
 Configure Deep Scan in the project file's `scan.deep` settings or use the legacy

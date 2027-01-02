@@ -8,7 +8,7 @@ import {
 } from "../artifact-scan-draft";
 import { contractJson } from "../contract-json";
 import { isRecord } from "../record";
-import type { openScanReadRoot } from "../scan-read-root";
+import { openScanReadRoot } from "../scan-read-root";
 import {
   readCompletionArtifact,
   type CompletionScan,
@@ -17,6 +17,7 @@ import {
 import { checkpointSnapshot, completionDocument } from "./completion-parent";
 import { scanContract } from "./scan-contract";
 import { deadlineHistory } from "./deep-worker-history";
+import { getWorkerOutputs } from "./worker-archives";
 import type { Observations } from "./worker-observation";
 
 type Fields = Record<string, unknown>;
@@ -113,6 +114,65 @@ function read(
   };
 }
 
+const checkpointName = /^[0-9a-f]{64}\.json$/u;
+
+// The writer names compact JSON. Older checkpoints used the original bytes.
+function matchesCheckpoint(
+  name: string,
+  saved: { value: Fields; data: Buffer },
+) {
+  return (
+    scanDraftCheckpointName(saved.value) === name ||
+    hash("sha256", saved.data) + ".json" === name
+  );
+}
+
+function checkpointFiles(root: Root, path: string) {
+  // The atomic writer can leave an unpromoted .<uuid>.tmp on interruption.
+  return root
+    .readOptionalDirectory(path + "/checkpoints")
+    .map((item) => item.name.toString())
+    .filter((name) => !(name.startsWith(".") && name.endsWith(".tmp")))
+    .sort();
+}
+
+// A failed attempt can leave its selected checkpoint without result.json.
+// A later attempt with no draft leaves the previous selection in force.
+export function readUnfinishedDraft(dir: string, artifactDir: string) {
+  const root = openScanReadRoot(dir, true);
+  try {
+    const outputs = getWorkerOutputs(
+      dir,
+      { kind: "discovery", artifactDir, attempt: 0 },
+      root,
+    );
+    if (!outputs) throw new Error("Invalid discovery worker output.");
+    function checkpoint(path: string, name: unknown) {
+      if (typeof name !== "string" || !checkpointName.test(name))
+        throw new Error("Invalid worker checkpoint head.");
+      const saved = read(dir, path + "/checkpoints/" + name);
+      if (!saved || !matchesCheckpoint(name, saved))
+        throw new Error("Missing or changed worker checkpoint.");
+      return saved;
+    }
+    outputs.sort((a, b) => b.attempt - a.attempt);
+    for (const { path } of outputs) {
+      const head = read(dir, path + "/checkpoint-head.json");
+      if (head) return checkpoint(path, head.value.checkpoint);
+      const result = read(dir, path + "/result.json");
+      if (result) return result;
+    }
+    // A loose checkpoint from an interrupted write cannot replace an earlier selection.
+    for (const { path } of outputs) {
+      const files = checkpointFiles(root, path);
+      if (files.length > 1) throw new Error("Ambiguous worker checkpoints.");
+      if (files.length) return checkpoint(path, files[0]);
+    }
+  } finally {
+    root.close();
+  }
+}
+
 export function selectWorkerCheckpoint(
   scan: CompletionScan,
   root: Root,
@@ -124,17 +184,8 @@ export function selectWorkerCheckpoint(
   unfinished: boolean,
 ) {
   const dir = String(scan.scan_dir);
-  function names(suffix: string) {
-    return root
-      .readOptionalDirectory(path + "/" + suffix)
-      .map((item) => item.name.toString())
-      .sort();
-  }
   const head = read(dir, path + "/checkpoint-head.json");
-  // The atomic writer can leave an unpromoted .<uuid>.tmp on interruption.
-  const files = names("checkpoints").filter(
-    (name) => !(name.startsWith(".") && name.endsWith(".tmp")),
-  );
+  const files = checkpointFiles(root, path);
   // A stopped worker may have only partially written its live result. The
   // checkpoint and its head still have to pass the normal selection checks.
   const result = read(dir, path + "/result.json", (error, data) => {
@@ -144,7 +195,9 @@ export function selectWorkerCheckpoint(
     }
     return files.length > 0 && error instanceof SyntaxError;
   });
-  const snapshots = names("checkpoint-heads");
+  const snapshots = root
+    .readOptionalDirectory(path + "/checkpoint-heads")
+    .map((item) => item.name.toString());
   if (
     snapshots.length > 1 ||
     (!head && (snapshots.length || (!deadline && files.length > 1))) ||
@@ -158,7 +211,7 @@ export function selectWorkerCheckpoint(
     typeof head?.value.checkpoint === "string"
       ? head.value.checkpoint
       : files[0];
-  if (files.some((file) => !/^[0-9a-f]{64}\.json$/u.test(file))) return;
+  if (files.some((file) => !checkpointName.test(file))) return;
   let claim = result && workerReceiptClaim(result.value);
   const scope = claim && files.length ? scanContract(scan).scope : undefined;
   const projected =
@@ -177,14 +230,7 @@ export function selectWorkerCheckpoint(
       !head ||
       (file !== name &&
         BigInt(entry.observedAtNs) >= BigInt(head.observedAtNs));
-    // Accept compact JSON names from the writer and legacy raw-byte names.
-    if (
-      deadline &&
-      unselected &&
-      scanDraftCheckpointName(entry.value) !== file &&
-      hash("sha256", data) + ".json" !== file
-    )
-      return;
+    if (deadline && unselected && !matchesCheckpoint(file, saved)) return;
     if (
       claim &&
       ((claim.name === file && data.toString() === claim.contents) ||
