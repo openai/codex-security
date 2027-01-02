@@ -1,4 +1,4 @@
-import { gitText } from "../scripts/git.mjs";
+import { fixtureGit } from "./support/git-fixture.mjs";
 import { replaceEnvironment } from "./support/environment.ts";
 import { readJsonLines } from "./support/json.ts";
 import { after, test } from "node:test";
@@ -619,17 +619,7 @@ async function createFixture(versioned = false) {
   const scanRoot = path.join(root, "scan output");
   await mkdir(repoRoot);
   await mkdir(scanRoot);
-  const git = (...args: string[]) =>
-    gitText(
-      [
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.com",
-        ...args,
-      ],
-      { cwd: repoRoot },
-    ).trim();
+  const git = (...args: string[]) => fixtureGit(repoRoot, args);
   if (versioned) git("init", "-q");
   return {
     root,

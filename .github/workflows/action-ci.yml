@@ -115,6 +115,11 @@ jobs:
           node --test --test-reporter=../.github/scripts/require_native_report.mts
           --test-name-pattern="^read-only fallback accepts"
           tests/results.test.ts
+      - name: Check scan paths and reports on Windows
+        run: >-
+          node --test --test-reporter=../.github/scripts/require_native_report.mts
+          --test-name-pattern="^(usage and estimated cost|Deep discovery budgets|rounded, open|invalid SARIF is omitted|review-based reports preserve|Action rejects backslashes)"
+          tests/inputs.test.ts tests/main.test.ts tests/results.test.ts
 
   smoke:
     name: Hosted Action smoke tests

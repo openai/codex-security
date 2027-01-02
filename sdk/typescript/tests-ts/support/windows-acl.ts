@@ -1,6 +1,13 @@
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { privateLaunchRoot } from "../../src/launch-profile-files.js";
+
+export function windowsCredentialDenials() {
+  if (process.platform !== "win32") return {};
+  const root = privateLaunchRoot().replace(/[*?[\]{}]/gu, "[$&]");
+  return { [join(root, "windows-denials", "*", "*")]: "deny" };
+}
 
 const exec = promisify(execFile);
 const system = join(process.env["SystemRoot"] ?? "C:\\Windows", "System32");
