@@ -7,7 +7,6 @@ import {
 import type { Capture, IndexedStackPacket } from "../stacks/packet.js";
 import { affectedSinkVersion, matchesSink } from "../stacks/sinks.js";
 import { pnpmVersions } from "../../../locked-node.js";
-import { portableRelativePath } from "../../../contract-values.js";
 import { verifyAttribution } from "../stacks/attribution.js";
 import { fail, text, byteBudget } from "../../schemas.js";
 import { evidencePreviews } from "../../investigation-session.js";
@@ -45,6 +44,7 @@ import {
 import {
   containsLine,
   readDependencySourceCitation,
+  sourceFilePath,
 } from "../../source-identity.js";
 import {
   investigationServer,
@@ -330,7 +330,7 @@ async function bindFindingEvidence<T extends FindingInput>(
   const evidence = await readFindingSources(context, use);
   // Match Git paths on the copy, leaving the claim and receipt selectors intact.
   function normalize(site: { path: string }) {
-    site.path = portableRelativePath(site.path, "Git source path");
+    site.path = sourceFilePath(site.path, "Git source path");
   }
   if ("proof" in use) {
     if (use.proof.sink) normalize(use.proof.sink.callSite);

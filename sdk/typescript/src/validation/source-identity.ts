@@ -1,8 +1,8 @@
 import { createHash, hash } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { basename, join, relative, sep } from "node:path";
+import { basename, join, posix, relative, sep } from "node:path";
 import { z } from "zod";
-import { portableRelativePath } from "../contract-values.js";
+import { portableRelativePath, safeRelativePath } from "../contract-values.js";
 import { CodexSecurityError } from "../errors.js";
 import { parseGitRemote } from "../git-remote.js";
 import { readRegularInputFileBytes } from "../prompt-files.js";
@@ -17,6 +17,10 @@ export const dependencyTargetSchema = z.strictObject({
   sha: dependencyGitCommitSchema,
 });
 export type DependencyTarget = z.infer<typeof dependencyTargetSchema>;
+
+/** Names such as aux.c are only unsafe to open on Windows. */
+export const sourceFilePath =
+  process.platform === "win32" ? portableRelativePath : safeRelativePath;
 
 const localObjects = {
   GIT_NO_LAZY_FETCH: "1",
@@ -96,7 +100,7 @@ export async function readDependencyGitSource(
   signal?: AbortSignal,
 ) {
   const commit = dependencyGitCommitSchema.parse(revision);
-  const path = portableRelativePath(relativePath, "Git source path");
+  const path = sourceFilePath(relativePath, "Git source path");
   const repositoryRoot = await realpath(repository);
   const git = (args: string[]) =>
     gitOutput(repositoryRoot, args, signal, { overrides: localObjects });
@@ -189,17 +193,11 @@ export function createFindingSourceCheck(
   signal: AbortSignal,
   nonSourcePaths: ReadonlySet<string>,
 ) {
-  const prefix = relative(repository, sourceRoot).split(sep).join("/");
-  if (prefix) portableRelativePath(prefix, "Finding source root");
-  function gitPath(value: string) {
-    const path = portableRelativePath(value, "Finding evidence path");
-    return prefix ? `${prefix}/${path}` : path;
-  }
+  const scope = relative(repository, sourceRoot).split(sep).join("/") || ".";
+  if (scope !== ".") sourceFilePath(scope, "Finding source root");
   return {
-    prefix,
-    gitPath,
+    scope,
     async changed() {
-      const scope = prefix || ".";
       if (await dependencyScopeChanged(repository, commit, [scope], signal))
         return true;
       // The caller can keep inputs and progress logs alongside the source.
@@ -214,13 +212,15 @@ export function createFindingSourceCheck(
         .split("\0")
         .some((path) => path && !nonSourcePaths.has(join(repository, path)));
     },
-    async verify(ranges: SourceRange[]) {
-      const files = Map.groupBy(ranges, (range) => gitPath(range.path));
-      for (const [path, citations] of files) {
-        const { bytes } = await readDependencyGitSource(
+    async verifyAndResolve(ranges: SourceRange[]) {
+      const files = Map.groupBy(ranges, ({ path }) =>
+        sourceFilePath(path, "Finding evidence path"),
+      );
+      for (const [local, citations] of files) {
+        const { bytes, path } = await readDependencyGitSource(
           repository,
           commit,
-          path,
+          posix.join(scope, local),
           signal,
         );
         const current = await readRegularInputFileBytes(
@@ -242,6 +242,8 @@ export function createFindingSourceCheck(
             throw new CodexSecurityError(
               `Citation extends past the end of ${path}.`,
             );
+          // Publish the exact repository-relative path checked against Git.
+          range.path = path;
         }
       }
     },

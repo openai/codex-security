@@ -2,12 +2,12 @@ import { digest } from "../../schemas.js";
 import { hash } from "node:crypto";
 import { z } from "zod";
 import type { JsonObject } from "../../../config.js";
-import { portableRelativePath } from "../../../contract-values.js";
 import type { DependencyAttemptStore } from "../../attempt-store.js";
 import { dependencyRecordHash } from "../../record-hash.js";
 import {
   dependencyGitCommitSchema,
   readDependencyGitSource,
+  sourceFilePath,
 } from "../../source-identity.js";
 import { errorMessage } from "../../../errors.js";
 
@@ -201,7 +201,7 @@ export function createDependencySourceTools(options: SourceOptions) {
     signal?.throwIfAborted();
     const request = requestSchema.parse(input);
     if (request.kind !== "github_advisory")
-      request.path = portableRelativePath(request.path, "Source path");
+      request.path = sourceFilePath(request.path, "Source path");
     const requestId = dependencyRecordHash(request);
     let task = pending.get(requestId);
     if (!task) {

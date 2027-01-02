@@ -8,7 +8,7 @@ import {
   dependencyRecordHash,
 } from "../src/validation/attempt-store.js";
 import { createDependencySourceTools } from "../src/validation/analyzers/repository/source-evidence.js";
-import { git } from "./git-fixture.js";
+import { git, initGitFixture } from "./git-fixture.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
 function attemptStore() {
@@ -89,6 +89,8 @@ test("captures a pinned public source or advisory once and binds only actual lin
   ).rejects.toThrow();
   for (const invalid of [
     { ...request, path: "../private" },
+    { ...request, path: "src\\file.c" },
+    { ...request, path: "/private" },
     { ...request, repository: ".." },
     { ...request, owner: "example/other" },
     { ...request, commit: "main" },
@@ -146,16 +148,11 @@ test("captures a pinned public source or advisory once and binds only actual lin
 
 test("reads a historical Git tree without following later worktree changes or using the network", async () => {
   await using repo = await scopedTemporaryDirectory("dependency-checkout-");
-  git(repo.path, "init", "-q");
-  await writeFile(
-    join(repo.path, "decoder.js"),
-    "export const safe = false;\n",
-  );
-  git(repo.path, "-c", "core.autocrlf=false", "add", "decoder.js");
-  git(repo.path, "commit", "-qm", "Original source");
+  const path = process.platform === "win32" ? "decoder.js" : "aux.js";
+  initGitFixture(repo.path, { [path]: "export const safe = false;\n" });
   const commit = git(repo.path, "rev-parse", "HEAD");
-  const blob = git(repo.path, "rev-parse", "HEAD:decoder.js");
-  await writeFile(join(repo.path, "decoder.js"), "export const safe = true;\n");
+  const blob = git(repo.path, "rev-parse", `HEAD:${path}`);
+  await writeFile(join(repo.path, path), "export const safe = true;\n");
   git(repo.path, "commit", "-qam", "Updated source");
   const current = git(repo.path, "rev-parse", "HEAD");
   const tools = sourceTools({
@@ -166,7 +163,11 @@ test("reads a historical Git tree without following later worktree changes or us
     },
     recordExcerpt: () => "historical-receipt",
   });
-  const request = { kind: "git", commit, path: "decoder.js" };
+  const request = { kind: "git", commit, path };
+  if (process.platform === "win32")
+    await expect(tools.fetch({ ...request, path: "aux.js" })).rejects.toThrow(
+      /scan-relative/,
+    );
   const { sourceId } = await tools.fetch(request);
   expect(
     await tools.read({ sourceId, startLine: 1, endLine: 1 }),

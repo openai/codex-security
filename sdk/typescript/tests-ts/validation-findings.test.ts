@@ -14,14 +14,13 @@ import { useTestDirectory } from "./support/temporary-directories.js";
 
 const temporaryDirectory = useTestDirectory(afterEach, "finding-check-");
 
-async function fixture() {
+async function fixture(paths = ["src.js"]) {
   const repo = await temporaryDirectory();
   const output = await temporaryDirectory();
   const input = join(output, "scan findings.json");
   const report = join(output, "report.json");
-  initGitFixture(repo, {
-    "src.js": "export const page = (input) => render(input);\n",
-  });
+  const source = "export const page = (input) => render(input);\n";
+  initGitFixture(repo, Object.fromEntries(paths.map((path) => [path, source])));
   async function run(
     args: string[],
     onCodex: OnCodex,
@@ -59,10 +58,14 @@ const assessment = {
   evidence: [evidence],
 };
 
-const respondWithAssessment: OnCodex = (_, output) => {
-  output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
+function sendAssessments(
+  output: Parameters<OnCodex>[1],
+  assessments = [assessment],
+) {
+  output!.stdout.write(JSON.stringify({ assessments }));
   return 0;
-};
+}
+const respondWithAssessment: OnCodex = (_, output) => sendAssessments(output);
 
 test("checks a findings file saved with a byte order mark", async () => {
   const { input, validate } = await fixture();
@@ -74,8 +77,12 @@ test("checks a findings file saved with a byte order mark", async () => {
   ]);
 });
 
-test("checks a scan export in one read-only run and attaches answers to the original occurrences", async () => {
-  const { repo, input, report, validate } = await fixture();
+test("checks a scan export once and reports each occurrence with its exact Git citations", async () => {
+  const paths = ["src.js"];
+  if (process.platform !== "win32")
+    paths.push("aux/con.js", "api/v1:render.js", " ../page.js", "src.js ");
+  const cited = paths.map((path) => ({ ...evidence, path: `./${path}` }));
+  const { repo, input, report, validate } = await fixture(paths);
   const other = {
     occurrenceId: "occ_000000000000000000000002",
     title: "Missing authorization",
@@ -113,22 +120,17 @@ test("checks a scan export in one read-only run and attaches answers to the orig
         type: "turn.completed",
         usage: { input_tokens: 20, cached_input_tokens: 10, output_tokens: 2 },
       });
-      output!.stdout.write(
-        JSON.stringify({
-          assessments: [
-            {
-              ...assessment,
-              index: 1,
-              verdict: "unknown",
-              reason: "Route unavailable.",
-              questions: ["Which middleware applies?"],
-              evidence: [],
-            },
-            assessment,
-          ],
-        }),
-      );
-      return 0;
+      return sendAssessments(output, [
+        {
+          ...assessment,
+          index: 1,
+          verdict: "unknown",
+          reason: "Route unavailable.",
+          questions: ["Which middleware applies?"],
+          evidence: [],
+        },
+        { ...assessment, evidence: cited },
+      ]);
     },
     "--report-file",
     report,
@@ -160,7 +162,7 @@ test("checks a scan export in one read-only run and attaches answers to the orig
         id: finding.occurrenceId,
         title: finding.title,
         coverage: assessment.coverage,
-        evidence: [evidence],
+        evidence: paths.map((path) => ({ ...evidence, path })),
         result: {
           verdict: assessment.verdict,
           review: { status: "not_reviewed" },
@@ -233,8 +235,7 @@ test("validates scoped prose mentioning a CVE as a first-party finding", async (
       expect(prompt).toContain(claim);
       expect(prompt).toContain("parseBody");
       expect(prompt).toContain("renderPage");
-      output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
-      return 0;
+      return sendAssessments(output);
     },
   );
   expect(result.status, result.stderr + result.stdout).toBe(0);
@@ -439,15 +440,13 @@ test("accepts a completed scan and honors repository scope and analyzer selectio
         expect(prompt).toContain("readBody");
         expect(prompt).toContain("saveFile");
         expect(prompt).toContain(findings[0].occurrenceId);
-        output!.stdout.write(
-          JSON.stringify({
-            assessments: findings.map((_: unknown, index: number) => ({
-              ...assessment,
-              index,
-            })),
-          }),
+        return sendAssessments(
+          output,
+          findings.map((_: unknown, index: number) => ({
+            ...assessment,
+            index,
+          })),
         );
-        return 0;
       },
       "--config",
       config,
@@ -641,8 +640,7 @@ test("a missing relative JSON file requires text: to treat its name as prose", a
   const { run } = await fixture();
   const onCodex = mock<OnCodex>((_, output, _env, prompt) => {
     expect(prompt).toContain("findings.json");
-    output!.stdout.write(JSON.stringify({ assessments: [assessment] }));
-    return 0;
+    return sendAssessments(output);
   });
   const missing = await run(["validate", "findings.json"], onCodex);
   expect(missing.status).not.toBe(0);
@@ -698,19 +696,12 @@ test("never publishes incomplete, duplicate, unsupported or uncommitted assessme
     [{ ...assessment, verdict: "unknown", questions: [] }],
     [{ ...assessment, evidence: [{ ...evidence, endLine: 2 }] }],
   ]) {
-    let calls = 0;
-    const result = await validate(
-      input,
-      (_, output) => {
-        calls++;
-        output!.stdout.write(JSON.stringify({ assessments }));
-        return 0;
-      },
-      "--report-file",
-      report,
+    const onCodex = mock<OnCodex>((_, output) =>
+      sendAssessments(output, assessments),
     );
+    const result = await validate(input, onCodex, "--report-file", report);
     expect(result.status).not.toBe(0);
-    expect(calls).toBe(1);
+    expect(onCodex).toHaveBeenCalledTimes(1);
     expect(await Bun.file(report).exists()).toBe(false);
   }
 });
