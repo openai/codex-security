@@ -259,7 +259,14 @@ test("an embedded checkout and a submodule with separate metadata own their mani
         : []),
     ]);
     fixtureGit(sub, ["add", "-f", "Cargo.lock", "requirements/base.txt"]);
-    if (name === "separate") registerSubmodule(root, name);
+    if (name === "separate") {
+      registerSubmodule(root, name);
+      const ambiguous = await manifests(localProvider(root), "codec", name);
+      assert.equal(ambiguous.complete, false);
+      assert.match(ambiguous.reason ?? "", /worktree/);
+      assert.deepEqual(ambiguous.textMatches ?? [], []);
+      fixtureGit(sub, ["config", "core.worktree", sub]);
+    }
   }
   const provider = localProvider(root);
   for (const path of [".", "embedded", "separate"]) {
@@ -410,6 +417,51 @@ test("a gitfile cannot borrow an ordinary sibling checkout's index", async (t) =
   const result = await manifests(localProvider(root), "codec", name);
   assert.equal(result.complete, false);
   assert.deepEqual(result.textMatches ?? [], []);
+});
+
+test("a shared commit cannot authorize a sibling's separate or linked index", async (t) => {
+  if (!gitAndRg) return t.skip("rg and git required");
+  const { root, name, sub } = await submoduleFixture(t);
+  const sibling = join(root, "sibling");
+  const linked = join(root, "linked");
+  const manifest = "private/extra/package.json";
+  // Register the same commit, then stage the ignored path only in the sibling.
+  fixtureGit(root, [
+    "clone",
+    "--local",
+    "-q",
+    "--separate-git-dir",
+    join(root, ".metadata"),
+    sub,
+    sibling,
+  ]);
+  fixtureGit(root, ["submodule", "add", "-q", "./local-repo", "sibling"]);
+  fixtureGit(sibling, ["worktree", "add", "-q", "--detach", linked]);
+  assert.equal(
+    fixtureGit(root, ["rev-parse", ":" + name]),
+    fixtureGit(root, ["rev-parse", ":sibling"]),
+  );
+  await writeSources(sub, { [manifest]: '{"dependencies":{"borrowed":"1"}}' });
+  const provider = localProvider(root);
+  for (const other of [sibling, linked]) {
+    await writeSources(other, {
+      [manifest]: '{"dependencies":{"borrowed":"2"}}',
+    });
+    fixtureGit(other, ["add", "-f", manifest]);
+    if (other === linked) {
+      const valid = await manifests(provider, "borrowed", "linked");
+      assert.equal(valid.complete, true, valid.reason);
+      assert.deepEqual(valid.textMatches, [
+        { source: "linked/" + manifest, text: "borrowed" },
+      ]);
+    }
+    await rm(join(sub, ".git"));
+    await copyFile(join(other, ".git"), join(sub, ".git"));
+    const result = await manifests(provider, "borrowed", name);
+    assert.equal(result.complete, false);
+    assert.deepEqual(result.textMatches ?? [], []);
+    assert.deepEqual(result.next, []);
+  }
 });
 
 test("a redirected submodule cannot use a sibling's index to publish ignored files", async (t) => {

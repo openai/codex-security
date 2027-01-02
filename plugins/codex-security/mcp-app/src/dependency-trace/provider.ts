@@ -884,8 +884,6 @@ export function localProvider(
     if (info?.isFile()) {
       // Absorbed submodules can live under a linked worktree's external
       // metadata. Separate Git directories must stay inside the checkout.
-      // An ordinary sibling's .git has no core.worktree, so rev-parse
-      // alone would accept the caller's working directory for that index.
       const pointer = decodeUtf8(snapshot(marker)).replace(/[\r\n]+$/u, "");
       if (!pointer.startsWith("gitdir: "))
         throw new Error("Invalid Git metadata.");
@@ -902,18 +900,36 @@ export function localProvider(
       checkoutRealpathSync(metadata) !== metadata
     )
       throw new Error("Invalid Git metadata.");
-    // A gitfile can point to a sibling's index. Check Git's configured
-    // worktree before pinning it for subsequent listings and ignore checks.
+    // With GIT_DIR set, Git defaults to the caller's directory when
+    // core.worktree is absent. A gitfile must prove ownership independently.
+    let probeFrom = child;
+    if (info?.isFile()) {
+      const common = join(metadata, "commondir");
+      if (lstatSync(common, { throwIfNoEntry: false })) {
+        // A linked worktree has a reciprocal pointer to its .git file.
+        const directory = resolve(metadata, gitLine(snapshot(common)));
+        if (
+          !isWithin(root, directory) ||
+          dirname(metadata) !== join(directory, "worktrees") ||
+          resolve(metadata, gitLine(snapshot(join(metadata, "gitdir")))) !==
+            marker
+        )
+          throw new Error("Unexpected linked worktree.");
+      } else {
+        // Ask from outside the child so only an explicit worktree can match.
+        probeFrom = root;
+      }
+    }
     const nested: TrustedExecutable = {
       ...git,
       environment: { ...git.environment, GIT_DIR: metadata },
     };
     delete nested.environment.GIT_WORK_TREE;
-    const queries = checkoutQueries(nested, child, signal);
-    if ((await queries.gitPath("--show-toplevel")) !== child)
-      throw new Error("Unexpected submodule working tree.");
+    const owner = checkoutQueries(nested, probeFrom, signal);
+    if ((await owner.gitPath("--show-toplevel")) !== child)
+      throw new Error("Git metadata does not identify this worktree.");
     nested.environment.GIT_WORK_TREE = child;
-    return queries;
+    return checkoutQueries(nested, child, signal);
   }
 
   type SearchRoot = {
