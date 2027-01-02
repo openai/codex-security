@@ -5,6 +5,7 @@ import type { CodexSecuritySurface } from "./api.js";
 import { environmentEntry } from "./auth.js";
 import { cefEventSchema } from "./cef-events.js";
 import { CodexSecurityError } from "./errors.js";
+import { assertUniqueJsonKeys } from "./json-keys.js";
 import {
   DEFAULT_DECISIONS_CUTOFF,
   ReviewEventSettingsSchema,
@@ -13,7 +14,7 @@ import {
   runReadOnlyCodex,
   type ReadOnlyCodexOptions,
 } from "./scan-comparison.js";
-import { canonicalJson, isRecord } from "./record.js";
+import { canonicalDigest, isRecord } from "./record.js";
 import type { ScanSettings } from "./scan-settings.js";
 import { CODEX_SECURITY_THREAD_SOURCES } from "./thread-source.js";
 
@@ -97,7 +98,7 @@ export function securityEventId(event: SecurityEvent): string {
   if ("metadata" in event && isRecord(event.metadata)) {
     return typeof event.metadata.uid === "string"
       ? event.metadata.uid
-      : `sha256:${hash("sha256", canonicalJson(event))}`;
+      : `sha256:${canonicalDigest(event)}`;
   }
   return (event as z.infer<typeof legacyEventSchema>).id;
 }
@@ -162,7 +163,11 @@ export type SecurityEventInput = z.infer<typeof securityEventInputSchema>;
 
 /** @internal Decode JSON input or newline-delimited native CEF without translating records. */
 export function parseSecurityEventInputText(input: string): unknown {
-  if (/^[{["]/.test(input.trimStart())) return JSON.parse(input);
+  if (/^[{["]/.test(input.trimStart())) {
+    const value: unknown = JSON.parse(input);
+    assertUniqueJsonKeys(input);
+    return value;
+  }
   // Remove only the final line terminator, retaining spaces inside CEF values.
   const lines = input.replace(/\r?\n$/, "").split(/\r?\n/);
   return lines.length === 1 ? lines[0] : lines;

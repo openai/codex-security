@@ -5,17 +5,16 @@ import {
   type ExternalImportTarget,
 } from "./external-import-contract.js";
 import { canonicalJson, isRecord } from "./record.js";
-import { errorMessage } from "./errors.js";
 import type { ExternalFinding, ExternalFindings } from "./external-findings.js";
 import {
   messageText,
-  nativeResultPath,
   parseNativeJsonResult,
   projectNativeJsonResult,
   sourceRepositoryUrl,
 } from "./native-json-findings.js";
 import {
   array,
+  exclusionReason,
   scannerJsonReader,
   record,
   requiredText,
@@ -29,7 +28,7 @@ export interface OpenGrepImportOptions {
 
 // Occurrences are sorted by ID and can retain traces from nonadjacent input rows.
 const sourcePositions = new WeakMap<
-  ExternalFindings["findings"],
+  readonly unknown[],
   ReadonlyMap<string, readonly number[]>
 >();
 
@@ -123,7 +122,7 @@ function projectOpenGrepResults(
     output.excluded.push({
       position,
       source_finding_id: id,
-      reason: errorMessage(error),
+      reason: exclusionReason(error),
     });
   }
   const measureSource = (source: unknown, extraBytes = 0) =>
@@ -146,9 +145,7 @@ function projectOpenGrepResults(
   }
   function projectTrace(trace: Trace, rawBytes?: number) {
     return projectNativeJsonResult(trace.parsed, {
-      origin: "OpenGrep",
       repositoryUrl,
-      severity: () => "unknown",
       additionalCloudBytes: rawBytes ?? 0,
       sourceData: (result) =>
         sourceDataFor(rawBytes === undefined ? [result] : []),
@@ -186,7 +183,7 @@ function projectOpenGrepResults(
         retainedBytes += withTrace(trace, bytes) - bytes + 1;
         smallestProjectionBytes = Math.min(smallestProjectionBytes, bytes);
       } catch (error) {
-        failures.set(trace, errorMessage(error));
+        failures.set(trace, exclusionReason(error));
       }
     }
     // Reserve every standalone trace, then admit raw-only siblings in canonical
@@ -200,7 +197,7 @@ function projectOpenGrepResults(
           groupBytes = withTrace(trace, groupBytes + 1);
           return true;
         } catch (error) {
-          const overflow = errorMessage(error);
+          const overflow = exclusionReason(error);
           if (reason !== overflow)
             reason = `${overflow} This trace also fails standalone validation. ${reason}`;
         }
@@ -213,11 +210,7 @@ function projectOpenGrepResults(
   for (const [index, value] of values.entries()) {
     let id: string | null = null;
     try {
-      const parsed = parseNativeJsonResult(
-        structuredClone(value),
-        "OpenGrep",
-        nativeResultPath,
-      );
+      const parsed = parseNativeJsonResult(structuredClone(value), "OpenGrep");
       // Native fingerprint counters change when another analysis pass adds matches.
       // A source move creates a new occurrence; this is not cross-revision matching.
       id = stableId("opengrep-location", [

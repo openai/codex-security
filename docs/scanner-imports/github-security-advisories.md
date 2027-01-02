@@ -1,8 +1,8 @@
 # Import GitHub Security Advisories
 
-Use the JSON array from `codex-security import github-advisories` to import
-repository disclosures or selected GitHub global advisories. Each advisory
-lists the packages and version ranges it affects.
+`codex-security import github-advisories` exports repository disclosures or
+selected GitHub global advisories as a JSON array. Each advisory lists the
+packages and version ranges it affects.
 
 ## Quick start
 
@@ -82,6 +82,9 @@ checkout to decide whether the advisory applies.
 If you can access a draft repository advisory, selecting its exact GHSA ID
 can return it. A collection failure produces no partial selection.
 [GitHub repository advisory permissions](https://docs.github.com/en/rest/security-advisories/repository-advisories#list-repository-security-advisories).
+
+When `updated_at` is present, the importer checks its `YYYY-MM-DD` date
+before applying the offset. An invalid date excludes only that advisory.
 
 ## Use the SDK
 

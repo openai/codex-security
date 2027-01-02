@@ -19,10 +19,9 @@ import * as timers from "node:timers/promises";
 import { resolveBundledCodexExecutable } from "../src/codex-sdk-environment.js";
 import { bootstrapPlugin } from "../src/runtime.js";
 import { nodeCommand } from "./support/shell.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures();
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach);
 const testWindows = test.skipIf(process.platform !== "win32");
 const migration = join(".codex-plugin", "migrated-command-skills");
 const sample = "source-command-sample";
@@ -355,6 +354,19 @@ function inject(steps: Step[]) {
     return child;
   }) as typeof spawn);
 }
+
+testWindows(
+  "retries the first plugin cache activation after a sharing violation",
+  async () => {
+    const steps = [{ stderr: denied.replace("updated ", "") }, {}];
+    using _inject = inject(steps);
+    const f = await fixture("plain");
+    expect(steps).toHaveLength(0);
+    expect(await readFile(join(f.installedRoot, "marker.txt"), "utf8")).toBe(
+      "selected",
+    );
+  },
+);
 
 test("only Windows retries access denial after rollback", async () => {
   const f = await staleInstall("plain");

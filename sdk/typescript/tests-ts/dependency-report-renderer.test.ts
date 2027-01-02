@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { renderDependencyCode } from "../src/exploitability/report/audit.js";
-import { renderDependencyReport } from "../src/exploitability/report/renderer.js";
+import { runInNewContext } from "node:vm";
+import { renderDependencyCode } from "../src/validation/report/audit.js";
+import { renderDependencyReport } from "../src/validation/report/renderer.js";
+import { reportInteractions } from "../src/validation/report/ui.js";
+import {
+  renderDependencyReportMarkdown,
+  renderDependencyReportSummary,
+} from "../src/validation/report/text.js";
 import {
   repositoryReport,
   report,
@@ -56,6 +62,122 @@ function panel(html: string, id: string) {
   if (!article) throw new Error("Missing finding: " + id);
   return article;
 }
+
+function reportSearch(html: string) {
+  const links = elements(html, "[data-entry]", [
+    "data-entry",
+    "data-search-text",
+  ]).map(({ text, attrs }) => ({
+    textContent: text,
+    dataset: {
+      entry: attrs["data-entry"],
+      searchText: attrs["data-search-text"],
+    },
+    hidden: false,
+    setAttribute() {},
+    removeAttribute() {},
+    addEventListener() {},
+  }));
+  const search = Object.assign(new EventTarget(), { value: "" });
+  runInNewContext(reportInteractions, {
+    URL,
+    location: { href: "https://report.example/" },
+    history: { state: null, replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    document: {
+      documentElement: { classList: { add() {} } },
+      addEventListener() {},
+      getElementById: (id: string) =>
+        id ? { id, closest: () => null, querySelector: () => null } : null,
+      querySelector: (selector: string) =>
+        selector === "[data-search]" ? search : null,
+      querySelectorAll: (selector: string) =>
+        selector === "[data-entry]" ? links : [],
+    },
+  });
+  return (query: string) => {
+    search.value = query;
+    search.dispatchEvent(new Event("input"));
+    return links.flatMap(({ hidden }, index) => (hidden ? [] : [index]));
+  };
+}
+
+test("report search finds composed and decomposed file names", () => {
+  const names = ["src/plain.ts", "src/Résumé.ts", "src/설정.ts"];
+  for (const stored of ["NFC", "NFD"]) {
+    const find = reportSearch(
+      renderRepository(
+        report(
+          names.map((name, index) =>
+            reviewed(index, { location: name.normalize(stored) }),
+          ),
+        ),
+      ),
+    );
+    expect(find("")).toEqual([0, 1, 2]);
+    expect(find("PLAIN")).toEqual([0]);
+    expect(find("src/re")).toEqual([]);
+    for (const typed of ["NFC", "NFD"]) {
+      expect(find("RÉSUMÉ".normalize(typed))).toEqual([1]);
+      expect(find(" src  설정 ".normalize(typed))).toEqual([2]);
+    }
+  }
+});
+
+test("first-party results keep the supplied identity, verdict and cited evidence across formats", () => {
+  const input = {
+    schemaVersion: 4,
+    subject: { kind: "findings" },
+    target: { repository: "demo", sha: "a".repeat(40) },
+    status: "complete",
+    vulnerabilities: [
+      {
+        kind: "finding",
+        id: 'F-7"><img>',
+        title: "Profile update",
+        status: "complete",
+        result: {
+          verdict: "potentially_exploitable",
+          reason: "No ownership check",
+          questions: ["Is the route public?"],
+          findingRefs: [],
+          review: { status: "not_reviewed" },
+        },
+        coverage: ["Checked both handlers"],
+        evidence: [
+          {
+            path: "src/profile.ts",
+            startLine: 4,
+            endLine: 6,
+            reason: "Uses request ID",
+          },
+        ],
+      },
+    ],
+  };
+  const html = renderDependencyReport(input);
+  expect(elements(html, "img")).toHaveLength(0);
+  expect(attributes(html, "[data-entry]", "data-verdict")).toEqual([
+    "potentially_exploitable",
+  ]);
+  for (const output of [
+    text(html),
+    renderDependencyReportMarkdown(input),
+    renderDependencyReportSummary(input),
+  ]) {
+    expect(output).toContain("F-7");
+    expect(output).toContain("Profile update");
+    expect(output).toContain("No ownership check");
+    expect(output).toContain("Is the route public?");
+    expect(output).toContain("Not independently reviewed");
+    expect(output).toContain("Checked both handlers");
+    expect(output).toContain("src/profile.ts:4–6");
+    expect(output).toContain("Uses request ID");
+    expect(output).not.toContain("No dependency use");
+  }
+});
+
 test("renders untrusted source as escaped, numbered lines", () => {
   const source =
     'const item = "<img src=x onerror=alert(1)> & data";\r\n\nreturn item;\n';
@@ -119,15 +241,10 @@ describe("call site report", () => {
     expect(elements(html, '[data-entry="use-1-3"]')).toHaveLength(1);
     const canary = panel(html, "use-1-2");
     expect(text(canary)).toContain("linux/arm64");
+    expect(text(source)).toContain("sha256:" + "2".repeat(64));
+    expect(text(canary)).toContain("sha256:" + "3".repeat(64));
     expect(canary).not.toContain("2".repeat(64));
     expect(source).not.toContain("3".repeat(64));
-  });
-  test("does not promote uncited associations into service facts", () => {
-    const u = reviewed(1, {
-      services: [service("wrong", "Wrong service", sourceRef("other.ts", 9))],
-    });
-    const html = renderRepository(report([u]));
-    expect(html).not.toContain("Wrong service");
   });
   test("preserves links, dismissed coverage and source bindings after priority sorting", () => {
     const a = reviewed(1, {
@@ -139,7 +256,7 @@ describe("call site report", () => {
     // Both use the same range; only the first use has an approved source claim.
     b.evidence = a.evidence;
     b.decidingEvidence = a.decidingEvidence;
-    b.services = [service("svc:b", "Beta", b.decidingEvidence[0]!)];
+    b.services = [service("wrong", "Wrong service", sourceRef("other.ts", 9))];
     const dismissed = unresolved(2, {
       kind: "dismissed",
       evidence: [
@@ -161,7 +278,18 @@ describe("call site report", () => {
       endLine: 3,
       excerpt: "uncitedMode();",
     };
-    const html = renderRepository(input);
+    const raw = repositoryReport(input);
+    Object.assign(raw.vulnerabilities[0]!.result!, {
+      verdict: b.verdict,
+      reason: b.reason,
+      findingRefs: [1],
+    });
+    const html = renderDependencyReport(raw);
+    expect(panel(html, "use-1-1")).toContain("Alpha");
+    expect(html).not.toContain("Wrong service");
+    expect(attributes(html, ".aggregate-result a", "href")).toEqual([
+      "#use-1-2",
+    ]);
     expect(attributes(html, "a[data-entry]", "href")).toEqual([
       "#use-1-2",
       "#use-1-1",
@@ -346,6 +474,9 @@ describe("call site report", () => {
       "call_site",
     ]);
     expect(elements(html, "details.frame[open] [data-follow]")).toHaveLength(1);
+    expect(
+      attributes(html, "details.frame [data-related]", "data-line"),
+    ).toEqual(["2", "1"]);
     const gapped = {
       ...item,
       trace: [

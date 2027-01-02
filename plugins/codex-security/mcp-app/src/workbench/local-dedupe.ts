@@ -8,9 +8,11 @@ import {
   stringifyJson,
 } from "../helpers/json";
 import { decodeUtf8 } from "../helpers/utf8";
-import { requireSqliteText } from "./database";
+import { iterateRows } from "./sqlite-rows";
+import { databaseEncoding, requireSqliteText } from "./database";
+import { asRecord } from "../record";
 import { findingTable, writeFindingState, type Finding } from "./findings";
-import { stableTargetId } from "./migrations";
+import { stableTargetId } from "./repository-migrations";
 
 interface Preparation {
   action: "prepare";
@@ -45,11 +47,6 @@ class LocalDedupeError extends Error {}
 function column(expression: string, name: string): string {
   return `CASE WHEN typeof(${expression}) = 'text' THEN CAST(${expression} AS BLOB)
     ELSE ${expression} END AS ${name}, typeof(${expression}) AS ${name}_type`;
-}
-
-function databaseEncoding(database: DatabaseSync): string {
-  // CAST(TEXT AS BLOB) returns bytes in SQLite's database encoding.
-  return database.prepare("PRAGMA encoding").get()!.encoding as string;
 }
 
 function columnReader(encoding: string) {
@@ -98,7 +95,7 @@ function parseStoredJson(text: string): unknown {
   if (!text.includes("NaN") && !text.includes("Infinity"))
     return parseJson(text);
 
-  // Python's json.loads accepted three extra number literals. Index bare values
+  // Older exports admitted nonfinite number literals. Index bare values
   // so JSON.parse still validates the structure and decodes strings normally.
   const values: unknown[] = [];
   try {
@@ -164,7 +161,7 @@ function parseBody(document: SQLOutputValue): unknown {
 function orderedFinding(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(orderedFinding);
   if (value === null || typeof value !== "object") return value;
-  // Python sorted response keys recursively; preserve the SDK embedding input.
+  // Preserve recursive key ordering in the SDK embedding input.
   return Object.fromEntries(
     Object.entries(value)
       .sort(([left], [right]) => compareCodePoints(left, right))
@@ -254,8 +251,9 @@ function prepare(
   );
   const cacheKeys = new Map<SQLOutputValue, string>();
   const findingsToEmbed: unknown[] = [];
-  for (const row of rows.iterate(
-    ...(payload.repositoryId === undefined ? [] : [payload.repositoryId]),
+  for (const row of iterateRows(
+    rows,
+    payload.repositoryId === undefined ? [] : [payload.repositoryId],
   )) {
     const [id, document, savedKey] = ["id", "details", "cache_key"].map(
       (name) => value(row, name),
@@ -264,8 +262,13 @@ function prepare(
     const key = cacheKey(payload.space, document!);
     cacheKeys.set(id!, key);
     // A cache hit does not parse or rewrite the stored document.
-    if (key !== savedKey)
-      findingsToEmbed.push(orderedFinding(parseBody(document!)));
+    if (key !== savedKey) {
+      const finding = parseBody(document!);
+      // Historical BLOB keys are rejected at serialization, after the transaction.
+      if (typeof id === "string" && asRecord(finding)?.findingId !== id)
+        throw new LocalDedupeError("finding_not_indexed");
+      findingsToEmbed.push(orderedFinding(finding));
+    }
   }
   return { cacheKeys, findingsToEmbed };
 }
@@ -337,7 +340,6 @@ function embed(database: DatabaseSync, payload: EmbeddingBatch) {
     requireSqliteText([model, entry.cacheKey]);
     save.run(entry.findingId, model, stringifyJson(vector, 0), entry.cacheKey);
   }
-  return {};
 }
 
 export function localDedupe(
@@ -352,14 +354,15 @@ export function localDedupe(
       if (payload.action === "embed") return embed(database, payload);
       throw new LocalDedupeError("invalid_request");
     });
-    if ("cacheKeys" in result && result.cacheKeys instanceof Map) {
-      // Unsupported JSON object keys fail at the response boundary after commit.
-      for (const key of result.cacheKeys.keys())
-        if (key instanceof Uint8Array)
-          throw new TypeError("Finding cache keys cannot contain bytes.");
-      return { ...result, cacheKeys: Object.fromEntries(result.cacheKeys) };
-    }
-    return result;
+    if (!result) return {};
+    if ("error" in result) return result;
+    // Unsupported JSON object keys fail at the response boundary after commit.
+    const entries = result.cacheKeys.entries().map(([key, value]) => {
+      if (key instanceof Uint8Array)
+        throw new TypeError("Finding cache keys cannot contain bytes.");
+      return [String(key), value] as const;
+    });
+    return { ...result, cacheKeys: Object.fromEntries(entries) };
   } catch (error) {
     if (error instanceof LocalDedupeError || error instanceof SyntaxError)
       return { error: error.message };

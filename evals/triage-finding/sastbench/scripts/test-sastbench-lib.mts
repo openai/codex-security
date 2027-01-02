@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import type { SastBenchRecord } from "../../types.ts";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -45,8 +46,11 @@ const positive = {
     ],
     commit_context: { repo, commit: sha },
   },
-};
-const negative = { ...positive, ground_truth: "false_positive" };
+} satisfies SastBenchRecord;
+const negative = {
+  ...positive,
+  ground_truth: "false_positive",
+} satisfies SastBenchRecord;
 const analyzer = positive.to_analyzer;
 const targetRoot = path.resolve("sastbench-targets");
 const cacheRoot = path.resolve("cache");
@@ -55,7 +59,7 @@ const pair = {
   labelCounts: { true_positive: 1, false_positive: 1 },
 };
 
-test("the loader rejects a wrong corpus size, label balance or analyzed revision", () => {
+test("the loader requires the expected corpus size and label balance", () => {
   assert.deepEqual(validateDataset([positive, negative], pair), pair);
   assert.throws(
     () => validateDataset([positive, negative]),
@@ -65,22 +69,20 @@ test("the loader rejects a wrong corpus size, label balance or analyzed revision
     () => validateDataset([positive, positive], pair),
     /true_positive count mismatch/,
   );
-  assert.throws(
-    () =>
-      validateDataset(
-        [positive, { ...negative, ground_truth: "unknown" }],
-        pair,
-      ),
-    /unsupported ground_truth/,
-  );
-  assert.throws(
-    () =>
-      validateDataset(
-        [positive, { ...negative, commit_hash: "2".repeat(40) }],
-        pair,
-      ),
-    /commit_context\.commit/,
-  );
+});
+
+test("rejects malformed SastBench records before generating prompts", () => {
+  for (const [changes, message] of [
+    [{ ground_truth: "unknown" }, /unsupported ground_truth/],
+    [{ commit_hash: "2".repeat(40) }, /commit_context\.commit/],
+    [{ to_analyzer: { ...analyzer, commit_context: { commit: sha } } }, /repo/],
+    [{ metadata: { languages: "JavaScript" } }, /languages/],
+  ] as const) {
+    assert.throws(
+      () => validateDataset([positive, { ...negative, ...changes }], pair),
+      message,
+    );
+  }
 });
 
 test("sparse scanner fields retain file-level and zero-width anchors in the generated prompt", () => {
@@ -170,6 +172,9 @@ test("opaque prompt paths hydrate once per revision, sharing only the repository
     /multiple repository URLs/,
   );
   assert.equal(parseArgs(["--", "--dry-run"]).dryRun, true);
+  assert.throws(() => parseArgs(["--target-root", "--dry-run"]), {
+    code: "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+  });
 });
 
 test("the representative sample allocates excess slots to large strata and weights each selected case", () => {
@@ -218,18 +223,12 @@ test("v1 collation preserves the established cohort across punctuation and case"
     "example/z",
   ];
   const collationDataset = Array.from({ length: 48 }, (_, index) => ({
-    ...positive,
+    ...(index < 24 ? positive : negative),
     repo_name: collationRepositories[index % collationRepositories.length],
-    ground_truth: index < 24 ? "true_positive" : "false_positive",
-    metadata: {
-      cwe_id: "CWE-79",
-      languages: ["JavaScript"],
-    },
+    metadata: { cwe_id: "CWE-79", languages: ["JavaScript"] },
     to_analyzer: {
-      ...positive.to_analyzer,
-      locations: [
-        { ...positive.to_analyzer.locations[0], file: `src/file-${index}.js` },
-      ],
+      ...analyzer,
+      locations: [{ ...analyzer.locations[0], file: `src/file-${index}.js` }],
     },
   }));
   assert.deepEqual(

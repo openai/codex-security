@@ -6,9 +6,9 @@ findings are excluded.
 
 ## Quick start
 
-Open the matching checkout. Verify the repository's Git URL in your SCM integration. If
+Open the matching checkout. Verify the repository's Git URL in your source-control integration. If
 the report identifies the repository only by an Inspector project ARN, verify
-that full ARN against the same URL in the SCM integration before importing.
+that full ARN against the same URL in the integration before importing.
 
 **Saved report.** Use a complete repository export or select full native rows
 by ARN within its `findings` array. Set `report` and skip to the preview.
@@ -105,7 +105,8 @@ Code findings expose detector information, CWEs, and the reported source line
 range. When those fields exceed Cloud limits, you can read them in
 `evidence.source_data.finding`. Package findings use the primary vulnerability ID as their advisory
 and keep dependency versions. Their evidence URL opens the advisory supplied by
-Inspector when available. The finding ARN identifies the occurrence in AWS.
+Inspector when available. A malformed `sourceUrl` excludes that package finding.
+The finding ARN identifies the occurrence in AWS.
 Related vulnerability IDs remain available in
 `evidence.source_data.finding.packageVulnerabilityDetails.relatedVulnerabilities`.
 [AWS code findings](https://docs.aws.amazon.com/inspector/v2/APIReference/API_CodeVulnerabilityDetails.html) · [AWS package findings](https://docs.aws.amazon.com/inspector/v2/APIReference/API_PackageVulnerabilityDetails.html)

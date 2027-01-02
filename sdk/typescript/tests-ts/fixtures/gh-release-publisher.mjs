@@ -7,10 +7,10 @@ import { basename, join } from "node:path";
 const {
   GITHUB_REPOSITORY: repo,
   RELEASE_SHA: sha,
-  RELEASE_TAG: tag,
   RELEASE_ARCHIVE: archive,
 } = process.env;
 const {
+  expectedActionTag: tag = process.env.RELEASE_TAG,
   receipt,
   digest,
   existingStatus = 200,
@@ -25,7 +25,7 @@ const {
   downloadedArchive,
   registryVersions = ["0.1.2", "0.1.3"],
 } = JSON.parse(process.env.PUBLISH_INPUT);
-const name = basename(archive);
+const name = archive && basename(archive);
 const tagged = "a".repeat(40);
 let commit = sha;
 let request;
@@ -41,6 +41,7 @@ const existing = release(tag, {
   body: existingNotes,
   assets: [{ name, digest }],
 });
+// Latest may have changed since the paginated list was read.
 const history = [
   release("npm-v0.3.0", { draft: true }),
   release("npm-v0.2.0", { prerelease: true }),
@@ -81,6 +82,7 @@ childProcess.spawnSync = (command, args, options) => {
     command === "npm" &&
     args.slice(0, 3).join(" ") === "view @openai/codex-security versions" &&
     args.includes("--registry=https://registry.npmjs.org/") &&
+    args.includes("--prefer-online") &&
     args.includes("--json")
   )
     return data(registryVersions);

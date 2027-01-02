@@ -2,16 +2,15 @@ import { Writable } from "node:stream";
 import { expect, mock, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { capture, dependencies } from "./cli-fixtures.js";
-import { createCliTest } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
 
 test("Semgrep import advertises its saved report format and native finding JSON strings", async () => {
-  const cli = createCliTest(main);
-  const code = await cli.runCli(
+  const cli = await expectCliExit(
+    0,
     ["import", "semgrep", "--schema", "--json"],
     dependencies(),
   );
-  expect(code).toBe(0);
-  expect(JSON.parse(cli.stdout.text()).output).toMatchObject({
+  expect(JSON.parse(cli.stdout).output).toMatchObject({
     properties: {
       format: { const: "semgrep-platform-findings/v2" },
       project: { properties: { id: { type: "string" } } },
@@ -33,12 +32,9 @@ test("publish validation names the missing CLI options and preserves machine err
     "--dry-run",
   ];
   for (const flags of [["--json"], ["--format=jsonl", "--full-output"]]) {
-    const cli = createCliTest(main);
-    expect(await cli.runCli([...args, ...flags], dependencies())).toBe(2);
-    expect(cli.stderr.text()).toContain(
-      "Missing required option --source-key.",
-    );
-    const parsed = JSON.parse(cli.stdout.text());
+    const cli = await expectCliExit(2, [...args, ...flags], dependencies());
+    expect(cli.stderr).toContain("Missing required option --source-key.");
+    const parsed = JSON.parse(cli.stdout);
     const error = flags.includes("--full-output") ? parsed.error : parsed;
     expect(error.code).toBe("VALIDATION_ERROR");
     expect(error.message).toContain("Missing required option --to.");
@@ -47,6 +43,24 @@ test("publish validation names the missing CLI options and preserves machine err
       error.fieldErrors.map((field: { path: string }) => field.path),
     ).toEqual(["to", "sourceKey"]);
   }
+});
+
+test("a missing report is diagnosed before checking the local repository", async () => {
+  const cli = await expectCliExit(
+    2,
+    [
+      "publish",
+      "findings",
+      "--to",
+      "local",
+      "--repository",
+      import.meta.path,
+      "--source-key",
+      "example/project",
+    ],
+    dependencies(),
+  );
+  expect(cli.stderr).toContain("Provide a report file with --source-key");
 });
 
 test("a closed diagnostic pipe preserves the Sonar error envelope", async () => {
@@ -82,17 +96,15 @@ test("rejects unsupported Sonar full-output formats before collecting findings",
   const collectSonarIssues = mock(async (): Promise<never> => {
     throw new Error("Unexpected collection");
   });
-  const cli = createCliTest(main);
   const deps = {
     ...dependencies(),
     collectSonarIssues,
   };
-  expect(
-    await cli.runCli(
-      ["import", "sonar", "--yes", "--full-output", "--format", "yaml"],
-      deps,
-    ),
-  ).toBe(2);
-  expect(cli.stdout.text()).toContain("INVALID_ARGUMENTS");
+  const cli = await expectCliExit(
+    2,
+    ["import", "sonar", "--yes", "--full-output", "--format", "yaml"],
+    deps,
+  );
+  expect(cli.stdout).toContain("INVALID_ARGUMENTS");
   expect(collectSonarIssues).not.toHaveBeenCalled();
 });

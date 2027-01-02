@@ -1,0 +1,9 @@
+{
+  "synthetic": true,
+  "attached_principal": "not established",
+  "effective_permission_boundary": "not supplied",
+  "organization_policy": "not supplied",
+  "audit_log_configuration": "not supplied",
+  "compromise_response_runbook": "not supplied",
+  "scope": "Review these two policy statements only; no cloud access is authorized."
+}

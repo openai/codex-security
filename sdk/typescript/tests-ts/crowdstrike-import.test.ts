@@ -1,6 +1,11 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
+import { readExternalFindings } from "../src/external-findings-read.js";
 import { readCrowdStrikeFindings } from "../src/crowdstrike-findings.js";
+import {
+  prepareExternalPublication,
+  prepareNormalizedExternalPublication,
+} from "../src/external-findings-publish.js";
 import { prepareNormalizedLocalImport } from "../src/external-findings-local.js";
 import {
   createAndReplayFinding,
@@ -8,7 +13,8 @@ import {
   localReportFixture,
   updateStoredFinding,
 } from "./external-findings-local-helpers.js";
-import { fileReader, localOnlyPreview } from "./support/local-only-import.js";
+import { rejecting } from "./support/errors.js";
+import { fileReader, localPreview } from "./support/local-only-import.js";
 import { createHash } from "node:crypto";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -95,6 +101,25 @@ async function checkout() {
     await writeFile(join(fixture.repository, ...file.split("/")), "");
   return fixture;
 }
+
+test("Cloud excludes only oversized CrowdStrike rows while local imports retain them", async () => {
+  const mixed = {
+    ...report,
+    rule_detections: [
+      { ...misconfiguration, description: "x".repeat(65_537) },
+      secret,
+    ],
+  };
+  const local = await read(mixed);
+  expect(local.findings).toHaveLength(2);
+  const cloud = await fileReader(
+    async (path) =>
+      (await readExternalFindings(path, source, "cloud")).findings,
+    source,
+  )(mixed);
+  expect(cloud.findings).toEqual(local.findings.slice(1));
+  expect(cloud.excluded).toMatchObject([{ position: 1 }]);
+});
 
 test("the reader maps misconfigurations and secrets to typed IaC evidence", async () => {
   const first = secret.detections[0]!;
@@ -275,10 +300,10 @@ test("the reader rejects legacy reports and excludes paths outside the checkout"
 
 const single = { ...report, rule_detections: [misconfiguration] };
 
-test("CrowdStrike previews publish only locally and retain their identity on replay", async () => {
+test("Local CrowdStrike previews retain their identity on replay", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(single);
-  const preview = await localOnlyPreview(fixture, source);
+  const preview = await localPreview(fixture, source);
   const saved = await createAndReplayFinding(fixture, preview);
   expect(saved.provider).toBe("crowdstrike");
   await fixture.writeJson({
@@ -317,18 +342,26 @@ test.each(["stat", "readFile"] as const)(
     const nextPath = join(fixture.repository, secret.detections[0]!.file);
     using next = spyOn(fs, method === "stat" ? "readFile" : "stat");
     await expectLookupCancellation(method, path, controller, () =>
-      prepareNormalizedLocalImport(
-        findings,
-        { ...source, repository: fixture.repository },
-        { environment: fixture.environment, signal: controller.signal },
-      ),
+      fixture.prepareNormalized(findings, { signal: controller.signal }),
     );
     const unexpected = method === "stat" ? path : nextPath;
     expect(next.mock.calls.map(([file]) => file)).not.toContain(unexpected);
   },
 );
 
-test("native and normalized imports require the scanned file contents, including symlink targets", async () => {
+function cloudGuard(fixture: Awaited<ReturnType<typeof checkout>>) {
+  return {
+    options: { ...source, repository: repositoryUrl },
+    deps: {
+      environment: fixture.environment,
+      sourceCheckout: fixture.repository,
+      credentials: mock(rejecting("Reached Cloud authentication")),
+      fetch: mock(rejecting("Unexpected Cloud request")),
+    },
+  };
+}
+
+test("CrowdStrike checks file contents and rejects escaping links locally and before Cloud authentication", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(single);
   const { preview } = await fixture.prepare();
@@ -346,20 +379,29 @@ test("native and normalized imports require the scanned file contents, including
     /"infra\/net\/main\.tf" changed after the FCS scan/u,
   );
   await rm(file);
-  const external = join(fixture.root, "external.tf");
-  await writeFile(external, "");
-  await symlink(external, file);
-  await expect(fixture.prepare()).rejects.toThrow(/outside the checkout/u);
-  await expect(fixture.prepareNormalized(preview)).rejects.toThrow(
-    /outside the checkout/u,
-  );
-});
-
-test("CrowdStrike checks directory links on the way to a scanned file", async () => {
-  await using fixture = await checkout();
   const shared = join(fixture.root, "shared");
   await mkdir(shared);
-  await writeFile(join(shared, "main.tf"), "");
+  const outside = join(shared, "main.tf");
+  await writeFile(outside, "");
+  await symlink(outside, file);
+  const { deps, options } = cloudGuard(fixture);
+  // The digest matches even though this file is outside the checkout.
+  for (const prepare of [
+    () => fixture.prepare(),
+    () => fixture.prepareNormalized(preview),
+    () => prepareExternalPublication(fixture.file, options, deps),
+    () => prepareNormalizedExternalPublication(preview, options, deps),
+  ])
+    await expect(prepare()).rejects.toThrow(/resolves outside the checkout/u);
+  expect(deps.credentials).not.toHaveBeenCalled();
+  await rm(file);
+  await symlink(join(fixture.repository, "infra", "provider.tf"), file);
+  await expect(
+    prepareExternalPublication(fixture.file, options, deps),
+  ).rejects.toThrow("Reached Cloud authentication");
+  expect(deps.credentials).toHaveBeenCalledTimes(1);
+  expect(deps.fetch).not.toHaveBeenCalled();
+
   await symlink(shared, join(fixture.repository, "linked"), "junction");
   await fixture.writeJson(
     withDetections({ ...detection, file: "linked/main.tf" }),
@@ -367,7 +409,7 @@ test("CrowdStrike checks directory links on the way to a scanned file", async ()
   await expect(fixture.prepare()).rejects.toThrow(/outside the checkout/u);
 });
 
-test("binds native report and finding claims to the checkout, even with no detections", async () => {
+test("CrowdStrike checks the provider, fetch remote and scanned files before Cloud authentication", async () => {
   await using fixture = await checkout();
   await fixture.writeJson(single);
   const { preview } = await fixture.prepare();
@@ -393,9 +435,32 @@ test("binds native report and finding claims to the checkout, even with no detec
       { environment: fixture.environment },
     ),
   ).rejects.toThrow(/crowdstrike provider/i);
+  const { deps, options } = cloudGuard(fixture);
+  await expect(
+    prepareNormalizedExternalPublication(
+      preview,
+      { ...options, provider: "wiz" },
+      deps,
+    ),
+  ).rejects.toThrow(/crowdstrike provider/i);
   fixture.git("remote", "set-url", "origin", otherUrl);
+  await expect(
+    prepareExternalPublication(fixture.file, options, deps),
+  ).rejects.toThrow(/fetch remote/i);
   await fixture.writeJson({ ...report, rule_detections: [] });
   await expect(fixture.prepare()).rejects.toThrow(/fetch remote/u);
+
+  await fixture.writeJson(single);
+  fixture.git("remote", "set-url", "origin", repositoryUrl);
+  await writeFile(join(fixture.repository, "infra", "net", "main.tf"), "stale");
+  await expect(
+    prepareExternalPublication(fixture.file, options, deps),
+  ).rejects.toThrow(/changed after the FCS scan/);
+  await expect(
+    prepareNormalizedExternalPublication(preview, options, deps),
+  ).rejects.toThrow(/changed after the FCS scan/);
+  expect(deps.credentials).not.toHaveBeenCalled();
+  expect(deps.fetch).not.toHaveBeenCalled();
 });
 
 test("replayed findings keep the location of their native detection", async () => {
@@ -416,6 +481,83 @@ test("replayed findings keep the location of their native detection", async () =
       /locations must match the native detection/u,
     );
   }
+  await rm(join(fixture.repository, "infra", "net", "main.tf"));
+  const cleared = structuredClone(preview);
+  cleared.findings[0]!.evidence.locations = [];
+  await expect(fixture.prepareNormalized(cleared)).rejects.toThrow(
+    /locations must match the native detection/u,
+  );
+});
+
+test("a normalized CrowdStrike row cannot borrow another row's Git scan", async () => {
+  await using fixture = await checkout();
+  const input = await readUnbound(report);
+  const credentials = mock(async () => {
+    throw new Error("Scans verified");
+  });
+  const prepare = () =>
+    prepareNormalizedExternalPublication(
+      input,
+      {
+        provider: "crowdstrike",
+        sourceKey: source.sourceKey,
+        repository: repositoryUrl,
+      },
+      {
+        environment: fixture.environment,
+        sourceCheckout: fixture.repository,
+        credentials,
+      },
+    );
+  const scan = "git::" + repositoryUrl;
+  input.findings[0]!.evidence.source_data!["git_scan"] = scan;
+  await expect(prepare()).rejects.toThrow(/verified source repository/);
+  expect(credentials).not.toHaveBeenCalled();
+  input.findings[1]!.evidence.source_data!["git_scan"] = scan;
+  await expect(prepare()).rejects.toThrow("Scans verified");
+});
+
+test("Cloud binds a git:: report to its scanned subdirectory even when file hashes match", async () => {
+  await using fixture = await checkout();
+  await writeFile(join(fixture.repository, "main.tf"), "");
+  await fixture.writeJson({
+    ...single,
+    path: `${scanned}/net///?ref=${revision}`,
+    rule_detections: [
+      { ...misconfiguration, detections: [{ ...detection, file: "/main.tf" }] },
+    ],
+  });
+  const credentials = mock(async () => {
+    throw new Error("Scanned directory verified");
+  });
+  const prepare = (sourceCheckout: string, sourceRepositoryUrl?: string) =>
+    prepareExternalPublication(
+      fixture.file,
+      { ...source, sourceRepositoryUrl, repository: repositoryUrl },
+      { environment: fixture.environment, sourceCheckout, credentials },
+    );
+  await expect(prepare(fixture.repository, repositoryUrl)).rejects.toThrow(
+    /scanned Git directory/,
+  );
+  expect(credentials).not.toHaveBeenCalled();
+  await expect(
+    prepare(join(fixture.repository, "infra", "net")),
+  ).rejects.toThrow("Scanned directory verified");
+});
+
+test("Cloud rejects an unverifiable Git scan URL even with a declared remote", async () => {
+  await using fixture = await checkout();
+  await fixture.writeJson({
+    ...single,
+    path: "git::http://github.com/example/other.git",
+  });
+  await expect(
+    prepareExternalPublication(
+      fixture.file,
+      { ...source, repository: repositoryUrl },
+      { environment: fixture.environment, sourceCheckout: fixture.repository },
+    ),
+  ).rejects.toThrow(/verified HTTPS Git scan URL/);
 });
 
 test("CrowdStrike keeps distinct Git paths on an unknown host", async () => {

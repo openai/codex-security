@@ -97,7 +97,23 @@ test("review-events reads one batch and forwards the explicit screening and revi
   });
 });
 
-test.each(["{", '{"schemaVersion":2,"source":"demo","groups":[]}'])(
+test("filtered event sources preserve text without emitting terminal controls", async () => {
+  const source = "audit\u001b[2J";
+  const deps = dependencies();
+  deps.recordsInput = Readable.from([JSON.stringify({ ...batch, source })]);
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(["review-events", "--filter-output=source"], deps),
+  ).toBe(0);
+  expect(cli.stdout.text()).not.toContain("\u001b");
+  expect(JSON.parse(cli.stdout.text())).toBe(source);
+});
+
+test.each([
+  "{",
+  '{"schemaVersion":2,"source":"demo","groups":[]}',
+  String.raw`{"schemaVersion":1,"source":"demo","groups":[{"id":"g","events":["CEF:0|Example|Audit|1|100|Login|5|"]}],"gr\u006fups":[]}`,
+])(
   "invalid stdin fails on stderr without emitting a successful review",
   async (input) => {
     const deps = dependencies();

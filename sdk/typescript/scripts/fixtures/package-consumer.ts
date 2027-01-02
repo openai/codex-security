@@ -12,9 +12,12 @@ export async function scan(repository: string, file: string) {
       deep: { subagents_per_worker: 0, stop_after_consecutive_errors: 2 },
     },
     limits: { max_cost_usd_per_scan: 5 },
+    validation: { scope: { instructions: "Check production workers." } },
     policy: { fail_on_severity: "high" },
   };
-  sdk.resolveProjectConfig(input).options satisfies sdk.ScanSettings;
+  const resolved = sdk.resolveProjectConfig(input);
+  resolved.options satisfies sdk.ScanSettings;
+  resolved.validation?.scope?.instructions satisfies string | undefined;
   const { config, options } = await sdk.loadProjectConfig(file);
   await using client = new sdk.CodexSecurity(config);
   const selected: sdk.ScanOptions = {
@@ -31,6 +34,14 @@ export async function scan(repository: string, file: string) {
     },
   };
   const result: sdk.ScanResult = await client.run(repository, selected);
+  result.repositoryFindings satisfies
+    | readonly {
+        severity: sdk.Finding["severity"];
+        knownSince?: string;
+        knownScanIds?: string[];
+        matchedFindingIds?: string[];
+      }[]
+    | undefined;
   result.review.deferredCount satisfies number | undefined;
   if (options.failureSeverity)
     result.hasFindingsAtOrAbove(options.failureSeverity) satisfies boolean;
@@ -49,6 +60,18 @@ export async function scan(repository: string, file: string) {
   sdk.planComponents(repository, { codex: {} });
   // @ts-expect-error The constructor accepting dependencies is internal.
   new sdk.CodexSecurity({}, undefined as never, undefined as never);
+}
+
+// A finding need not have any prior scan history or a numeric severity score.
+export function firstOccurrence(finding: sdk.Finding): sdk.RepositoryFinding {
+  return {
+    ...finding,
+    severity: { level: finding.severity.level },
+    scanId: "scan",
+    targetId: "target",
+    status: "open",
+    confirmedInLatestScan: true,
+  };
 }
 
 export async function remediate(

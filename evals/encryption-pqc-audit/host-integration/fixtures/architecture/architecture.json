@@ -1,0 +1,38 @@
+{
+  "synthetic": true,
+  "components": [
+    {
+      "id": "edge",
+      "product": "NGINX",
+      "build": "unknown",
+      "owner": "edge team"
+    },
+    {
+      "id": "app",
+      "product": "records app",
+      "build": "unknown",
+      "owner": "application team"
+    }
+  ],
+  "legs": [
+    {
+      "from": "client",
+      "to": "edge",
+      "evidence": "saved configuration allows TLS 1.2 and 1.3",
+      "runtime": "unknown"
+    },
+    {
+      "from": "edge",
+      "to": "app",
+      "evidence": "TLS origination is configured",
+      "server_authentication": "not supplied",
+      "runtime": "unknown"
+    }
+  ],
+  "selected_policy": null,
+  "requested_decision": "PQC migration architecture and a phased validation plan",
+  "constraints": [
+    "No application changes",
+    "No source tree or exact vendor build supplied"
+  ]
+}

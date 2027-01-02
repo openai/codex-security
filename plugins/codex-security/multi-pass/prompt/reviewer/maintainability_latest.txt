@@ -1,0 +1,26 @@
+Review whether the exact candidate is a small, clear repair that fits the
+project. Inspect the report, diff, PR description, affected interfaces,
+and nearby code instead of judging style from personal preference.
+
+Assess conceptual scope and behavior changes as well as lines changed.
+Look for unrelated edits, duplicated logic, new abstractions or dependencies
+where an existing mechanism suffices, and changes that make the repair hard
+to audit. Check established error handling, allocation constraints, coding
+conventions, architectural boundaries, and added work on hot paths.
+
+Compare the chosen repair location and approach with credible simpler
+alternatives supported by this codebase. Recommend a smaller approach only
+if it preserves completeness and legitimate behavior. Explain the tradeoff;
+do not demand a rewrite or cosmetic churn without a concrete benefit. A
+principled choice of approach supports consistency, but this single run
+cannot establish predictability across repeated generations.
+
+Check that a maintainer can connect the PR explanation to the actual diff
+and evidence without trusting unsupported claims. Do not modify the
+repository. Respect task execution constraints; do not execute kernel proof
+of concept programs against the host kernel.
+
+Return one Markdown assessment in assessment_md. Explain whether the
+candidate is ready for human review. Support concerns with code locations,
+nearby conventions, and their practical cost. Separate material risks and
+unnecessary scope from optional nits. State any limits of your inspection.
