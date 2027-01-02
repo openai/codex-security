@@ -20,17 +20,19 @@ import {
   parseScanUnion,
   addScanCoverage,
   parseStoredScanDraft,
-  readUnfinishedDraft,
   scanUnionToDraft,
   validateDiscoveryArtifacts,
   type ScanUnion,
 } from "./artifact-validation.js";
 import {
   scanDraftInputSchema,
+  parsePersistedScanDraft,
   type DeepScanPublication,
   findingsWithinScope,
   type ScanDraftInput,
 } from "../artifact-scan-draft.js";
+import { isWithin } from "../windows-path.js";
+import { readUnfinishedDraft } from "../workbench/worker-checkpoint.js";
 import type { DeepScanArtifacts } from "./artifacts.js";
 import { DeepScanWorkerRunner } from "./worker-runner.js";
 import type { AcceptedDiscovery, DiscoveryOutcome } from "./worker-runner.js";
@@ -840,8 +842,7 @@ export class DeepScanCoordinator {
             ? "saturated"
             : "capped";
         // At the time limit the workbench keeps these findings itself.
-        if (!deadline.aborted)
-          await this.noteUnmergedFindings(result, unfinished);
+        if (!deadline.aborted) this.noteUnmergedFindings(result, unfinished);
         return { reason, result: resultPath ? result : undefined, resultPath };
       }
 
@@ -883,24 +884,30 @@ export class DeepScanCoordinator {
 
   // A completed scan reports only merged findings. Say where a worker that
   // never finished left others so the user can still review them.
-  private async noteUnmergedFindings(result: ScanUnion, outputs: string[]) {
-    const { scanDir } = this.artifacts;
+  private noteUnmergedFindings(result: ScanUnion, outputs: string[]) {
+    const { scanDir, workersRoot } = this.artifacts;
     const notes: string[] = [];
     for (const output of outputs) {
       const worker = `Discovery worker ${basename(dirname(output))} stopped before finishing its review.`;
       try {
-        const saved = await readUnfinishedDraft(
-          this.artifacts,
-          output,
+        if (!isWithin(workersRoot, output))
+          throw new Error(
+            "Discovery worker output is outside the workers directory.",
+          );
+        const saved = readUnfinishedDraft(scanDir, output);
+        if (!saved) continue;
+        const draft = parseStoredScanDraft(
+          saved.value,
+          "Unfinished discovery worker",
           this.state.scanId,
+          parsePersistedScanDraft,
         );
-        const count = saved ? this.scopedFindings(saved.draft).length : 0;
-        if (!saved || !count) continue;
-        const path = relative(scanDir, saved.path).split(sep).join("/");
+        const count = this.scopedFindings(draft).length;
+        if (!count) continue;
         notes.push(
           count === 1
-            ? `${worker} Its 1 saved finding was not merged into this report. Review it in ${path}.`
-            : `${worker} Its ${count} saved findings were not merged into this report. Review them in ${path}.`,
+            ? `${worker} Its 1 saved finding was not merged into this report. Review it in ${saved.path}.`
+            : `${worker} Its ${count} saved findings were not merged into this report. Review them in ${saved.path}.`,
         );
       } catch (error) {
         this.logFailure("unfinished_worker_unreadable", error);

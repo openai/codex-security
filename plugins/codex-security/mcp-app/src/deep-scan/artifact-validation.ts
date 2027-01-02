@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
 import { dirname, join, posix, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { workerAttemptsPath } from "../workbench/worker-archives.js";
@@ -186,37 +185,6 @@ export async function validateDiscoveryArtifacts(
     }
   }
   return result;
-}
-
-/** Read the last draft of a worker that never finished. It already applies the rejections from its earlier attempts. */
-export async function readUnfinishedDraft(
-  artifacts: DeepScanArtifacts,
-  artifactDir: string,
-  scanId: string,
-) {
-  const attempts = join(dirname(artifactDir), "attempts");
-  const archived = existsSync(attempts)
-    ? readdirSync(attempts).sort().reverse()
-    : [];
-  const read = (path: string) => readJsonObject(path, artifacts.workersRoot);
-  for (const root of [
-    artifactDir,
-    ...archived.map((name) => join(attempts, name)),
-  ]) {
-    // A failed last attempt keeps its checkpoint but not its result.json.
-    let path = join(root, "result.json");
-    const head = join(root, "checkpoint-head.json");
-    if (existsSync(head))
-      path = join(root, "checkpoints", String((await read(head)).checkpoint));
-    else if (!existsSync(path)) continue;
-    const draft = parseStoredScanDraft(
-      await read(path),
-      "Unfinished discovery worker",
-      scanId,
-      parsePersistedScanDraft,
-    );
-    return { path, draft };
-  }
 }
 
 /** Qualify worker-local IDs and receipt paths before combining accepted coverage. */

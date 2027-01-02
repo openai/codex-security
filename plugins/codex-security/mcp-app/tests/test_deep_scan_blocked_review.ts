@@ -213,27 +213,48 @@ for (const [reason, stopAfterNoNew] of [
   });
 }
 
-test("a resumed scan mentions findings left by a worker from the interrupted run", async () => {
-  const { drafts, run, store } = await unfinishedWorker([
-    { complete: false, findings: [critical, reported] },
-  ]);
-  const interrupted = await run({
-    async onComplete() {
-      throw new Error("The host stopped before publication.");
-    },
+for (const changed of [false, true]) {
+  test(`a resumed scan ${changed ? "flags a changed checkpoint" : "links to the saved findings"}`, async () => {
+    const { drafts, run, store, scanDir } = await unfinishedWorker([
+      { complete: false, findings: [critical, reported] },
+    ]);
+    const interrupted = await run({
+      async onComplete() {
+        throw new Error("The host stopped before publication.");
+      },
+    });
+    assert.equal(interrupted.status, "failed");
+    const output = "artifacts/deep_discovery/workers/discovery-0001/output";
+    const { checkpoint } = await readJson(
+      scanDir,
+      output,
+      "checkpoint-head.json",
+    );
+    const path = `${output}/checkpoints/${checkpoint}`;
+    if (changed) {
+      const saved = await readJson(scanDir, path);
+      saved.findings[0].title = "Changed after recording";
+      await writeFile(join(scanDir, path), JSON.stringify(saved));
+    }
+    await store.reopen();
+    store.run.error = undefined;
+    const terminal = await run({ run: await store.get() });
+    assert.equal(terminal.status, "succeeded", terminal.error);
+    assert.deepEqual(drafts[0].findings, []);
+    assert.equal(drafts[0].scope?.limitations?.length, 1);
+    const [note] = drafts[0].scope.limitations;
+    if (changed) {
+      assert.match(note, /could not be read/);
+    } else {
+      assert.match(note, /2 saved findings were not merged/);
+      assert.ok(note.endsWith(`Review them in ${path}.`), note);
+      assert.deepEqual(titles(await readJson(scanDir, path)), [
+        critical.title,
+        reported.title,
+      ]);
+    }
   });
-  assert.equal(interrupted.status, "failed");
-  await store.reopen();
-  store.run.error = undefined;
-  const terminal = await run({ run: await store.get() });
-  assert.equal(terminal.status, "succeeded", terminal.error);
-  assert.deepEqual(drafts[0].findings, []);
-  assert.equal(drafts[0].scope?.limitations?.length, 1);
-  assert.match(
-    drafts[0].scope.limitations[0],
-    /Its 2 saved findings were not merged into this report\. Review them in /,
-  );
-});
+}
 
 const silent: [string, Save[]][] = [
   ["saved no findings", [{ complete: false }]],
@@ -255,16 +276,27 @@ for (const [name, attempts] of silent) {
   });
 }
 
-test("an unreadable draft from an unfinished worker does not fail the scan", async () => {
-  const { drafts, run } = await unfinishedWorker([
-    { complete: true, raw: "{" },
-  ]);
-  const terminal = await run();
-  assert.equal(terminal.status, "succeeded", terminal.error);
-  assert.deepEqual(drafts[0].scope?.limitations, [
-    "Discovery worker discovery-0001 stopped before finishing its review. Its saved results could not be read.",
-  ]);
-});
+for (const [name, raw] of [
+  ["unreadable checkpoint head", "{"],
+  [
+    "reference to a sibling's merged result",
+    JSON.stringify({
+      checkpoint: "../../../discovery-0002/output/result.json",
+    }),
+  ],
+] as const) {
+  test(`an unfinished worker's ${name} cannot change the scan result`, async () => {
+    const { drafts, run } = await unfinishedWorker([{ complete: false, raw }], {
+      sibling: [reported],
+    });
+    const terminal = await run();
+    assert.equal(terminal.status, "succeeded", terminal.error);
+    assert.deepEqual(titles(drafts[0]), [reported.title]);
+    assert.deepEqual(drafts[0].scope?.limitations, [
+      "Discovery worker discovery-0001 stopped before finishing its review. Its saved results could not be read.",
+    ]);
+  });
+}
 
 test("the time limit still leaves saved findings to the workbench", async () => {
   const { drafts, run } = await unfinishedWorker(
