@@ -431,7 +431,7 @@ async function extractDocx(
     const elements: {
       wordName?: string;
       hidden?: boolean;
-      deletedBreak?: boolean;
+      joinNext?: boolean;
       ignored?: boolean;
       layout: boolean;
     }[] = [];
@@ -490,15 +490,7 @@ async function extractDocx(
         elements.at(-2)?.wordName === "pPr" &&
         paragraph?.wordName === "p"
       )
-        paragraph.deletedBreak = true;
-      // A drop cap frame displays its letter at the start of the next paragraph.
-      if (
-        wordName === "framePr" &&
-        parent?.wordName === "pPr" &&
-        elements.at(-2)?.wordName === "p" &&
-        ["drop", "margin"].includes(wordAttribute(attributes, "dropCap"))
-      )
-        elements.at(-2)!.deletedBreak = true;
+        paragraph.joinNext = true;
       const ignored =
         parent?.ignored ||
         // Paragraph tab stops use w:tab elements inside w:tabs.
@@ -523,13 +515,21 @@ async function extractDocx(
         placeholders[placeholders.length - 1] = isEnabled(
           wordAttribute(attributes, "val"),
         );
-      const run = elements.at(-3);
+      const grandparent = elements.at(-3);
       if (
         wordName === "vanish" &&
         parent?.wordName === "rPr" &&
-        run?.wordName === "r"
+        grandparent?.wordName === "r"
       )
-        run.hidden = isEnabled(wordAttribute(attributes, "val", true));
+        grandparent.hidden = isEnabled(wordAttribute(attributes, "val", true));
+      // A drop cap displays its letter at the start of the next paragraph.
+      if (
+        wordName === "framePr" &&
+        parent?.wordName === "pPr" &&
+        grandparent?.wordName === "p" &&
+        ["drop", "margin"].includes(wordAttribute(attributes, "dropCap", true))
+      )
+        grandparent.joinNext = true;
       if (localName === "txbxContent") scopes.push({ story: [] });
       else if (localName === "document") documentElement = true;
       else if (localName === "instrText") instructionText = true;
@@ -560,7 +560,7 @@ async function extractDocx(
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
-      if (!isSelfClosing && localName === "p" && !element?.deletedBreak)
+      if (!isSelfClosing && localName === "p" && !element?.joinNext)
         append("\n");
     });
     // Word stores drawing positions and relative sizes as character data.
