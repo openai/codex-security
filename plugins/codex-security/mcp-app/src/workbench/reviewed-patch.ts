@@ -19,6 +19,7 @@ import { fsPath, resolvedPathText } from "../helpers/helper-files";
 import {
   checkoutGit,
   type CheckoutReplay,
+  deniedEntries,
   directoryContentDigest,
   gitSelection,
   retainedUnder,
@@ -255,9 +256,10 @@ export async function appliedDigest(
       ): Promise<void> => {
         // fs.cp decodes filenames and symlink targets as UTF-8. Match Git
         // on decoded names but preserve POSIX bytes in every filesystem call.
-        for (const bytes of await readdir(fsPath(root), {
+        const entries = await readdir(fsPath(root), {
           encoding: "buffer",
-        })) {
+        }).catch((error: unknown) => deniedEntries(error, prefix, !gitDir));
+        for (const bytes of entries) {
           const part = decodeGitPath(bytes);
           const name = prefix + part;
           const path = join(root, part);

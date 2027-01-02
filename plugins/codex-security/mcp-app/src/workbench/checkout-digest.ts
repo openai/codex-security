@@ -355,6 +355,13 @@ function linkBytes(path: string) {
     : target;
 }
 
+// Only plain checkout snapshots and their replay can omit a child's contents.
+export function deniedEntries(error: unknown, prefix: string, plain: boolean) {
+  const { code } = error as NodeJS.ErrnoException;
+  if (plain && prefix && (code === "EACCES" || code === "EPERM")) return [];
+  throw error;
+}
+
 export async function directoryContentDigest(
   target: string,
   excluded: readonly string[] = [],
@@ -443,18 +450,20 @@ export async function directoryContentDigest(
     selection?: ReturnType<typeof gitSelection>,
     base = "",
   ): Promise<boolean> {
-    const fd =
-      process.platform === "win32"
-        ? undefined
-        : openSync(fsPath(path), directoryFlags);
+    let fd: number | undefined;
     try {
-      const parent =
-        process.platform === "linux" ? "/proc/self/fd/" + fd : path;
-      // Directory snapshots order decoded components, but hash the original
-      // filename bytes, including any undecodable POSIX bytes.
-      const entries = readdirSync(fsPath(parent), { encoding: "buffer" });
-      if (process.platform === "win32" && entries.some((name) => !isUtf8(name)))
-        return false;
+      let parent = path;
+      let entries: Buffer[];
+      try {
+        if (!windows) fd = openSync(fsPath(path), directoryFlags);
+        if (process.platform === "linux") parent = "/proc/self/fd/" + fd;
+        // Directory snapshots order decoded components, but hash the original
+        // filename bytes, including any undecodable POSIX bytes.
+        entries = readdirSync(fsPath(parent), { encoding: "buffer" });
+      } catch (error) {
+        entries = deniedEntries(error, prefix, mode === "checkout" && !scope);
+      }
+      if (windows && entries.some((name) => !isUtf8(name))) return false;
       for (const name of entries.map(decodeGitPath).sort(compareNames)) {
         const relative = prefix ? prefix + "/" + name : name;
         const local = relative.slice(base.length);
