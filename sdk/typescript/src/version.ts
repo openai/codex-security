@@ -78,6 +78,11 @@ function resolveUpdate(
     ? realpathSync(process.execPath)
     : undefined,
 ) {
+  // Use the launcher to find the owner of a package in pnpm's shared store.
+  const storePath =
+    /[\\/]@openai(?:[\\/][^\\/]+){2}[\\/][\da-f]{64}[\\/]node_modules[\\/]/u;
+  const fromPnpmStore = storePath.test(entrypoint);
+  if (fromPnpmStore) entrypoint = process.argv[1] ?? entrypoint;
   const windowsPath =
     !entrypoint.startsWith("/") && win32.isAbsolute(entrypoint);
   const path =
@@ -85,10 +90,10 @@ function resolveUpdate(
       ? entrypoint
       : entrypoint.replaceAll("\\", "/").toLowerCase();
 
-  if (invokedWithNpx(environment, path)) {
+  if (invokedWithNpx(environment, fromPnpmStore ? "" : path)) {
     return { command: `npx ${LATEST_PACKAGE}` } as const;
   }
-  if (path.includes("/.install/node_modules/")) {
+  if (!fromPnpmStore && path.includes("/.install/node_modules/")) {
     return {
       command:
         "download and extract the latest Codex Security CLI archive (npm-vX.Y.Z)",
@@ -103,6 +108,12 @@ function resolveUpdate(
           .replaceAll("\\", "/")
           .toLowerCase();
   const modules = path.indexOf("/node_modules/");
+  // Both global and project shims can launch the store directly.
+  if (fromPnpmStore && (modules < 0 || storePath.test(path))) {
+    return {
+      command: `pnpm add -g ${LATEST_PACKAGE} (global) or pnpm add ${LATEST_PACKAGE} (project)`,
+    } as const;
+  }
   const directory =
     modules < 0 ? dirname(entrypoint) : entrypoint.slice(0, modules + 1);
   const installRoot = modules < 0 ? path : path.slice(0, modules + 1);
@@ -131,24 +142,27 @@ function resolveUpdate(
   const globalManager = globalLayouts.find(([part]) =>
     installRoot.includes(part),
   )?.[1];
-  const global =
-    Boolean(globalManager) ||
-    (installRoot.endsWith("/lib/") && manifest === undefined) ||
-    installRoot.endsWith("/appdata/roaming/npm/") ||
-    (nodeModulesDirectory !== undefined &&
-      (path.startsWith(`${nodeModulesDirectory}/`) ||
-        // A custom npm prefix on Windows keeps command shims beside node_modules.
-        (modules >= 0 &&
-          manifest === undefined &&
-          existsSync(join(directory, `${CLI_NAME}.cmd`)))));
+  // For shared stores only a versioned hash link identifies a global install.
+  const global = fromPnpmStore
+    ? /\/v\d+\/[\da-f]{64}\/$/u.test(installRoot)
+    : Boolean(globalManager) ||
+      (installRoot.endsWith("/lib/") && manifest === undefined) ||
+      installRoot.endsWith("/appdata/roaming/npm/") ||
+      (nodeModulesDirectory !== undefined &&
+        (path.startsWith(`${nodeModulesDirectory}/`) ||
+          // A custom npm prefix on Windows keeps command shims beside node_modules.
+          (modules >= 0 &&
+            manifest === undefined &&
+            existsSync(join(directory, `${CLI_NAME}.cmd`)))));
   if (!global && modules < 0)
     return { command: `npx ${LATEST_PACKAGE}` } as const;
 
   // A manager-specific store takes precedence over manifests, lockfiles, and
   // the shell's user agent. Global installs are independent of the caller.
   const managers = ["pnpm", "yarn", "bun"];
-  let manager =
-    globalManager ?? managers.find((name) => path.includes(`/.${name}/`));
+  let manager = fromPnpmStore
+    ? "pnpm"
+    : (globalManager ?? managers.find((name) => path.includes(`/.${name}/`)));
   if (!manager && !global) {
     const packageManager = manifest?.["packageManager"];
     const locks = [

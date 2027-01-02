@@ -9,7 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { expect, test, mock } from "bun:test";
 import {
   checkForUpdate,
@@ -186,6 +186,44 @@ test("project updates preserve dependency type, manager and pnpm workspace scope
     installUpdate({ ...env, npm_command: "exec" }, entrypoint),
   ).rejects.toThrow("To use the latest version, npx " + latest);
   expect(existsSync(marker)).toBe(false);
+});
+
+test("updates from a shared pnpm store follow the launched installation", async () => {
+  await using dir = await scopedTemporaryDirectory("project-update-");
+  writeFileSync(
+    join(dir.path, "package.json"),
+    JSON.stringify({ devDependencies: { [name]: "0.9.0" } }),
+  );
+  writeFileSync(join(dir.path, "pnpm-workspace.yaml"), "packages: ['apps/*']");
+  const bin = join("node_modules", name, "bin/codex-security.mjs");
+  const store = join(dir.path, "v11/links", name, "0.9.0", "a1".repeat(32));
+  const entrypoint = join(store, "node_modules", name, "dist/version.js");
+  const globalLink = join("v11", "b2".repeat(32), bin);
+  const windowsLink = win32.join("D:/custom home/global", globalLink);
+  const global = `pnpm add -g ${latest}`;
+  const project = `pnpm add ${latest}`;
+  const both = `${global} (global) or ${project} (project)`;
+  const argv = process.argv;
+  try {
+    for (const [path, command] of [
+      [windowsLink, global],
+      [windowsLink.toUpperCase(), global],
+      [join(dir.path, "custom globalDir", globalLink), global],
+      [join(dir.path, "v11/global-project", bin), project],
+      [join(dir.path, ".install", bin), project],
+      [join(dir.path, "_npx/local", bin), project],
+      [join(dir.path, "pnpm/global/web", bin), project],
+      [join(dir.path, bin), `pnpm add --workspace-root --save-dev ${latest}`],
+      [join(store, bin), both],
+      [join(dir.path, "launcher.mjs"), both],
+    ] as const) {
+      process.argv = [process.execPath, path];
+      expect(updateCommand({}, entrypoint), path).toBe(command);
+      await expect(installUpdate({}, entrypoint)).rejects.toThrow(command);
+    }
+  } finally {
+    process.argv = argv;
+  }
 });
 
 test("project updates accept a leading UTF-8 BOM and still require valid JSON", async () => {
