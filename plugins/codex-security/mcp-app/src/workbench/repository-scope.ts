@@ -191,6 +191,7 @@ export function scanFilter(
     values.push(targetId);
   }
   return {
+    targetId,
     ...(generation && aliases?.size ? { generation, aliases } : {}),
     clause: clauses.length ? "(" + clauses.join(" OR ") + ")" : "0",
     values,
@@ -553,7 +554,7 @@ export function repositoryScopeReader(
           )
         )
           return hasGit ? undefined : noMatch();
-        return { path, targetId: target.id, ...scanFilter(null, target.id) };
+        return { path, ...scanFilter(null, target.id) };
       }
       // A component with its own history, even in a sibling worktree, wins
       // over the enclosing checkout.
@@ -584,7 +585,6 @@ export function repositoryScopeReader(
         aliases,
         volume: live.volumes?.target.uuid,
         checkout: { root: live.root, git: tools.git, relative: live.relative },
-        targetId: target?.id,
         ...scanFilter(generation, target?.id, aliases),
       };
     } catch (error) {
