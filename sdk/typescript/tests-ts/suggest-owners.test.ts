@@ -267,9 +267,8 @@ test("owner evidence requires all linked and recursive object stores to remain i
 });
 
 test("invalid owner input identifies blank fields and explains line ranges", async () => {
-  const repo = await repository();
   await expect(
-    suggestOwners(repo.path, [
+    suggestOwners(await temporaryDirectory(), [
       {
         ...finding,
         title: "  ",
@@ -472,8 +471,8 @@ test("renamed-file hints require the cited author and original blame commit but 
     findingId: "finding-" + index,
     occurrenceId: "occurrence-" + index,
     locations: [
-      { path, startLine: 1 },
-      { path, startLine: 2, endLine: 3 },
+      { path, startLine: 1, endLine: 2 },
+      { path, startLine: 3 },
     ],
     ...(ownerSuggestion && { extensions: { ownerSuggestion } }),
   }));

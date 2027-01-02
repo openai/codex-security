@@ -1092,6 +1092,12 @@ describe("scan and patch workflow", () => {
         JSON.stringify({ ...riskReceipt(), patch, schemaVersion: 999 }),
     ],
     [
+      "workflow label",
+      "must match the recommendation",
+      (patch) =>
+        JSON.stringify({ ...riskReceipt(), patch, recommendation: "block" }),
+    ],
+    [
       "recommendation",
       "block requires affirmative failure evidence",
       (patch) =>
@@ -1122,7 +1128,10 @@ describe("scan and patch workflow", () => {
       expect(JSON.parse(outcome.stdout)).toMatchObject({
         ok: false,
         applied: true,
-        error: { code: "PATCH_FAILED" },
+        error: {
+          code: "PATCH_FAILED",
+          message: expect.stringContaining(diagnostic),
+        },
       });
       expect(f.git("branch", "--show-current")).toBe("main");
       expect(repositoryGit(f.remote)("for-each-ref")).toBe("");
