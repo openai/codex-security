@@ -3,10 +3,10 @@ import { realpath } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { portableRelativePath } from "../contract-values.js";
-import { CodexSecurityError } from "../errors.js";
+import { CodexSecurityError, InvalidTargetError } from "../errors.js";
 import { parseGitRemote } from "../git-remote.js";
 import { readRegularInputFileBytes } from "../prompt-files.js";
-import { gitOutput, trackedFilesMismatch } from "../targets.js";
+import { gitOutput, verifyTrackedFiles } from "../targets.js";
 
 export const dependencyGitCommitSchema = z
   .string()
@@ -105,7 +105,18 @@ export async function dependencyScopeChanged(
     .map((entry) => entry.slice(2));
   if (!assumed.length) return false;
   const records = Buffer.from(assumed.join("\0") + "\0", "latin1");
-  return !!(await trackedFilesMismatch(repository, records, signal));
+  try {
+    await verifyTrackedFiles(
+      repository,
+      records,
+      "Tracked files have changed.",
+      signal,
+    );
+    return false;
+  } catch (error) {
+    if (error instanceof InvalidTargetError) return true;
+    throw error;
+  }
 }
 
 /** Resolve the exact regular blob in the requested commit, including when the worktree is dirty. */

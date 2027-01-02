@@ -1215,15 +1215,6 @@ export async function verifyTrackedFiles(
   message: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const cause = await trackedFilesMismatch(repository, source, signal);
-  if (cause) throw new InvalidTargetError(message, { cause });
-}
-
-export async function trackedFilesMismatch(
-  repository: string,
-  source: string | Buffer,
-  signal?: AbortSignal,
-): Promise<Error | undefined> {
   // Git changes to the repository before resolving GIT_INDEX_FILE, even when TMPDIR is relative.
   const directory = await mkdtemp(
     join(await realpath(tmpdir()), "codex-security-git-index-"),
@@ -1253,7 +1244,7 @@ export async function trackedFilesMismatch(
     await run(["update-index", "--really-refresh"]);
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === 1) {
-      return error;
+      throw new InvalidTargetError(message, { cause: error });
     }
     throw error;
   } finally {

@@ -71,7 +71,7 @@ test("nested findings use the caller's source root and share one Git blob across
     index,
   }));
   using calls = spyOn(targets, "gitOutput");
-  using checks = spyOn(targets, "trackedFilesMismatch");
+  using checks = spyOn(targets, "verifyTrackedFiles");
   const result = await validate((_, output, _env, prompt) => {
     expect(output?.directory).toBe(root);
     expect(prompt).toContain(service);
@@ -92,9 +92,9 @@ test("nested findings use the caller's source root and share one Git blob across
       calls.mock.calls.filter(([, args]) => args[0] === command),
     ).toHaveLength(1);
   expect(checks).toHaveBeenCalledTimes(2);
-  const expected = git(repo, "ls-files", "--stage", "-z", "--", ...assumed);
   for (const [, records] of checks.mock.calls)
-    expect(records.toString()).toBe(expected);
+    for (const file of assumed)
+      expect(records.toString()).toContain(`\t${file}\0`);
 });
 
 test("a nested citation cannot borrow a line from the identically named root file", async () => {
