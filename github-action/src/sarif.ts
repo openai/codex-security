@@ -28,7 +28,7 @@ function hasResultMessage(result: unknown): boolean {
     (args === undefined || (Array.isArray(args) && args.every(arg => typeof arg === 'string')));
 }
 
-type SarifRun = Record<string, unknown> & {results?: Record<string, unknown>[]};
+type SarifRun = Record<string, unknown> & {tool: {driver: Record<string, unknown>}; results?: Record<string, unknown>[]};
 function isSarifReport(value: unknown): value is {runs: SarifRun[]} {
   return isRecord(value) && value.version === '2.1.0' && Array.isArray(value.runs) && value.runs.length > 0 &&
     value.runs.every(run => isRecord(run) && isRecord(run.tool) && isRecord(run.tool.driver) &&

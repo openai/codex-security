@@ -6,7 +6,7 @@ import { type Finding, type ReportName, readFinding, readReportFile, type ScanRe
 import type { Inputs } from './inputs.ts';
 
 // Match the identities used for SARIF and the annotation fields, allowing diagnostic text to differ.
-const annotation = ({identity, severity, path, startLine, endLine}: Finding) => [identity, severity, path, startLine, endLine];
+const annotation = ({title, summary, ...fields}: Finding) => fields;
 
 export async function collectReports(result: ScanResults): Promise<Map<ReportName, Buffer>> {
   const reports = new Map<ReportName, Buffer>();

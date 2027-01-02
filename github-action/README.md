@@ -492,12 +492,14 @@ export disagrees with the scan.
 - Each supplied scan ID must match the manifest. Codex Security schema `1.0`
   requires `properties.codexSecurityScanId` or legacy `automationDetails.id`.
   With a matching current ID, an automation ID ending in `/` is a GitHub category.
-- Each supplied `versionControlProvenance[].revisionId` must match the scanned
+- Reported target kind and invocation success must agree with the manifest.
+  Each supplied `versionControlProvenance[].revisionId` must match the scanned
   commit or diff head. Older diff exports and scans without a remote can omit it.
 - Results across all runs must match the JSON finding count, regardless of order.
   Schema `1.0` also requires matching occurrence IDs, rule IDs, finding IDs and
-  primary fingerprints. For unmarked exports, the Action compares only identity
-  fields present in both reports.
+  primary fingerprints. For unmarked exports, the Action compares shared IDs.
+  The Action also checks that rule indexes agree with result rule IDs and
+  compares `properties.severity` and primary location fields present in both reports.
 
 ### GitHub code scanning
 

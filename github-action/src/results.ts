@@ -11,8 +11,9 @@ export const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, informat
 export type Severity = keyof typeof SEVERITY_RANK;
 type Location = Required<Pick<FindingLocation, 'path' | 'startLine' | 'endLine'>>;
 const identityFields = ['occurrenceId', 'ruleId', 'findingId', 'fingerprint'] as const;
-type Identity = Partial<Record<typeof identityFields[number], unknown>>;
-export type Finding = Pick<CliFinding, 'title' | 'summary'> & {severity: Severity; identity?: Identity} &
+const resultFields = [...identityFields, 'severity', 'path', 'startLine', 'endLine'] as const;
+type ResultFields = Partial<Record<typeof resultFields[number], unknown>>;
+export type Finding = Pick<CliFinding, 'title' | 'summary'> & ResultFields & {severity: Severity} &
   (Location | Partial<Record<keyof Location, never>>);
 export interface ResultOptions extends Pick<Target, 'scannedSha' | 'diffBase' | 'publishable'> {
   stdout: string;
@@ -103,10 +104,11 @@ export function readReportFile(root: string, name: ReportName) {
 
 class SarifMismatch extends Error {}
 
-function prepareSarif({resultsDirectory, scannedSha}: ResultOptions, scanId: string, findings: Finding[]): Promise<Buffer> {
+function prepareSarif({resultsDirectory, scannedSha}: ResultOptions,
+  {id: scanId, status, target}: NonNullable<ScanResults['reportIdentity']>, findings: Finding[]): Promise<Buffer> {
   return processReportFile(resultsDirectory, 'exports/results.sarif', (bytes) => {
     const sarif = parseSarif(bytes);
-    const results: Identity[] = [];
+    const results: ResultFields[] = [];
     let changed = false;
     let schemaV1 = false;
     for (const run of sarif.runs) {
@@ -121,15 +123,30 @@ function prepareSarif({resultsDirectory, scannedSha}: ResultOptions, scanId: str
       const category = current === scanId && typeof legacy === 'string' && legacy.endsWith('/');
       if ((current !== undefined && current !== scanId) || (legacy !== undefined && legacy !== scanId && !category))
         throw new SarifMismatch('Scan ID does not match the manifest.');
+      if (properties.codexSecurityTargetKind !== undefined && properties.codexSecurityTargetKind !== target.kind)
+        throw new SarifMismatch('Target kind does not match the manifest.');
+      const invocations = run.invocations;
+      if (invocations !== undefined && (!Array.isArray(invocations) || invocations.some(invocation =>
+        asRecord(invocation)?.executionSuccessful !== (status === 'completed'))))
+        throw new SarifMismatch('Execution status does not match the manifest.');
       const provenance = run.versionControlProvenance;
       if (provenance !== undefined && (!Array.isArray(provenance) || provenance.some(entry =>
         !isRecord(entry) || (entry.revisionId !== undefined && entry.revisionId !== scannedSha))))
         throw new SarifMismatch('Revision does not match the scanned commit.');
 
-      for (const result of run.results ?? []) {
-        const {occurrenceId, findingId} = asRecord(result.properties) ?? {};
-        const fingerprint = asRecord(result.partialFingerprints)?.['codexSecurity/v1'];
-        results.push({occurrenceId, findingId, ruleId: result.ruleId, fingerprint});
+      const {rules} = run.tool.driver;
+      for (const {ruleId, ruleIndex, properties, partialFingerprints, locations} of run.results ?? []) {
+        if (ruleId !== undefined && ruleIndex !== undefined && ruleIndex !== -1 &&
+            (!isCount(ruleIndex) || !Array.isArray(rules) || asRecord(rules[ruleIndex])?.id !== ruleId))
+          throw new SarifMismatch('Rule index does not match the result rule ID.');
+        const {occurrenceId, findingId, severity} = asRecord(properties) ?? {};
+        const fingerprint = asRecord(partialFingerprints)?.['codexSecurity/v1'];
+        const primary = Array.isArray(locations) && asRecord(locations[0])?.physicalLocation;
+        const {artifactLocation, region} = asRecord(primary) ?? {};
+        const uri = asRecord(artifactLocation)?.uri;
+        const {startLine, endLine} = asRecord(region) ?? {};
+        results.push({occurrenceId, findingId, ruleId, fingerprint, severity,
+          path: typeof uri === 'string' ? decodeURIComponent(uri) : undefined, startLine, endLine});
       }
       if (run.automationDetails !== undefined) {
         if (legacy === scanId) run.properties = {...properties, codexSecurityScanId: scanId};
@@ -140,13 +157,14 @@ function prepareSarif({resultsDirectory, scannedSha}: ResultOptions, scanId: str
     if (results.length !== findings.length) throw new SarifMismatch('Result count does not match JSON findings.');
     // Both schema 1.0 exporters sort by occurrence, independently of JSON order.
     // Compare whole identities including duplicates, using shared fields for older reports.
-    const expected = findings.map(finding => finding.identity ?? {});
-    if (schemaV1 && expected.some(row => identityFields.some(key => typeof row[key] !== 'string' || !row[key])))
-      throw new SarifMismatch('Incomplete JSON finding identity.');
-    const fields = schemaV1 ? identityFields : identityFields.filter(key =>
-      expected.some(row => row[key] !== undefined) && results.some(row => row[key] !== undefined));
-    const keys = (rows: Identity[]) => rows.map(row => JSON.stringify(fields.map(key => row[key]))).sort();
-    if (!isDeepStrictEqual(keys(results), keys(expected))) throw new SarifMismatch('Result identities do not match JSON findings.');
+    const fields = resultFields.filter(key =>
+      findings.some(row => row[key] !== undefined) && results.some(row => row[key] !== undefined));
+    const keys = (rows: ResultFields[]) => rows.map(row => {
+      if (schemaV1 && identityFields.some(key => typeof row[key] !== 'string' || !row[key]))
+        throw new SarifMismatch('Incomplete finding identity.');
+      return JSON.stringify(fields.map(key => row[key]));
+    }).sort();
+    if (!isDeepStrictEqual(keys(results), keys(findings))) throw new SarifMismatch('Result identities or annotations do not match JSON findings.');
     return changed ? Buffer.from(JSON.stringify(sarif)) : undefined;
   });
 }
@@ -167,9 +185,9 @@ export function readFinding(value: unknown): Finding {
   if (!isRecord(value) || typeof value.title !== 'string' || typeof value.summary !== 'string' ||
       !isRecord(value.severity) || !isSeverity(value.severity.level) || !Array.isArray(value.locations))
     throw new Error('CLI returned an invalid finding.');
-  const {occurrenceId, ruleId, findingId} = value;
-  const identity = {occurrenceId, ruleId, findingId, fingerprint: asRecord(value.fingerprints)?.primary};
-  const finding = {title: value.title, summary: value.summary, severity: value.severity.level, identity};
+  const {title, summary, occurrenceId, ruleId, findingId} = value;
+  const finding = {title, summary, severity: value.severity.level, occurrenceId, ruleId, findingId,
+    fingerprint: asRecord(value.fingerprints)?.primary};
   const locations: unknown[] = value.locations;
   if (!locations.length) return finding;
   const location = locations.find(item => isRecord(item) && item.role === 'root_control') ?? locations[0];
@@ -241,7 +259,7 @@ export async function analyzeResults(options: ResultOptions): Promise<ScanResult
   if (value.sarifPath != null) {
     try {
       if (value.sarifPath !== sarifPath) throw new Error('SARIF path is outside the expected report location.');
-      result.sarifBytes = await prepareSarif(options, id, result.findings);
+      result.sarifBytes = await prepareSarif(options, result.reportIdentity, result.findings);
       result.paths.sarifPath = sarifPath;
     } catch (error) {
       const reason = error instanceof SarifMismatch ? error.message : 'Report is missing, unsafe, unreadable or invalid.';

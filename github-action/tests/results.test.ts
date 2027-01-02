@@ -189,11 +189,17 @@ test('Missing or mismatched SARIF is omitted without changing the scan or policy
     [{...run, properties, automationDetails: {id: 'another-scan'}}],
     [{...run, properties: {...properties, codexSecurityScanId: 'another-scan'}}],
     [{...run, properties: {...properties, codexSecurityScanId: null}}],
+    [{...run, properties: {...properties, codexSecurityTargetKind: 'git_diff'}}],
+    ...[{}, [null], [{executionSuccessful: true}, {executionSuccessful: false}]].map(invocations => [{...run, invocations}]),
+    [{...run, tool: {driver: {...run.tool.driver, rules: [{id: 'other'}]}}}],
     [{...run, versionControlProvenance: [...run.versionControlProvenance, {revisionId: 'b'.repeat(40)}]}],
     [{...run, properties: undefined, results: [{message: hit.message, properties: {occurrenceId: 'stale'}}]}],
     ...[undefined, [], [hit, hit], [{message: hit.message}], [{...hit, ruleId: 'stale'}],
       [{...hit, properties: {...hit.properties, occurrenceId: 'stale'}}],
       [{...hit, properties: {...hit.properties, findingId: 'stale'}}],
+      [{...hit, properties: {...hit.properties, severity: 'low'}}],
+      [{...hit, locations: [location('other.py')]}],
+      [{...hit, locations: [{physicalLocation: {region: {startLine: 9}}}]}],
       [{...hit, partialFingerprints: {'codexSecurity/v1': 'stale'}}],
     ].map(results => [{...run, results}]),
   ]) {
@@ -335,18 +341,22 @@ test('schema 1.0 requires complete JSON finding identities for SARIF upload', as
 });
 
 test('SARIF identities can be reordered across runs but cannot be repeated in place of another finding', async t => {
-  const {value, analyze} = await fixture(t);
+  const {root, value, analyze} = await fixture(t);
   const sarif = JSON.parse(await readFile(value.sarifPath, 'utf8'));
   const [run] = sarif.runs;
   const [hit] = run.results;
   const [first] = value.findings.findings;
   assert.ok(first);
   value.findings.findings.push({...first, occurrenceId: 'second'});
+  await writeFile(join(root, 'findings.json'), JSON.stringify(value.findings));
   const second = {...hit, properties: {...hit.properties, occurrenceId: 'second'}};
+  run.invocations = [{executionSuccessful: true}];
   for (const other of [second, hit]) {
     const runs = [{...run, versionControlProvenance: undefined, results: [other]}, run];
     await writeFile(value.sarifPath, JSON.stringify({...sarif, runs}));
-    assert.equal((await analyze()).sarifUploadReady, other === second);
+    const result = await analyze();
+    assert.equal(result.sarifUploadReady, other === second);
+    assert.equal((await collectReports(result)).has('exports/results.sarif'), other === second);
   }
 });
 
@@ -370,9 +380,9 @@ test('invalid SARIF is omitted without changing a completed scan', async t => {
     ...['broken', null, [null], [{}], [{message: 'text'}], [{message: {markdown: 'only'}}],
       [{message: {id: 'issue', text: 1}}], [{message: {text: 'issue', arguments: [1]}}]]
       .map(results => withRun({results})),
-    withRun({results: [{message: {text: 'issue'}, relatedLocations: [location('%2e%2e/secret')]}]}),
+    withRun({results: [{...run.results[0], relatedLocations: [location('%2e%2e/secret')]}]}),
     ...['https://example.invalid/source', 'file:/etc/passwd', 'C%3A/source.ts'].map(uri =>
-      withRun({results: [{message: {text: 'issue'}, locations: [location(uri)]}]})),
+      withRun({results: [{...run.results[0], locations: [location(uri)]}]})),
   ]) {
     await writeFile(value.sarifPath, report);
     const result = await analyze();
@@ -381,6 +391,7 @@ test('invalid SARIF is omitted without changing a completed scan', async t => {
     assert.equal(result.paths.sarifPath, '');
     assert.equal(result.sarifUploadReady, false);
     assert.equal(result.sarifBytes, undefined);
+    assert.match(result.errors.join('\n'), /unreadable or invalid/);
     if (report === invalid) {
       assert.equal(result.policyStatus, 'passed');
       assert.equal((await collectReports(result)).has('exports/results.sarif'), false);
