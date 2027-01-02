@@ -84,6 +84,11 @@ first result’s project context if the project `path` and full vulnerability
 record agree. Otherwise it excludes every copy. `Read` counts every copy.
 [Native result fields](https://github.com/snyk/cli/blob/main/src/lib/snyk-test/legacy.ts)
 
+For Cloud severity exclusions to list every original row, publish from the
+file or pass the reader’s original `findings` array to
+`prepareNormalizedExternalPublication`. Copying or serializing the array
+loses the positions of grouped records.
+
 ## Snyk plugin export
 
 From the Git root, ask the Snyk plugin's `snyk-findings-export` skill to run
