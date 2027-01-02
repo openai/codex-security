@@ -6983,22 +6983,30 @@ await import(pathToFileURL(process.argv[1]));
       expect(f.warnings).toEqual([]);
     });
 
-    test.each(["stopped", "unrelated"])(
-      "checks completed history when the dismissal source is %s",
-      async (sourceScanId) => {
+    test.each([
+      ["stopped", prior.findingId, true],
+      ["stopped", "alias", true],
+      ["stopped", "unrelated", false],
+      ["unrelated", prior.findingId, false],
+    ] as const)(
+      "checks completed history for dismissal from %s of %s",
+      async (sourceScanId, findingId, matched) => {
         const repeated = {
           ...prior,
           scanId: current.scanId,
           occurrenceId: "repeated",
           knownScanIds: [prior.scanId, "stopped", current.scanId],
+          matchedFindingIds: [prior.findingId, "alias"],
         };
-        const f = await history([repeated], [{ ...dismissal, sourceScanId }]);
+        const f = await history(
+          [repeated],
+          [{ ...dismissal, sourceScanId, findingId }],
+        );
         await using client = TestClient.withDependencies({
           ...f.dependencies,
           matchFindings: async () => comparison,
         });
         const result = await f.run(client);
-        const matched = sourceScanId === "stopped";
         expect(f.saved).toHaveLength(matched ? 1 : 0);
         expect(result.repositoryFindings).toHaveLength(matched ? 0 : 1);
         expect(f.warnings).toEqual([]);

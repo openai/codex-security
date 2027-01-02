@@ -997,7 +997,8 @@ export async function matchCompletedScan(
   const previousOccurrences = new Set<unknown>();
   const previousScans = new Set<unknown>();
   for (const finding of previousFindings) {
-    const { scanId, occurrenceId, findingId, knownScanIds } = finding;
+    const { scanId, occurrenceId, findingId, knownScanIds, matchedFindingIds } =
+      finding;
     const ids = isArray(knownScanIds) ? knownScanIds : [];
     if (scanId !== options.scanId) {
       previousOccurrences.add(occurrenceId);
@@ -1006,10 +1007,16 @@ export async function matchCompletedScan(
     }
     // A stopped scan can supply a dismissal but cannot be compared. For a
     // rediscovered group, use its latest eligible predecessor instead.
-    const sources = dismissals.get(findingId);
-    if (sources && ids.some((id) => !eligible.has(id) && sources.has(id))) {
+    const aliases = isArray(matchedFindingIds)
+      ? matchedFindingIds
+      : [findingId];
+    for (const alias of aliases) {
+      const sources = dismissals.get(alias);
+      if (!sources || !ids.some((id) => !eligible.has(id) && sources.has(id)))
+        continue;
       const prior = ids.findLast((id) => eligible.has(id));
       if (prior) previousScans.add(prior);
+      break;
     }
   }
 
