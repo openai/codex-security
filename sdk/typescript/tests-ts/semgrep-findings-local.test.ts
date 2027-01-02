@@ -213,12 +213,13 @@ test.each(formats)(
   },
 );
 
-test("an Azure SSH preview cannot be saved against a different HTTPS repository", async () => {
-  const url = "https://dev.azure.com/example/project/_git/repo";
-  await using fixture = await checkout(url);
+test("an Azure SSH preview preserves Unicode names and literal .git over HTTPS", async () => {
+  const source = "https://dev.azure.com/example/Café/_git/repo";
+  const url = new URL(source).href;
+  await using fixture = await checkout(source);
   const setRemote = (remote: string) =>
     fixture.git("remote", "set-url", "origin", remote);
-  setRemote("git@ssh.dev.azure.com:v3/example/project/repo");
+  setRemote("git@ssh.dev.azure.com:v3/example/Café/repo");
   await fixture.writeJson(semgrepJson());
   const preview = await fixture.prepare();
   expect(preview.matchesRepositoryRemote).toBe(true);

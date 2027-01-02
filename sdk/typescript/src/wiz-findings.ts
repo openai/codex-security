@@ -214,18 +214,15 @@ function wizCodeRepository(
 
 /** @internal Recheck original Wiz claims when replaying projected findings. */
 export function localWizRepositories(finding: VendorFinding) {
-  const { evidence, source_finding_id } = finding;
-  const branch = wizFindingRepository(evidence);
+  const { source_data: data, details } = finding.evidence;
+  const branch = wizFindingRepository(finding.evidence);
   const sources = branch ? [branch] : [];
   // A reader may omit or replace the projection while retaining the native ID.
-  const id = text(evidence.source_data?.["id"]);
+  const id = text(data?.["id"]);
   const kind = repositoryFindingKinds.find(
-    (kind) => id && source_finding_id === `${kind}:${id}`,
+    (kind) => id && finding.source_finding_id === `${kind}:${id}`,
   );
-  const code = wizCodeRepository(
-    kind ?? evidence.details?.kind,
-    evidence.source_data,
-  );
+  const code = wizCodeRepository(kind ?? details?.kind, data);
   const url = text(code?.["url"]);
   if (url) sources.push({ url });
   return sources;

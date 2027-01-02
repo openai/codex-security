@@ -15,6 +15,7 @@ import { readExternalFindings } from "../src/external-findings-read.js";
 import { runWorkbench } from "../src/runtime.js";
 import { readWizSelection } from "../src/wiz-findings.js";
 import {
+  azure,
   expectLookupCancellation,
   localFindingsFixture,
   localReportFixture,
@@ -530,8 +531,7 @@ test("inventory provenance survives named and normalized findings, while JSONL n
 test.each(["endor", "wiz"] as const)(
   "%s retains every Azure repository claim across file and normalized imports",
   async (provider) => {
-    const remote = "git@ssh.dev.azure.com:v3/example/project/repo";
-    const url = "https://dev.azure.com/example/project/_git/repo";
+    const { url, remote } = azure;
     const source = { ...selection, provider };
     await using f = await localReportFixture("report.json", source, { remote });
     const enterprise = "https://git.example.test/Example/Project";
@@ -588,8 +588,7 @@ test.each(["endor", "wiz"] as const)(
 );
 
 test("Wiz inventory and replay keep the literal Azure repository name", async () => {
-  const url = "https://dev.azure.com/example/project/_git/repo";
-  const remote = "git@ssh.dev.azure.com:v3/example/project/repo";
+  const { url, remote } = azure;
   await using f = await report(remote);
   const id = "repository";
   const finding = { id: "sast", name: "Example", severity: "HIGH" };

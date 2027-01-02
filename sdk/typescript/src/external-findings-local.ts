@@ -5,6 +5,7 @@ import {
   tenableSourceRepository,
 } from "./tenable-findings.js";
 import { join, relative, resolve, sep } from "node:path";
+import { httpPathSegment } from "./repository-origin.js";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -696,9 +697,10 @@ async function inspectHostedCheckout(
   return { hasMetadata: true, remotes };
 }
 
-// Keep the raw path, including any literal .git in the Azure repository name.
-function azureSourcePath(url = "") {
-  return /^https:\/\/dev\.azure\.com(?::443)?(\/.+?)\/?$/iu.exec(url)?.[1];
+// Compare HTTP spellings without collapsing dot segments or stripping .git.
+const azureSource = /^https:\/\/dev\.azure\.com(?::443)?(\/.+?)\/?$/iu;
+function azureSourcePath(url: string) {
+  return azureSource.exec(url)?.[1]?.replace(/[^/]+/gu, httpPathSegment);
 }
 
 function azureKey(url: string) {
@@ -1378,9 +1380,9 @@ export async function prepareLocalImport(
     mixed ||
     normalizedSource ||
     snykSource ||
-    references.some(({ url }) => azureSourcePath(url)) ||
+    references.some(({ url }) => azureSource.test(url)) ||
     current.findings.some(({ evidence }) =>
-      azureSourcePath(evidence.details?.repository?.url),
+      azureSource.test(evidence.details?.repository?.url ?? ""),
     );
   const nativeSources = new Map(
     (collectNative ? current.findings : projected)
@@ -1833,7 +1835,7 @@ export async function prepareLocalImport(
       sources.set(normalizedSource, { url: normalizedSource });
   }
   const ordinarySources = [...sources.values()];
-  const azure = ordinarySources.find(({ url }) => azureSourcePath(url));
+  const azure = ordinarySources.find(({ url }) => azureSource.test(url));
   if (azure) {
     const singleSource = provider === "armorcode" ? azure.url : snykSource;
     const declared = sourceRepositoryUrl ?? singleSource;

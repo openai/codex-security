@@ -19,6 +19,11 @@ import { execFileSync } from "node:child_process";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import { join } from "node:path";
 
+export const azure = {
+  url: "https://dev.azure.com/example/project/_git/repo",
+  remote: "git@ssh.dev.azure.com:v3/example/project/repo",
+};
+
 /** Real Git checkout and separate state, shared by normalized and vendor import tests. */
 type Checkout = {
   repositoryName?: string;

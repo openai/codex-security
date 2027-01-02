@@ -5,6 +5,7 @@ import {
 } from "../src/snyk-findings.js";
 import { expect, test } from "bun:test";
 import {
+  azure,
   localReportFixture,
   withSarifRepositories,
 } from "./external-findings-local-helpers.js";
@@ -206,8 +207,7 @@ test("Snyk checks clean reports and every project against the local checkout", a
 });
 
 test("Snyk checks Azure repositories in SARIF and plugin exports against each remote", async () => {
-  const url = "https://dev.azure.com/example/project/_git/repo";
-  const remote = "git@ssh.dev.azure.com:v3/example/project/repo";
+  const { url, remote } = azure;
   await using fixture = await checkout(remote);
   const { prepareNormalized: replay } = fixture;
   const report = (...urls: string[]) =>
