@@ -1341,6 +1341,7 @@ describe("local normalized scanner findings", () => {
       const result = await match(
         url + name,
         "https://dev.azure.com:443" + path + name,
+        "https://dev.azure.com:0443" + path + name,
         "https://ssh.dev.azure.com/" + sshPath,
       );
       expect(result.matchesRepositoryRemote).toBe(true);

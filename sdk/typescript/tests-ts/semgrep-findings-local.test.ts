@@ -239,11 +239,10 @@ test.each([
   async (name, other) => {
     const base = "https://dev.azure.com/example/project/_git/";
     const ssh = "git@ssh.dev.azure.com:v3/example/project/";
-    await using fixture = await localReportFixture(
-      "report.sarif",
-      { provider: "semgrep", sourceKey: "project" },
-      { remote: ssh + name },
-    );
+    await using fixture = await localReportFixture("report.sarif", {
+      provider: "semgrep",
+      sourceKey: "project",
+    });
     const options = { sourceRepositoryUrl: base + name };
     const wrong = { sourceRepositoryUrl: base + other };
     const normalize = (repo: string) =>
@@ -254,6 +253,13 @@ test.each([
     });
     const mismatch = "does not match";
     const exact = normalize(name);
+    await fixture.writeJson(sarifWithRepositories([base + name]));
+    expect((await fixture.prepare(options)).matchesRepositoryRemote).toBe(
+      false,
+    );
+    await expect(fixture.prepare(wrong)).rejects.toThrow(mismatch);
+    await expect(prepare(exact, wrong)).rejects.toThrow(mismatch);
+    fixture.git("remote", "add", "origin", ssh + name);
     expect((await prepare(exact, options)).matchesRepositoryRemote).toBe(true);
     await expect(prepare(exact, wrong)).rejects.toThrow(mismatch);
     const conflict = normalize(other);
@@ -274,7 +280,7 @@ test.each([
     await fixture.writeJson(input);
     await expect(fixture.prepare(wrong)).rejects.toThrow(mismatch);
     await expect(prepare(conflict, mapping(other))).rejects.toThrow(mismatch);
-    const projection = "https://ssh.dev.azure.com/v3/example/project/";
+    const projection = "https://ssh.dev.azure.com:0443/v3/example/project/";
     const repository = conflict.findings[0]!.evidence.details!.repository!;
     repository.url = projection + name;
     await expect(prepare(conflict, mapping(other))).rejects.toThrow(mismatch);

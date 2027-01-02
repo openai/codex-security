@@ -698,21 +698,24 @@ async function inspectHostedCheckout(
 }
 
 // Compare HTTP spellings without collapsing dot segments or stripping .git.
-const azureSource = /^https:\/\/dev\.azure\.com(?::443)?(\/.+?)\/?$/iu;
-function azureSourcePath(url: string) {
-  return azureSource.exec(url)?.[1]?.replace(/[^/]+/gu, httpPathSegment);
-}
-
 function azureKey(url: string) {
-  return azureSourcePath(verifiedGitUrl(url, "literal") ?? url);
+  if (!/dev\.azure\.com/iu.test(url)) return;
+  const source = verifiedGitUrl(url, "literal") ?? url;
+  return /^https:\/\/dev\.azure\.com(?::0*443)?(\/.+?)\/?$/iu
+    .exec(source)?.[1]
+    ?.replace(/[^/]+/gu, httpPathSegment);
 }
 
 // Readers can project SSH paths as HTTPS. Leave native report URLs alone.
 function projectedRepositoryUrl(url: string) {
   return url.replace(
-    /^https:\/\/ssh\.dev\.azure\.com(?::443)?\//iu,
+    /^https:\/\/ssh\.dev\.azure\.com(?::0*443)?\//iu,
     "ssh://git@ssh.dev.azure.com/",
   );
+}
+
+function projectedAzureKey(url: string) {
+  return azureKey(projectedRepositoryUrl(url));
 }
 
 type AzureClaim = [urls: string[], declared?: string];
@@ -797,7 +800,7 @@ export async function requireMatchingRepository(
     const bound = boundProvider || strict !== undefined;
     // Azure repository names are literal on both transports. A generic Git
     // match would also accept an HTTPS sibling whose name ends in .git.
-    const azure = !bound && azureSourcePath(source.url);
+    const azure = !bound && projectedAzureKey(source.url);
     if (azure) {
       checkoutKeys ??= new Set(
         comparable.flatMap((remote) => checkoutKey(remote) ?? []),
@@ -832,7 +835,7 @@ export async function requireMatchingRepository(
   }
   // A finding can name one repository from a multi-repository SARIF run.
   // The checkout must still account for every independent source.
-  if (checkoutKeys?.size) {
+  if (checkoutKeys) {
     for (const [urls, declared] of options.azureClaims ?? []) {
       const expected =
         declared && checkoutKey(projectedRepositoryUrl(declared));
@@ -841,7 +844,10 @@ export async function requireMatchingRepository(
         const strict = strictMatches.get(url);
         if (strict) return !declared || strict === strictMatches.get(declared);
         const key = checkoutKey(url);
-        return key && checkoutKeys.has(key) && (!declared || key === expected);
+        // Even a checkout without comparable remotes cannot reconcile
+        // conflicting repository names in the report itself.
+        if (declared && key !== expected) return false;
+        return !checkoutKeys.size || (key && checkoutKeys.has(key));
       });
       if (!matches) throw new CodexSecurityError(sourceMismatch);
     }
@@ -1380,9 +1386,9 @@ export async function prepareLocalImport(
     mixed ||
     normalizedSource ||
     snykSource ||
-    references.some(({ url }) => azureSource.test(url)) ||
+    references.some(({ url }) => projectedAzureKey(url)) ||
     current.findings.some(({ evidence }) =>
-      azureSource.test(evidence.details?.repository?.url ?? ""),
+      projectedAzureKey(evidence.details?.repository?.url ?? ""),
     );
   const nativeSources = new Map(
     (collectNative ? current.findings : projected)
@@ -1818,24 +1824,29 @@ export async function prepareLocalImport(
   } else if (snykSource) {
     for (const url of [snykSource, ...known])
       if (!sources.has(url)) sources.set(url, { url });
-    if (!sameRepositories(sources.keys()))
-      throw new CodexSecurityError(
-        "The normalized repository does not match the Snyk reader's repository.",
-      );
   }
-  if (normalizedSource && !snyk) {
-    if (
-      !sameRepositories([normalizedSource, ...sources.keys(), ...known]) ||
-      hosted.some(
-        (source) => !semgrepReferenceMatches(source, normalizedSource),
-      )
+  const declaration = normalizedSource ?? snykSource;
+  if (declaration && !snyk) {
+    // Snyk plugin exports retain the original Git remote, including SSH.
+    const azure = provider === "snyk" && projectedAzureKey(declaration);
+    const claims = [...sources.keys(), ...known];
+    if (azure) {
+      if (claims.some((url) => projectedAzureKey(url) !== azure))
+        throw new CodexSecurityError(sourceMismatch);
+    } else if (
+      !sameRepositories([declaration, ...claims]) ||
+      hosted.some((source) => !semgrepReferenceMatches(source, declaration))
     )
-      throw new CodexSecurityError(sourceMismatch);
+      throw new CodexSecurityError(
+        snykSource && !normalizedSource
+          ? "The normalized repository does not match the Snyk reader's repository."
+          : sourceMismatch,
+      );
     if (!hosted.length && !sources.size)
-      sources.set(normalizedSource, { url: normalizedSource });
+      sources.set(declaration, { url: declaration });
   }
   const ordinarySources = [...sources.values()];
-  const azure = ordinarySources.find(({ url }) => azureSource.test(url));
+  const azure = ordinarySources.find(({ url }) => projectedAzureKey(url));
   if (azure) {
     const singleSource = provider === "armorcode" ? azure.url : snykSource;
     const declared = sourceRepositoryUrl ?? singleSource;

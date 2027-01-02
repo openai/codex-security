@@ -225,6 +225,24 @@ test("Snyk checks Azure repositories in SARIF and plugin exports against each re
     await expect(prepare(claim)).rejects.toThrow("does not match");
 
   const plugin = snykPluginExport();
+  plugin.collection.target.repository = remote;
+  await fixture.writeJson(plugin);
+  expect(
+    (await fixture.prepare({ sourceRepositoryUrl: url }))
+      .matchesRepositoryRemote,
+  ).toBe(true);
+  const readerPlugin = {
+    ...normalizeSnykFindingsExport(plugin),
+    sourceRepositoryUrl: url,
+  };
+  const projection = {
+    kind: "sast" as const,
+    repository: {
+      url: "https://ssh.dev.azure.com:0443/v3/example/project/repo",
+    },
+  };
+  readerPlugin.findings[0]!.evidence.details = projection;
+  expect((await replay(readerPlugin)).matchesRepositoryRemote).toBe(true);
   const preparePlugin = () =>
     replay(normalizeSnykFindingsExport(plugin), mapping);
   for (const claim of [
@@ -232,9 +250,13 @@ test("Snyk checks Azure repositories in SARIF and plugin exports against each re
     remote + ".git",
   ]) {
     plugin.collection.target.repository = claim;
+    await fixture.writeJson(plugin);
+    await expect(fixture.prepare()).rejects.toThrow("does not match");
     await expect(preparePlugin()).rejects.toThrow("does not match");
   }
   const projected = normalizeSnykFindingsExport(plugin);
+  projected.findings[0]!.evidence.details = projection;
+  await expect(replay(projected)).rejects.toThrow("does not match");
   plugin.findings = [];
   plugin.collection.scans[0]!.issueCount = 0;
   await expect(preparePlugin()).rejects.toThrow("does not match");
