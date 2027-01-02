@@ -3339,8 +3339,11 @@ export class CodexSecurity {
         onActivity: optionalObserver(options, "onActivity"),
         onWorkerEvent: optionalObserver(options, "onWorkerEvent"),
         onSessionEvent: optionalObserver(options, "onSessionEvent"),
+        // A resumed turn may report a phase without repeating its inventory.
         onProgress:
-          options.onProgress === undefined ? undefined : reportProgress,
+          options.onProgress || (saveRunningPhase && resumeRegistration)
+            ? reportProgress
+            : undefined,
         onCost:
           options.onCost === undefined && options.maxCostUsd === undefined
             ? undefined

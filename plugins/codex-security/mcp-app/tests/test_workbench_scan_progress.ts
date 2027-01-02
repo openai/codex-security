@@ -229,6 +229,7 @@ test("a delayed progress report cannot replace a resumed scan's observation", as
       observedPhase: phase,
       phaseObservedAt: "2026-01-02T12:00:00.000Z",
     });
+  await assert.rejects(observe("unknown"), /phase observation/);
   await observe("discovery");
   const resumed = await command("get-cli-scan-resume", { scanId });
   const saved = await observe("validation", resumed.phaseVersion);

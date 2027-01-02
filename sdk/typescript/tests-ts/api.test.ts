@@ -6634,6 +6634,7 @@ await import(pathToFileURL(process.argv[1]));
       history: unknown[],
       worker: unknown[],
       changes: (rollout: string) => AsyncGenerator<ThreadEvent>,
+      standardReports?: (string | undefined)[],
     ) {
       const { root, repository, codexHome, scanDir, createClient } =
         await scanFixture();
@@ -6656,13 +6657,15 @@ await import(pathToFileURL(process.argv[1]));
         ),
         threadId: "thread-1",
         recipe,
-        scopeFileCount: 8,
+        scopeFileCount: standardReports ? null : 8,
       };
       await using client = createClient({
-        runWorkbench: async (_options, args, input): Promise<JsonObject> =>
-          args[0] === "get-cli-scan-resume"
-            ? registration
-            : mockWorkbench(args, input),
+        runWorkbench: async (_options, args, input): Promise<JsonObject> => {
+          if (args[0] === "get-cli-scan-resume") return registration;
+          if (args[0] === "update-progress")
+            standardReports?.push(flag(args, "--observed-phase"));
+          return mockWorkbench(args, input);
+        },
         createCodex: () => ({
           startThread: throwing("Expected a resumed thread"),
           resumeThread: (id) => ({
@@ -6681,14 +6684,37 @@ await import(pathToFileURL(process.argv[1]));
       const updates: ScanProgress[] = [];
       await expect(
         client.run(repository, {
-          mode: "deep",
+          mode: standardReports ? "standard" : "deep",
           outputDir: scanDir,
           resumeScanId: "scan_example_001",
-          onProgress: (update) => updates.push(update),
+          onProgress: standardReports
+            ? undefined
+            : (update) => updates.push(update),
         }),
       ).rejects.toThrow(stop);
       return updates;
     }
+
+    test("saves a resumed Standard phase without an observer or repeated inventory", async () => {
+      const reports: (string | undefined)[] = [];
+      let tracker: ScanProgressTracker;
+      using _start = spyOn(
+        ScanProgressTracker.prototype,
+        "start",
+      ).mockImplementation(function (this: ScanProgressTracker) {
+        tracker = this;
+      });
+      await resume(
+        [nativeMessage(progressMarker("discovery", 0, 3))],
+        [],
+        async function* () {
+          yield completedMessage("next", progressMarker("validation", 1, 3));
+          await tracker.refresh();
+        },
+        reports,
+      );
+      expect(reports).toEqual(["validation"]);
+    });
 
     test.each([7, 9])(
       "restores a %s-file parent inventory when the worker is read first",

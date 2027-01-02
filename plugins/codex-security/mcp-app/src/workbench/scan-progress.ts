@@ -209,14 +209,17 @@ export function recordObservedPhase(
   const observedAt = report.phaseObservedAt;
   if (!phase.success || !observedAt || !Number.isFinite(Date.parse(observedAt)))
     return;
-  db.prepare(
-    `UPDATE scan_progress SET last_observed_phase_json=? WHERE scan_id=?
+  const result = db
+    .prepare(
+      `UPDATE scan_progress SET last_observed_phase_json=? WHERE scan_id=?
       AND (? OR last_observed_phase_json IS NULL OR json_extract(last_observed_phase_json, '$.version') IS NOT NULL)`,
-  ).run(
-    JSON.stringify({ phase: phase.data, observedAt, version }),
-    report.scanId,
-    Number(row.status === "running"),
-  );
+    )
+    .run(
+      JSON.stringify({ phase: phase.data, observedAt, version }),
+      report.scanId,
+      Number(row.status === "running"),
+    );
+  return result.changes;
 }
 
 // An abrupt exit skips the stop, so the SDK also saves reports as they arrive.
@@ -231,7 +234,8 @@ function observeRunningPhase(db: DatabaseSync, args: z.infer<typeof update>) {
     if (current !== args.expectedVersion)
       return { retry: true, phaseVersion: current };
     const next = (current ?? 0) + 1;
-    recordObservedPhase(db, scan, args, next);
+    if (!recordObservedPhase(db, scan, args, next))
+      throw new Error("Could not save the running scan phase observation.");
     return { retry: false, phaseVersion: next };
   });
   return observed ?? { retry: true };
