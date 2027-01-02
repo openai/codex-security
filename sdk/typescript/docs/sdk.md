@@ -1024,6 +1024,12 @@ import. If the checkout has been removed, local readback by path is available
 when the history identifies a single checkout. Selecting pinned versions for
 publication and recording receipts require the checkout to be present.
 
+New checkouts keep their history across device number changes when the
+filesystem records creation times. Otherwise, or if an earlier build tied
+the history to the device number, importing on a new device starts a
+separate history. With creation times, that new history stays active even
+if the original device number returns. Earlier records remain in SQLite.
+
 Older workbench rows that identify a checkout only by path stay in SQLite,
 but no checkout can list them, publish them or inherit their receipts. The
 workbench cannot tell which directory originally occupied that path. Review
