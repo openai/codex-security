@@ -230,6 +230,47 @@ test("dependency alerts names uv releases it skipped until they are installed", 
   expect(found.stderr).not.toContain("Skipped");
 });
 
+test("private Poetry and unresolved Pipenv indexes need evidence from their own project", async () => {
+  await using tmp = await scopedTemporaryDirectory("python-index-");
+  await writeFile(
+    join(tmp.path, "poetry.lock"),
+    `[[package]]
+name = "codec"
+version = "1.2.3"
+[package.source]
+type = "legacy"
+url = "https://mirror.example/simple"
+`,
+  );
+  await mkdir(join(tmp.path, "sub"));
+  await writeJson(join(tmp.path, "sub/Pipfile.lock"), {
+    _meta: { sources: [{ name: "public", url: "https://pypi.org/simple" }] },
+    default: { codec: { version: "==1.2.3", index: "missing" } },
+  });
+  const options = {
+    repository: tmp.path,
+    excludePaths: [],
+    signal: new AbortController().signal,
+  };
+  const warnings: string[] = [];
+  expect(
+    await installedPackages({
+      ...options,
+      warn: (message) => warnings.push(message),
+    }),
+  ).toEqual([]);
+  expect(warnings).toEqual([
+    expect.stringContaining("mirror.example, unknown"),
+  ]);
+
+  const dist = join(tmp.path, "sub", "codec-1.2.3.dist-info");
+  await mkdir(dist);
+  await writeFile(join(dist, "METADATA"), "Name: codec\nVersion: 1.2.3\n");
+  await expect(installedPackages(options)).rejects.toThrow(
+    "in poetry.lock because",
+  );
+});
+
 test("an unresolved Go workspace replacement warns in alerts and fails strict inventory", async () => {
   await using tmp = await scopedTemporaryDirectory("go-workspace-");
   await mkdir(join(tmp.path, "api"));
@@ -349,45 +390,4 @@ test("dependency alerts reports an OSV outage instead of an empty report", async
   expect(await runCli(["dependency", "alerts"], deps)).toBe(2);
   expect(stdout.text()).toBe("");
   expect(stderr.text()).toContain("OSV advisories for npm (HTTP 503)");
-});
-
-test("private Poetry and unresolved Pipenv indexes need evidence from their own project", async () => {
-  await using tmp = await scopedTemporaryDirectory("python-index-");
-  await writeFile(
-    join(tmp.path, "poetry.lock"),
-    `[[package]]
-name = "codec"
-version = "1.2.3"
-[package.source]
-type = "legacy"
-url = "https://mirror.example/simple"
-`,
-  );
-  await mkdir(join(tmp.path, "sub"));
-  await writeJson(join(tmp.path, "sub/Pipfile.lock"), {
-    _meta: { sources: [{ name: "public", url: "https://pypi.org/simple" }] },
-    default: { codec: { version: "==1.2.3", index: "missing" } },
-  });
-  const options = {
-    repository: tmp.path,
-    excludePaths: [],
-    signal: new AbortController().signal,
-  };
-  const warnings: string[] = [];
-  expect(
-    await installedPackages({
-      ...options,
-      warn: (message) => warnings.push(message),
-    }),
-  ).toEqual([]);
-  expect(warnings).toEqual([
-    expect.stringContaining("mirror.example, unknown"),
-  ]);
-
-  const dist = join(tmp.path, "sub", "codec-1.2.3.dist-info");
-  await mkdir(dist);
-  await writeFile(join(dist, "METADATA"), "Name: codec\nVersion: 1.2.3\n");
-  await expect(installedPackages(options)).rejects.toThrow(
-    "in poetry.lock because",
-  );
 });

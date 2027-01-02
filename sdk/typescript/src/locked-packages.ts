@@ -5,11 +5,12 @@ import { goModule, packageRelease } from "./installed-metadata.js";
 import { npmPackages, pnpmPackages, yarnPackages } from "./locked-node.js";
 import { asRecord, isRecord } from "./record.js";
 
-type Parser = (text: string) => PackagePin[];
+type Warn = (message: string) => void;
+type Parser = (text: string, warn?: Warn) => PackagePin[];
 type Skip = (pin: PackagePin, host: string) => void;
 
 type PythonParser = (text: string, skip?: Skip) => PackagePin[];
-export const pythonParsers = new Map<string, PythonParser>([
+const pythonParsers = new Map<string, PythonParser>([
   ["uv.lock", (text, skip) => tomlPackages(text, "uv", skip)],
   ["poetry.lock", (text, skip) => tomlPackages(text, "poetry", skip)],
   ["Pipfile.lock", pipenvPackages],
@@ -18,9 +19,8 @@ export const pythonParsers = new Map<string, PythonParser>([
 const parsers = new Map<string, Parser>([
   ["package-lock.json", npmPackages],
   ["npm-shrinkwrap.json", npmPackages],
-  ["pnpm-lock.yaml", pnpmPackages],
+  ["pnpm-lock.yaml", (text, warn) => pnpmPackages(text, false, warn)],
   ["yarn.lock", yarnPackages],
-  ...pythonParsers,
   ["Cargo.lock", (text) => tomlPackages(text, "cargo")],
   ["go.mod", goRequirements],
 ]);
@@ -29,6 +29,7 @@ const parsers = new Map<string, Parser>([
 // can report which lockfiles it skipped.
 export const lockfileNames = new Set([
   ...parsers.keys(),
+  ...pythonParsers.keys(),
   "bun.lock",
   "bun.lockb",
   "pdm.lock",
@@ -39,18 +40,24 @@ export const lockfileNames = new Set([
   "packages.lock.json",
 ]);
 
+export function isPythonLockfile(path: string) {
+  return pythonParsers.has(posix.basename(path));
+}
+
 export function lockfileParser(
   path: string,
-  warn?: (message: string) => void,
-): Parser | undefined {
-  const parser = parsers.get(posix.basename(path));
-  const shard = /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path);
-  const report = warn && ((message: string) => warn(`${path}: ${message}`));
-  if (shard || parser === pnpmPackages)
-    return (text) => pnpmPackages(text, shard, report);
-  if (parser === goRequirements) return (text) => goRequirements(text, report);
-  if (parser === yarnPackages) return (text) => yarnPackages(text, report);
-  return parser;
+  warn?: Warn,
+  skip?: Skip,
+): ((text: string) => PackagePin[]) | undefined {
+  const name = posix.basename(path);
+  const python = pythonParsers.get(name);
+  if (python) return (text) => python(text, skip);
+  const parser: Parser | undefined =
+    /(?:^|\/)pnpm-lock\/shards\/packages\/[^/]+\.yaml$/u.test(path)
+      ? (text, warn) => pnpmPackages(text, true, warn)
+      : parsers.get(name);
+  if (!parser || !warn) return parser;
+  return (text) => parser(text, (message) => warn(`${path}: ${message}`));
 }
 
 export function isLockfile(path: string): boolean {
@@ -199,7 +206,7 @@ function goArgument(word: string) {
 
 // Resolve directives after parsing the whole module. A replacement may follow
 // its requirement, and an exact replacement takes precedence over a wildcard.
-function goRequirements(text: string, warn?: (message: string) => void) {
+function goRequirements(text: string, warn?: Warn) {
   const required: string[] = [];
   const excluded = new Set<string>();
   const exact = new Map<string, string[]>();

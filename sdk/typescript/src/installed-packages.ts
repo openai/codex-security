@@ -11,9 +11,9 @@ import { ConfigurationError } from "./errors.js";
 import { isMavenPom, mavenPackages } from "./installed-maven.js";
 import { installedMetadata } from "./installed-metadata.js";
 import {
+  isPythonLockfile,
   lockfileNames,
   lockfileParser,
-  pythonParsers,
 } from "./locked-packages.js";
 import { parseProject, projectDependencies } from "./maven-project.js";
 import { withRegularInputFile } from "./prompt-files.js";
@@ -120,6 +120,7 @@ export async function installedPackages({
   const directories = [""];
   const files: MetadataFile[] = [];
   const unsupported: string[] = [];
+  const skipped: SkippedPythonRelease[] = [];
   async function visit(directory: string) {
     const entries = await readdir(join(repository, directory), {
       withFileTypes: true,
@@ -146,7 +147,11 @@ export async function installedPackages({
       }
       const lock = external
         ? undefined
-        : lockfileParser(path, name === "go.mod" ? incomplete : warn);
+        : lockfileParser(
+            path,
+            name === "go.mod" ? incomplete : warn,
+            (pin, host) => skipped.push({ key: pythonKey(pin), path, host }),
+          );
       const skip = !external && !lock && lockfileNames.has(name);
       const project = !external && name === "pom.xml" && !isMavenPom(path);
       if (
@@ -204,7 +209,6 @@ export async function installedPackages({
     if (!warn) throw new ConfigurationError(message);
     warn(message);
   }
-  const skipped: SkippedPythonRelease[] = [];
   const malformed = new Set<string>();
   const projects = new Map<string, ReturnType<typeof parseProject>>();
   async function read({ path, parse, locked, project }: MetadataFile) {
@@ -222,11 +226,7 @@ export async function installedPackages({
             projects.set(path, parseProject(path, text));
             return [];
           }
-          const python = pythonParsers.get(posix.basename(path));
-          if (!python) return parse(text);
-          return python(text, (pin, host) =>
-            skipped.push({ key: pythonKey(pin), path, host }),
-          );
+          return parse(text);
         } catch (error) {
           // Strict inventory can reject a valid file with unresolved releases.
           if (error instanceof ConfigurationError) throw error;
@@ -335,7 +335,7 @@ function pythonCoverageWarning(
   // Each Python lockfile bounds its project, even with only public releases.
   const projects = new Map<string, Set<string>>();
   for (const file of files)
-    if (pythonParsers.has(posix.basename(file.path)))
+    if (isPythonLockfile(file.path))
       projects.set(posix.dirname(file.path), new Set());
   for (const pin of packages) {
     if (pin.ecosystem !== "PyPI" || !pin.locations.length) continue;
