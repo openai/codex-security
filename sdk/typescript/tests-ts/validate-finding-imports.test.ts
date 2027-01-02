@@ -161,7 +161,12 @@ test("normalizes tracker IDs and blank fields only in the report", async () => {
   const id = wireJson.rawJSON("30e-1");
   const score = wireJson.rawJSON("6.9000000000000001");
   const rows = [
-    { id: 1, title: "Weak generator", description: null },
+    {
+      id: 1,
+      title: "Weak generator",
+      description: null,
+      finding: { findingArn: 0, findingId: "nested", title: "Other" },
+    },
     { id: null, title: " ", summary: "", description: "Unescaped input" },
     { occurrenceId: "", findingId: 0, id: 2, title: null, summary: "Caller" },
     { id: " 01 ", title: " Padded " },

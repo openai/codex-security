@@ -9,6 +9,7 @@ import { prepareFindingPrompt } from "../../../finding-prompt.js";
 import { normalizeGitHubRecords } from "../../../github-findings.js";
 import { parseHostedScannerJson } from "../../../hosted-scanner-http.js";
 import { asRecord, canonicalNumber, wireJson } from "../../../record.js";
+import { text } from "../../../scanner-import.js";
 import {
   dependencyExclusions,
   type dependencyScopeSchema,
@@ -89,7 +90,7 @@ function findingMetadata(rows: unknown[]) {
       fields = { id: alert.source_finding_id, title: alert.evidence.title };
     } else if (record && evidence && "source_finding_id" in record) {
       fields = { ...evidence, id: record["source_finding_id"] };
-    } else if (native?.["findingArn"]) {
+    } else if (native && text(native["findingArn"])) {
       // Continuum wraps selected findings with artifacts and retains the
       // original finding under source_data in normalized evidence.
       fields = retained
