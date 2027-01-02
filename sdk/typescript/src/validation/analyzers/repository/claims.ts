@@ -257,13 +257,13 @@ function identifier(value: string, separator?: RegExp) {
 // multi-package deployment reply or a multi-entry lockfile excerpt.
 function packageVersions(pkg: { name: string; ecosystem?: string }) {
   const name = identifier(pkg.name, nameSeparator(pkg.ecosystem));
-  const nuget = pkg.ecosystem === "NuGet";
-  const exact = new RegExp(`^${name.source}$`, nuget ? "iu" : name.flags);
   // Embedded components have no ecosystem. A group:artifact must start its
   // coordinate, but an explicit package@version can have an ecosystem prefix.
   const coordinate = pkg.name.includes(":")
     ? `(?<!:)${name.source}`
     : undefined;
+  const nuget = pkg.ecosystem === "NuGet";
+  const exact = new RegExp(`^${name.source}$`, nuget ? "iu" : name.flags);
   const inline = new RegExp(
     (coordinate ? `(?:${coordinate}|${name.source}(?=@))` : name.source) +
       (pkg.ecosystem === "PyPI" ? String.raw`(?:[ \t]*\[[\w., \t-]+\])?` : "") +
@@ -316,13 +316,10 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
     if (resolved.length) return resolved;
     if (coordinate) {
       // Gradle prints requested -> selected. Unresolved entries supply no pin.
-      const requested = String.raw`(${coordinate})(?::(?:\{[^{}\n]*\}|[^\s:{}]*))?[ \t]+`;
-      const unresolved = new RegExp(
-        String.raw`${requested}(?:->[ \t]+\S+[ \t]+)?(?:\(n\)|FAILED\b)`,
-        "gu",
-      );
+      const unresolved = String.raw`(?:->[ \t]+\S+[ \t]+)?(?:\(n\)|FAILED\b)`;
       const gradle = new RegExp(
-        String.raw`${requested}->[ \t]+(?:${name.source}:)?`,
+        String.raw`(${coordinate})(?::(?:\{[^{}\n]*\}|[^\s:{}]*))?[ \t]+` +
+          String.raw`(?:(${unresolved})|->[ \t]+(?:${name.source}:)?)`,
         "gu",
       );
       // Maven prints type[:classifier]:version:scope. Managed ranges before
@@ -333,8 +330,7 @@ function packageVersions(pkg: { name: string; ecosystem?: string }) {
         "gu",
       );
       quote = quote
-        .replace(unresolved, "")
-        .replace(gradle, "$1:")
+        .replace(gradle, (_, id, failed) => (failed ? "" : `${id}:`))
         .replace(
           maven,
           (_, id, version, selected) => `${id}:${selected ?? version}`,

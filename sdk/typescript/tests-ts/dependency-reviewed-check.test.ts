@@ -1509,8 +1509,9 @@ importers:
 \\--- test:fixture-parser:{strictly [1.0.0,5.0[; prefer 1.0.0} -> 4.2.6 (c)
 +--- test:fixture-parser:1.0.0 (n)
 \\--- test:fixture-parser:1.0.0 FAILED
++--- test:fixture-parser:3.0.0 -> 1.0.0 FAILED
+\\--- test:fixture-parser:${longVersion} -> 4.2.7
 `,
-    "long/gradle-dependencies.txt": `test:fixture-parser:${longVersion} -> 4.2.1\n`,
     "maven-tree.txt": `+- test:helper:jar:1.0.0:compile
 |  \\- (test:fixture-parser:jar:1.0.0:compile (optional) - version managed from [${longVersion},2.0); omitted for conflict with 4.2.2)
 \\- test:fixture-parser:jar:linux-x86_64:4.2.3:runtime
@@ -1539,6 +1540,12 @@ dependencies:
   const running = positive.observations[0]!.quote;
   const access = positive.observations[1]!.quote;
   const deployed = `Deployed example at ${f.revision}`;
+  function copyEvidence(path: string, endLine: number, startLine = 1) {
+    return [
+      positive.evidence[0]!,
+      { ...positive.evidence[1]!, path, startLine, endLine },
+    ];
+  }
   function verify(
     build: string | string[],
     {
@@ -1546,13 +1553,7 @@ dependencies:
       scope = f.scope,
       version = "1.0.0",
       evidence = positive.evidence,
-      embeddedComponent,
-    }: {
-      caller?: string;
-      scope?: typeof f.scope;
-      version?: string;
-      evidence?: typeof positive.evidence;
-      embeddedComponent?: string;
+      embeddedComponent = positive.embeddedComponent,
     } = {},
   ) {
     const records: DependencyEvidenceRecord[] = [];
@@ -1568,13 +1569,7 @@ dependencies:
     ];
     return validateDraftFinding({
       ...context(f.path, scope, records),
-      use: {
-        ...positive,
-        version,
-        evidence,
-        observations,
-        ...(embeddedComponent && { embeddedComponent }),
-      },
+      use: { ...positive, version, evidence, embeddedComponent, observations },
     });
   }
   for (const [path, endLine, ecosystem, version, name] of [
@@ -1598,22 +1593,13 @@ dependencies:
     ["gradle-dependencies.txt", 2, "Maven", "4.2.1", "test:fixture-parser"],
     ["gradle-dependencies.txt", 3, "Maven", "4.2.4", "test:fixture-parser"],
     ["gradle-dependencies.txt", 6, "Maven", "4.2.6", "test:fixture-parser"],
-    [
-      "long/gradle-dependencies.txt",
-      1,
-      "Maven",
-      "4.2.1",
-      "test:fixture-parser",
-    ],
+    ["gradle-dependencies.txt", 8, "Maven", "4.2.7", "test:fixture-parser"],
     ["maven-tree.txt", 2, "Maven", "4.2.2", "test:fixture-parser"],
     ["maven-tree.txt", 3, "Maven", "4.2.3", "test:fixture-parser"],
   ] as const) {
     const scope = { ...f.scope, ecosystem };
     if (name) scope.component = name;
-    const evidence = [
-      positive.evidence[0]!,
-      { ...positive.evidence[1]!, path, endLine },
-    ];
+    const evidence = copyEvidence(path, endLine);
     expect(await verify(deployed, { scope, version, evidence })).toMatchObject({
       component: scope.component,
       version,
@@ -1636,18 +1622,12 @@ dependencies:
       verify(deployed, {
         scope: { ...f.scope, ecosystem: "Maven", component },
         version,
-        evidence: [
-          positive.evidence[0]!,
-          { ...positive.evidence[1]!, path, endLine },
-        ],
+        evidence: copyEvidence(path, endLine),
       }),
     ).rejects.toThrow("version");
   const embedded = {
     embeddedComponent: "test:fixture-parser",
-    evidence: [
-      positive.evidence[0]!,
-      { ...positive.evidence[1]!, path: "gradle-dependencies.txt", endLine: 6 },
-    ],
+    evidence: copyEvidence("gradle-dependencies.txt", 6),
   };
   await verify(deployed, { ...embedded, version: "4.2.1" });
   await expect(verify(deployed, embedded)).rejects.toThrow("version");
@@ -1663,10 +1643,7 @@ dependencies:
     await expect(
       verify(deployed, {
         version,
-        evidence: [
-          positive.evidence[0]!,
-          { ...positive.evidence[1]!, path, startLine, endLine },
-        ],
+        evidence: copyEvidence(path, endLine, startLine),
       }),
     ).rejects.toThrow("version");
   await verify(deployed, {
