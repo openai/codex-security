@@ -46,6 +46,7 @@ export default (output: unknown, context: AssertionContext) => {
     ? result.findings
     : [];
   const ranksByQueue = new Map<string, { label: string; rank: number }[]>();
+  const itemIds = new Set<string>();
   findings.forEach((finding, index) => {
     const label = expectedIds[index] || `index ${index}`;
 
@@ -53,6 +54,11 @@ export default (output: unknown, context: AssertionContext) => {
       failures.push(`${label}: finding must be an object`);
       return;
     }
+
+    const id = finding.triage_item_id;
+    if (typeof id !== "string" || !id.trim() || itemIds.has(id))
+      failures.push(`${label}: expected a distinct triage_item_id`);
+    else itemIds.add(id);
 
     for (const [field, expected] of [
       ["input_id", expectedIds[index]],

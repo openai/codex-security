@@ -10,6 +10,6 @@ Ask for missing body or attachment text and report any skipped messages. If no c
 
 ## Normalization
 
-Use the originating message ID as `input_id` for each claim, with a distinct `triage_item_id` per claim. Ignore quoted repeats, but keep new claims in replies and independent submissions separate.
+Use the originating message ID as `input_id` for each claim. Ignore quoted repeats, but keep new claims in replies and independent submissions separate.
 
 Use `source_type: "freeform"` unless the message contains a more specific finding type. Preserve the query, thread ID, timestamps, and original finding identifiers in `normalized_input.references` when available.

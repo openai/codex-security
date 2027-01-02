@@ -35,7 +35,7 @@ Read `references/github-rest-intake.md` before repository intake. It owns reposi
 
 ## Normalize the inputs
 
-Read `references/triage-result-contract.md` and normalize the supplied collection before assigning verdicts. Assign `triage_item_id`, preserve external identifiers in `input_id`, and extract:
+Read `references/triage-result-contract.md` and normalize the supplied collection before assigning verdicts. Preserve external identifiers in `input_id`. Assign each finding a distinct `triage_item_id` even when several share one `input_id`. Extract:
 
 - title, source type, component, affected version or path;
 - claimed actor, controlled source, control or sink, preconditions, and impact;
