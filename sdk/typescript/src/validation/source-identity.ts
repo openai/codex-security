@@ -3,10 +3,10 @@ import { realpath } from "node:fs/promises";
 import { basename, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { portableRelativePath } from "../contract-values.js";
-import { CodexSecurityError } from "../errors.js";
+import { CodexSecurityError, InvalidTargetError } from "../errors.js";
 import { parseGitRemote } from "../git-remote.js";
 import { readRegularInputFileBytes } from "../prompt-files.js";
-import { gitOutput } from "../targets.js";
+import { gitOutput, verifyTrackedFiles } from "../targets.js";
 
 export const dependencyGitCommitSchema = z
   .string()
@@ -68,16 +68,19 @@ export async function dependencyScopeChanged(
   paths: string[],
   signal?: AbortSignal,
 ) {
+  // --no-optional-locks still lets diff refresh the live index. Without
+  // refresh, --name-only reports stat-only changes, so compare content.
   const changes = await gitOutput(
     repository,
     [
+      "-c",
+      "diff.autoRefreshIndex=false",
       "diff",
-      "--name-only",
+      "--shortstat",
       "--no-ext-diff",
       "--no-textconv",
       "--no-renames",
       "--relative",
-      "-z",
       revision,
       "--",
       ...paths,
@@ -85,7 +88,35 @@ export async function dependencyScopeChanged(
     signal,
     { overrides: localObjects },
   );
-  return changes.length > 0;
+  if (changes.length > 0) return true;
+  // Diff compares the index to the commit, but trusts assume-unchanged
+  // entries on disk. Replay only those entries in a private index.
+  const tracked = await gitOutput(
+    repository,
+    ["ls-files", "--full-name", "-v", "--stage", "-z", "--", ...paths],
+    signal,
+    { overrides: localObjects, encoding: "buffer" },
+  );
+  // Preserve Git's exact filename bytes, including tabs and newlines.
+  const assumed = tracked
+    .toString("latin1")
+    .split("\0")
+    .filter((entry) => /^[hs] /u.test(entry))
+    .map((entry) => entry.slice(2));
+  if (!assumed.length) return false;
+  const records = Buffer.from(assumed.join("\0") + "\0", "latin1");
+  try {
+    await verifyTrackedFiles(
+      repository,
+      records,
+      "Tracked files have changed.",
+      signal,
+    );
+    return false;
+  } catch (error) {
+    if (error instanceof InvalidTargetError) return true;
+    throw error;
+  }
 }
 
 /** Resolve the exact regular blob in the requested commit, including when the worktree is dirty. */

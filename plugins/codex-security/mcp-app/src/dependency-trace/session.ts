@@ -137,18 +137,33 @@ export async function createDependencyGraphSession(
           const files = request.files?.map((path) =>
             safeRelativePath(path, "Trace file"),
           );
+          // A modified file can be restored before the trace is recorded.
+          const targets = [...(paths ?? []), ...(files ?? [])];
+          const workspaces = new Map<string, string | undefined>();
+          const changed = async () => {
+            if (!traceScopeChanged) return false;
+            readRoot.verify();
+            // A workspace can be outside the requested package directory.
+            const inputs =
+              targets.length && !targets.includes(".")
+                ? [...targets, ...workspaces.keys()]
+                : targets;
+            if (await traceScopeChanged(inputs, signal)) return true;
+            for (const [file, digest] of workspaces)
+              if (provider.workspaceChanged(file, digest)) return true;
+            return false;
+          };
+          const changedBefore = await changed();
           const result = await tracer.trace(
             { ...request, paths, files },
             signal,
+            traceScopeChanged ? workspaces : undefined,
           );
-          if (result.complete && traceScopeChanged) {
-            const targets = [...(paths ?? []), ...(files ?? [])];
-            if (await traceScopeChanged(targets, signal)) {
-              result.complete = false;
-              result.limits.push(
-                "The traced worktree differs from the pinned revision. Repeat the search in a clean checkout.",
-              );
-            }
+          if (result.complete && (changedBefore || (await changed()))) {
+            result.complete = false;
+            result.limits.push(
+              "The traced worktree differs from the pinned revision. Repeat the search in a clean checkout.",
+            );
           }
           update({
             trace: [result, catalogConfigured && !request.source_only],

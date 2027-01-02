@@ -48,6 +48,7 @@ export async function processTrace(
   lookup: Lookup,
   concurrency: number,
   signal?: AbortSignal,
+  workspaces?: ScopeResult["workspaces"],
 ): Promise<TraceResult> {
   signal?.throwIfAborted();
   const controller = new AbortController();
@@ -156,6 +157,12 @@ export async function processTrace(
       const { entry, result } = done;
       running.delete(entry);
       const { node } = entry;
+      if (workspaces && result.workspaces)
+        for (const [file, digest] of result.workspaces) {
+          if (workspaces.has(file) && workspaces.get(file) !== digest)
+            limits.add("Workspace changed during analysis.");
+          workspaces.set(file, digest);
+        }
       node.complete = result.complete;
       node.reason = result.reason;
       node.evidence = result.evidence;
@@ -248,11 +255,21 @@ export function createDependencyTracer(
   }
 
   return {
-    trace(request: TraceRequest, signal?: AbortSignal) {
+    trace(
+      request: TraceRequest,
+      signal?: AbortSignal,
+      workspaces?: ScopeResult["workspaces"],
+    ) {
       const stop = signal
         ? AbortSignal.any([lifetime.signal, signal])
         : lifetime.signal;
-      return processTrace(request, acquireAndRun, concurrency, stop);
+      return processTrace(
+        request,
+        acquireAndRun,
+        concurrency,
+        stop,
+        workspaces,
+      );
     },
     async close() {
       lifetime.abort();
