@@ -85,6 +85,9 @@ test("npm v1 reads a release from a registry tarball URL in the version", () => 
       "@lib/mirror": tarball("@lib/mirror/download/@lib/mirror-1.2.3.tgz"),
       scoped: tarball("@lib/%2e/parser/-/parser-1.0.0.tgz"),
       repeated: tarball("@lib/tool/-/@lib/tool-1.2.3.tgz"),
+      encoded: tarball("%40scope%2Fmod/-/%40scope%2Fmod-1.2.3.tgz"),
+      prefix: tarball("@tenant%2Froot/mod/-/mod-1.2.3.tgz"),
+      wrongScope: tarball("%40scope%2Fmod/-/%40fork%2Fmod-1.2.4.tgz"),
       conflicting: tarball("@lib/tool/-/@fork/tool-1.2.4.tgz"),
       malformed: tarball("%%34%30lib/tool/-/tool-1.2.5.tgz"),
       ambiguous: tarball("@fork//codec/-/codec-1.0.0.tgz"),
@@ -101,6 +104,7 @@ test("npm v1 reads a release from a registry tarball URL in the version", () => 
     { ecosystem: "npm", name: "@lib/mirror", version: "1.2.3" },
     { ecosystem: "npm", name: "@lib/parser", version: "1.0.0" },
     { ecosystem: "npm", name: "@lib/tool", version: "1.2.3" },
+    { ecosystem: "npm", name: "@scope/mod", version: "1.2.3" },
   ]);
 });
 

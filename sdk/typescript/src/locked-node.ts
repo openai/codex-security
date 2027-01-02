@@ -41,10 +41,10 @@ function tarballRelease(key: string, url: unknown) {
   if (typeof url !== "string" || !/^https?:\/\/[^?#]+$/u.test(url)) return;
   const parsed = URL.parse(url);
   if (!parsed) return;
-  // An alias uses the published name before /-/, including an encoded scope.
+  // The scope can be encoded before /-/ and again in the archive name.
   parsed.pathname = parsed.pathname
     .replaceAll("%40", "@")
-    .replace(/\/@[^/]+(?=\/(?:-|%2d)\/)/iu, (name) =>
+    .replace(/\/@[^/]+(?=\/(?:-|%2d)\/|$)/giu, (name) =>
       name.replace(/%2f/iu, "/"),
     );
   // Decode only to infer a candidate. The registry check below must still
