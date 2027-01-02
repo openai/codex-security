@@ -8,6 +8,7 @@ import {
   savedValidationAssessments,
   validationHistory,
 } from "../src/saved-validation-assessments.js";
+import type { ValidationItemRecord } from "../src/validation-provider.js";
 import { resolveProjectConfig } from "../src/project-config.js";
 import { dependencies, resultWithFindings } from "./cli-fixtures.js";
 import { expectCliExit } from "./support/cli-expect.js";
@@ -16,7 +17,6 @@ import {
   mockContinuum,
   mockTenzai,
   runtimeAssessment,
-  type RuntimeVerdict,
   testId,
   tenzai,
 } from "./support/validation-provider.js";
@@ -147,18 +147,29 @@ test("a saved scan with no default requires an explicit provider and a paid test
   expect(paid.mock.calls[0]![0]).toEqual([findings[1]!]);
 });
 
-test("history keeps previous tests while remediation uses only unambiguous, current deployment evidence", async () => {
+const terminated = assessment("occ_1", {
+  provider: "tenzai",
+  findingId: "00000000-0000-4000-8000-000000000002",
+  submittedAt: "2026-01-03T00:00:00Z",
+  verdict: "INCONCLUSIVE",
+  terminalStatus: "TERMINATED",
+}).record;
+const incomplete = [
+  ["UNAVAILABLE", "SUCCESS", runtimeAssessment("occ_1", "UNAVAILABLE").record],
+  ["INCONCLUSIVE", "TERMINATED", terminated],
+] as const;
+
+test.each(incomplete)("history after %s", async (verdict, status, latest) => {
   await using dir = await scopedTemporaryDirectory("validation-");
   const env = { CODEX_SECURITY_STATE_DIR: join(dir.path, "state") };
   const repo = join(dir.path, "repo");
   await mkdir(repo);
   function submit(
     at: number,
-    verdict: RuntimeVerdict,
+    record: ValidationItemRecord,
     target_url = tenzai.target_url,
   ) {
     const config = { provider: "tenzai", tenzai: { ...tenzai, target_url } };
-    const { record } = runtimeAssessment("occ_1", verdict);
     return saveValidationAssessments(env, repo, "scan", config, [record], at);
   }
   async function read() {
@@ -167,48 +178,25 @@ test("history keeps previous tests while remediation uses only unambiguous, curr
     ]);
     return saved.get("occ_1");
   }
-  await submit(2, "NOT_EXPLOITED");
-  await submit(1, "CONFIRMED");
+  const confirmed = runtimeAssessment("occ_1", "CONFIRMED").record;
+  await submit(2, runtimeAssessment("occ_1", "NOT_EXPLOITED").record);
+  await submit(1, confirmed);
   expect(await read()).toBeUndefined();
-  await submit(3, "REFUTED");
+  await submit(3, runtimeAssessment("occ_1", "REFUTED").record);
   expect(await read()).toMatchObject([{ verdict: "REFUTED" }]);
-  await submit(4, "UNAVAILABLE");
+  await submit(4, latest);
   expect(await read()).toBeUndefined();
-  await submit(5, "CONFIRMED", "https://another.example.test/");
+  await submit(5, confirmed, "https://another.example.test/");
   expect(await read()).toBeUndefined();
   const [item] = await validationHistory(env, "scan", repo, ["occ_1"]);
   expect(item!.history.map((entry) => entry.verdict)).toEqual([
     "CONFIRMED",
     "NOT_EXPLOITED",
     "REFUTED",
-    "UNAVAILABLE",
+    verdict,
     "CONFIRMED",
   ]);
-});
-
-test("a terminated test displaces the verdict of an earlier test", async () => {
-  await using dir = await scopedTemporaryDirectory("validation-");
-  const env = { CODEX_SECURITY_STATE_DIR: join(dir.path, "state") };
-  const repo = join(dir.path, "repo");
-  await mkdir(repo);
-  const config = { provider: "tenzai", tenzai };
-  const earlier = runtimeAssessment("occ_1", "REFUTED").record!;
-  const terminated = assessment("occ_1", {
-    provider: "tenzai",
-    findingId: "00000000-0000-4000-8000-000000000002",
-    submittedAt: "2026-01-03T00:00:00Z",
-    verdict: "INCONCLUSIVE",
-    terminalStatus: "TERMINATED",
-  }).record;
-  await saveValidationAssessments(env, repo, "scan", config, [earlier], 1);
-  await saveValidationAssessments(env, repo, "scan", config, [terminated], 2);
-  const saved = await savedValidationAssessments(env, "scan", repo, ["occ_1"]);
-  expect(saved.get("occ_1")).toBeUndefined();
-  const [item] = await validationHistory(env, "scan", repo, ["occ_1"]);
-  expect(item!.history).toMatchObject([
-    { verdict: "REFUTED" },
-    { verdict: "INCONCLUSIVE", terminalStatus: "TERMINATED" },
-  ]);
+  expect(item!.history[3]?.terminalStatus).toBe(status);
 });
 
 test("a missing receipt cannot turn a paid replacement into a fresh submission", async () => {
