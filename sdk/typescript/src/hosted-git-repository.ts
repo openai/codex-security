@@ -2,16 +2,23 @@ import { isIPv4 } from "node:net";
 import {
   type ExternalImportTarget,
   cloudRepositoryUrlKey,
-  repositoryUrlKey,
+  repositoryAddressKey,
 } from "./external-import-contract.js";
 import { isGitHubCloudHost } from "./git-remote.js";
 import {
   gitPathToHttpPath,
+  gitServiceHostname,
   gitTransportBytes,
+  isPublicGitHost,
   httpPathSegment,
 } from "./repository-origin.js";
 
-export { gitPathToHttpPath, gitTransportBytes };
+export {
+  gitPathToHttpPath,
+  gitServiceHostname,
+  gitTransportBytes,
+  isPublicGitHost,
+};
 
 // Git treats a colon followed by "//" as the start of a URL transport.
 const scpRemote = /^(?:([^@/:\s?#]+)@)?(\[[^\]]+\]|[^@/:\s?#]+):(?!\/\/)(.+)$/u;
@@ -55,17 +62,6 @@ function sshAuthority(host: string): URL | null {
   if (!bracketed || bracketed[1]!.endsWith(":")) return null;
   const [, name, port] = bracketed;
   return parse(name + (port ? `:${port}` : ""));
-}
-
-/** Ignore the optional DNS root dot for provider classification only. */
-export function gitServiceHostname(hostname: string): string {
-  return hostname.replace(/\.$/u, "");
-}
-
-export function isPublicGitHost(host: string): boolean {
-  return (
-    isGitHubCloudHost(host) || host === "gitlab.com" || host === "bitbucket.org"
-  );
 }
 
 /** Public SSH-over-443 hosts share the HTTPS hostname after the first DNS label. */
@@ -212,10 +208,7 @@ export function hostedRepositoryUrlKey(
   if (service !== host && isGitHubCloudHost(service))
     return cloudRepositoryUrlKey(url);
   // An arbitrary Git server can serve different repositories at /repo and /repo.git.
-  const key = repositoryUrlKey(url);
-  return !knownGitSuffix && !isPublicGitHost(service) && /\.git\/?$/u.test(url)
-    ? key + ".git"
-    : key;
+  return repositoryAddressKey(url, knownGitSuffix || isPublicGitHost(service));
 }
 
 /** The Git HTTP Host and TLS server name can differ from the web URL's parsed IP literal. */

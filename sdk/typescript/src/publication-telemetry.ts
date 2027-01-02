@@ -52,6 +52,15 @@ export class PublicationTelemetryRecorder {
     private readonly destination: PublicationTelemetry["destination"],
   ) {}
 
+  beginSubmission(submitted: number): void {
+    this.attempted = true;
+    this.counts.submitted = submitted;
+    this.counts.created = null;
+    this.counts.acknowledged = null;
+    this.counts.failed = null;
+    this.outcome = "indeterminate";
+  }
+
   snapshot(outcome = this.outcome): PublicationTelemetry {
     return Object.freeze({
       schemaVersion: 1,

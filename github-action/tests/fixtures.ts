@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import type { TestContext } from 'node:test';
 import { tmpdir } from 'node:os';
-import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import sampleCoverage from '../../plugins/codex-security/examples/legacy-completed-scan/coverage.json' with { type: 'json' };
 import sampleFindings from '../../plugins/codex-security/examples/legacy-completed-scan/findings.json' with { type: 'json' };
@@ -39,15 +39,10 @@ export interface ScanFixture {
   sarifPath: string;
 }
 
-export async function copyCompletedScan(destination: string, revision: string): Promise<ScanFixture> {
+export async function scanFixture(destination: string, revision: string): Promise<ScanFixture> {
   await cp(new URL('./fixtures/completed-scan/', import.meta.url), destination, { recursive: true });
-  for (const name of ['scan-manifest.json', 'findings.json', 'coverage.json']) {
-    await cp(new URL(`../../plugins/codex-security/examples/legacy-completed-scan/${name}`, import.meta.url), join(destination, name));
-  }
-  const manifestPath = join(destination, 'scan-manifest.json');
   const source = structuredClone(sampleManifest);
   const manifest = {...source, scan: {...source.scan, target: {...source.scan.target, kind: 'git_revision' as const, revision}}};
-  await writeFile(manifestPath, JSON.stringify(manifest));
   return {
     manifest,
     findings: structuredClone(sampleFindings),

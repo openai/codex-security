@@ -1,12 +1,12 @@
 import {
   environmentValue,
-  isMissingPathError,
   normalizePath,
   loadScopes,
   replaceFile,
   writeFile,
   resolvedPathText as canonical,
 } from "./helper-files";
+import { errorMessage } from "../errors";
 import { EOL } from "node:os";
 import { hash } from "node:crypto";
 import { readScanFile } from "../scan-read-root";
@@ -21,7 +21,7 @@ import {
   sep,
 } from "node:path";
 import { expandHome } from "./resolve-security-md";
-import { isWithin } from "../trusted-executable";
+import { isWithin, ordinaryWindowsPath } from "../windows-path.ts";
 import { findingPathMatcher } from "../finding-scope";
 import {
   foldExclusion,
@@ -29,7 +29,6 @@ import {
   sameExclusionAlias,
   selectedSpelling,
 } from "../exclusion-alias";
-import { decodePosixBytes, encodePosixPath } from "./posix-path";
 import { asciiJson, compareCodePoints } from "./json";
 import {
   argumentsFor,
@@ -59,6 +58,7 @@ import {
   blobPreviews,
   changedPaths,
   directoryPaths,
+  decodePaths,
   encodeGitPath,
   ignoredTrackedPaths,
   inventoryEntry,
@@ -146,29 +146,29 @@ async function scanExclusions(): Promise<string[]> {
   return parsed;
 }
 
-function scopePath(
-  repo: string,
-  scope: string,
-  home: string | undefined,
-  fromFile = false,
-): string {
-  const requested = normalizePath(fromFile ? scope : expandHome(scope, home));
+function scopePath(repo: string, scope: string, fromFile = false): string {
+  const requested = normalizePath(scope);
   rejectStreams(requested);
+  const root = ordinaryWindowsPath(repo);
   const requestedRoot = parse(requested).root;
-  const path = windows
-    ? append(
-        resolve(repo, requestedRoot),
-        requested.slice(requestedRoot.length),
-      )
-    : isAbsolute(requested)
-      ? requested
-      : append(repo, requested);
+  // Resolve the drive against the checkout, preserving link/.. for inspection.
+  const path = !requestedRoot
+    ? append(repo, requested)
+    : windows
+      ? append(
+          resolve(root, requestedRoot),
+          requested.slice(requestedRoot.length),
+        )
+      : requested;
   if (fromFile) {
-    inside(repo, path);
-    // Do not normalize away a link before checking link/.. scopes.
+    // Verify the prefix before removing it. A sibling link followed by ".."
+    // can resolve inside the checkout while hiding the link from this walk.
+    const lexical = ordinaryWindowsPath(path);
+    const start = root.endsWith(sep) ? root.length : root.length + 1;
+    if (relative(root, lexical.slice(0, start)))
+      throw new Error(`Scope must be inside repo: ${path}`);
     let ancestor = repo;
-    const lexical = path.slice(repo.length + (repo.endsWith(sep) ? 0 : 1));
-    for (const part of lexical.split(windows ? /[\\/]/u : /\//u)) {
+    for (const part of lexical.slice(start).split(sep)) {
       if (!part || part === ".") continue;
       if (part === "..") {
         if (ancestor === repo)
@@ -177,8 +177,7 @@ function scopePath(
         continue;
       }
       ancestor = append(ancestor, part);
-      const info = lstat(ancestor);
-      if (info.isSymbolicLink())
+      if (lstat(ancestor).isSymbolicLink())
         throw new Error(
           `Requested scope must not contain symbolic links: ${ancestor}`,
         );
@@ -191,14 +190,87 @@ function scopePath(
   return resolved;
 }
 
-function listFiles(repo: string, scope: string, mode: "scoped" | "inventory") {
-  const flags =
-    mode === "scoped" ? ["--no-require-git"] : ["--path-separator", "/"];
-  const globs = ["--glob", "!**/{.git,.svn}", "--glob", "!**/{.git,.svn}/**"];
-  return runRipgrep(
-    ["--files", "--hidden", "--null", ...flags, ...globs, "--", scope],
-    repo,
+function inventoryPrefix(scope: string) {
+  return scope === "." || scope.startsWith("./") || scope.startsWith("." + sep)
+    ? "./"
+    : "";
+}
+
+// Without Git or ripgrep, walk only when there are no ignore rules to apply.
+function walkUnignored(repo: string, scope: string) {
+  const unsafe = new Error(
+    "Could not safely enumerate ignored scoped files without Git or ripgrep.",
   );
+  const names = [".gitignore", ".ignore", ".rgignore"];
+  function check(path: string) {
+    // A linked ignore file still controls ripgrep's selection.
+    if (regular(path, stat)) throw unsafe;
+  }
+  for (const dir of ancestors(repo))
+    if (exists(append(dir, ".git"))) throw unsafe;
+  for (const dir of ancestors(scope)) {
+    if (!isWithin(repo, dir)) break;
+    for (const name of names) check(append(dir, name));
+  }
+  const files = [];
+  for (const path of walk(scope, false)) {
+    if (names.includes(basename(path))) check(path);
+    files.push(path);
+  }
+  return files;
+}
+
+async function listFiles(
+  repo: string,
+  scope: string,
+  mode: "scoped" | "inventory",
+) {
+  const scoped = mode === "scoped";
+  const flags = ["--files", "--hidden", "--null"];
+  if (scoped) flags.push("--no-require-git");
+  flags.push("--path-separator", scoped ? sep : "/");
+  const globs = ["--glob", "!**/{.git,.svn}", "--glob", "!**/{.git,.svn}/**"];
+  // CreateProcessW cannot use a long working directory. Operator config can
+  // contain cwd-relative globs, so keep the checkout as cwd when configured.
+  const configured = environmentValue("RIPGREP_CONFIG_PATH");
+  const ordinary = ordinaryWindowsPath(repo);
+  const cwd = ordinary === repo || sameFile(ordinary, repo) ? ordinary : repo;
+  const absolute =
+    windows && !configured && (cwd.length >= 260 || cwd.startsWith("\\\\?\\"));
+  const selected = scoped ? inside(repo, scope) : scope;
+  const operand = absolute ? resolve(repo, selected) : selected;
+  let result;
+  try {
+    result = await runRipgrep(
+      [...flags, ...globs, "--", operand],
+      repo,
+      absolute ? parse(ordinary).root : cwd,
+    );
+  } catch (error) {
+    if (!scoped)
+      throw new Error(`could not run ripgrep: ${errorMessage(error)}`);
+    if (configured) throw error;
+    return walkUnignored(repo, scope);
+  }
+  const { status, signal, stdout, stderr } = result;
+  if (status !== 0 && status !== 1) {
+    if (scoped)
+      throw new Error(
+        `Could not enumerate scoped repository files${signal ? ` (${signal})` : ""}: ${stderr.trim()}`,
+      );
+    throw new Error(
+      `ripgrep ${signal ? `terminated by ${signal}` : `exited with status ${status}`}${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+    );
+  }
+  const files = decodePaths(stdout);
+  if (!absolute)
+    return scoped ? files.map((name) => append(repo, name)) : files;
+  const prefix = inventoryPrefix(scope);
+  return files.map((name) => {
+    if (!isAbsolute(name)) throw new Error("Expected an absolute ripgrep path");
+    const path = inside(repo, name);
+    return scoped ? name : prefix + path;
+  });
 }
 
 async function scopeCandidates(
@@ -212,52 +284,7 @@ async function scopeCandidates(
     excluded &&
       ((path, literalOnly) => excluded(inside(repo, path), literalOnly)),
   );
-  if (indexed !== undefined) return indexed;
-  let result;
-  try {
-    result = await listFiles(repo, relative(repo, scope) || ".", "scoped");
-  } catch {
-    const ignoreNames = [".gitignore", ".ignore", ".rgignore"];
-    const isIgnoreFile = (path: string) => {
-      try {
-        return stat(path).isFile();
-      } catch (error) {
-        if (isMissingPathError(error)) return false;
-        throw error;
-      }
-    };
-    let ignored =
-      [...ancestors(repo)].some((path) => exists(append(path, ".git"))) ||
-      [...ancestors(scope)].some((path) => {
-        if (!isWithin(repo, path)) return false;
-        return ignoreNames.some((name) => isIgnoreFile(append(path, name)));
-      });
-    const files: string[] = [];
-    if (!ignored)
-      for (const path of walk(scope, false)) {
-        if (
-          ignoreNames.some((name) => path.endsWith(sep + name)) &&
-          isIgnoreFile(path)
-        ) {
-          ignored = true;
-          break;
-        }
-        files.push(path);
-      }
-    if (ignored)
-      throw new Error(
-        "Could not safely enumerate ignored scoped files without Git or ripgrep.",
-      );
-    return files;
-  }
-  if (result.status !== 0 && result.status !== 1)
-    throw new Error(
-      `Could not enumerate scoped repository files${result.signal ? ` (${result.signal})` : ""}: ${result.stderr.trim()}`,
-    );
-  return decodePosixBytes(result.stdout)
-    .split("\0")
-    .filter(Boolean)
-    .map((path) => append(repo, path));
+  return indexed ?? listFiles(repo, scope, "scoped");
 }
 
 function inventoryOutput(value: string): string {
@@ -326,36 +353,35 @@ export async function generateInventory(
     paths.set(path, preview);
   }
   const scope = options.scope ?? ".";
-  const resolveInventoryScope = () => {
-    if (!scope || scope.includes("\0"))
-      throw new Error("--scope: expected a non-empty file or directory");
+  if (inventory && !diff && (!scope || scope.includes("\0")))
+    throw new Error("--scope: expected a non-empty file or directory");
+  const expanded = inventory ? expandHome(scope, home) : scope;
+  if (inventory && !diff) {
+    let absolute: string;
     try {
-      return scopePath(repo, scope, home);
+      absolute = scopePath(repo, expanded);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       if (message.startsWith("Scope must be inside repo"))
         throw new Error(`--scope: path must remain inside --repo: ${scope}`);
       if (error instanceof Error && "code" in error)
         throw new Error(`--scope: path does not exist: ${scope}`);
       throw error;
     }
-  };
-  if (inventory && !diff) {
     const excluded = exclusionMatcher(repo, exclusions);
-    const absolute = resolveInventoryScope();
     const resolvedScope = inside(repo, absolute);
-    const expanded = expandHome(scope, home);
-    const requested = isAbsolute(expanded) ? resolvedScope : scope;
+    const rooted = isAbsolute(expanded);
+    const requested = rooted ? resolvedScope : scope;
     const roots = [absolute];
     if (excluded) {
       const spelling = relativeSelection(
         repo,
-        isAbsolute(expanded) ? selectedSpelling(repoPath, fsPath) : undefined,
+        rooted ? selectedSpelling(repoPath, fsPath) : undefined,
         windows
           ? resolve(repo, expanded)
-          : isAbsolute(expanded)
+          : rooted
             ? expanded
-            : repo + sep + expanded,
+            : append(repo, expanded),
         fsPath,
       );
       const alias = spelling && resolve(repo, spelling);
@@ -371,17 +397,6 @@ export async function generateInventory(
       replaceFile(output, []);
       return { count: 0, output };
     }
-    const result = await listFiles(repo, requested, "inventory").catch(
-      (error: unknown) => {
-        throw new Error(
-          `could not run ripgrep: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      },
-    );
-    if (result.status !== 0 && result.status !== 1)
-      throw new Error(
-        `ripgrep ${result.signal ? `terminated by ${result.signal}` : `exited with status ${result.status}`}${result.stderr.trim() ? `: ${result.stderr.trim()}` : ""}`,
-      );
     // Ripgrep preserves the requested spelling. Git reports resolved paths.
     const direct = roots.length === 1 && requested === resolvedScope;
     function spellings(path: string, root: string) {
@@ -396,8 +411,8 @@ export async function generateInventory(
       addPath(path);
     }
     const requestedRoot = resolve(repo, requested);
-    for (const path of decodePosixBytes(result.stdout).split("\0"))
-      if (path) record(path, requestedRoot);
+    for (const path of await listFiles(repo, requested, "inventory"))
+      record(path, requestedRoot);
     const inWorktree = [...ancestors(repo)].some((path) => {
       const marker = append(path, ".git");
       // An empty .git directory can be a sandbox placeholder.
@@ -409,8 +424,7 @@ export async function generateInventory(
       );
     });
     if (inWorktree) {
-      const prefix =
-        requested === "." || requested.startsWith("./") ? "./" : "";
+      const prefix = inventoryPrefix(requested);
       // Local exclusions already compare aliases by identity. For a frozen
       // scope, Git's spelling can be stale after a case-only rename.
       const frozen =
@@ -461,10 +475,8 @@ export async function generateInventory(
   } else if (diff) {
     if (
       inventory &&
-      ![".", "./"].includes(
-        isAbsolute(expandHome(scope, home))
-          ? inside(repo, scopePath(repo, scope, home))
-          : scope,
+      ![".", "./", "." + sep].includes(
+        isAbsolute(expanded) ? inside(repo, scopePath(repo, expanded)) : scope,
       )
     )
       throw new Error("--scope: diff scans must use the repository root");
@@ -475,7 +487,7 @@ export async function generateInventory(
       (error: unknown) => {
         if (inventory)
           throw new Error(
-            `could not resolve the selected Git changes: ${error instanceof Error ? error.message : String(error)}`,
+            `could not resolve the selected Git changes: ${errorMessage(error)}`,
           );
         throw error;
       },
@@ -521,7 +533,7 @@ export async function generateInventory(
       if (preview !== null) addPath(requests[index]!.path, preview);
   } else {
     const scopes = loadScopes(expandHome(options.scopesFile!, home));
-    const resolved = scopes.map((value) => scopePath(repo, value, home, true));
+    const resolved = scopes.map((value) => scopePath(repo, value, true));
     const excluded = exclusionMatcher(repo, exclusions);
     for (const selected of resolved) {
       for (const path of await scopeCandidates(repo, selected, excluded)) {
@@ -539,8 +551,9 @@ export async function generateInventory(
     }
   }
   if (inventory) {
-    const encode = diff ? encodeGitPath : encodePosixPath;
-    const lines = Array.from(paths.keys(), (path) => encode(path + "\n"));
+    const lines = Array.from(paths.keys(), (path) =>
+      encodeGitPath(path + "\n"),
+    );
     replaceFile(output, lines.sort(Buffer.compare));
     return { count: lines.length, output };
   }
