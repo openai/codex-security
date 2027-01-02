@@ -18,11 +18,9 @@ import { afterEach, expect, test } from "bun:test";
 import { InvalidTargetError } from "../src/errors.js";
 import type { OwnerContext } from "../src/owner-evidence.js";
 import { suggestOwners, type OwnerFinding } from "../src/suggest-owners.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } =
-  createApiTestFixtures("owner-repository-");
-afterEach(cleanup);
+const temporaryDirectory = useTestDirectory(afterEach, "owner-repository-");
 
 const finding: OwnerFinding = {
   findingId: "finding-one",
@@ -268,6 +266,26 @@ test("owner evidence requires all linked and recursive object stores to remain i
   expect(calls).toHaveLength(1);
 });
 
+test("invalid owner input identifies blank fields and explains line ranges", async () => {
+  await expect(
+    suggestOwners(await temporaryDirectory(), [
+      {
+        ...finding,
+        title: "  ",
+        locations: [{ path: "handler.ts", startLine: 3, endLine: 2 }],
+      },
+    ]),
+  ).rejects.toMatchObject({
+    issues: [
+      { path: [0, "title"], message: expect.stringContaining("blank") },
+      {
+        path: [0, "locations", 0, "endLine"],
+        message: expect.stringContaining("startLine"),
+      },
+    ],
+  });
+});
+
 test("absent locations, invalid ranges and non-source entries abstain before inference", async () => {
   const repo = await repository();
   repo.git(
@@ -338,6 +356,43 @@ test("Git filename comparisons distinguish replacement characters from undecodab
     ownerContext(calls[0]!.prompt).evidence.find((x) => x.kind === "source")!
       .content,
   ).toBe("1: correct");
+});
+
+test("owner lookup keeps provider and integration credentials out of local Git", async () => {
+  const repo = await repository();
+  const trace = join(await temporaryDirectory(), "git-trace");
+  const secrets = [
+    "HACKERONE_API_TOKEN",
+    "OPENAI_API_KEY",
+    "gh_token",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "AWS_SESSION_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "CODEX_SECURITY_LINEAR_API_KEY",
+    "CX_CLIENT_SECRET",
+    "CHECKMARX_PASSWORD",
+  ];
+  const value = "synthetic-owner-secret";
+  const environment = {
+    ...process.env,
+    ...Object.fromEntries(secrets.map((name) => [name, value])),
+    AWS_REGION: "synthetic-region",
+    GIT_TRACE2_EVENT: trace,
+    GIT_TRACE2_ENV_VARS: ["GIT_NO_LAZY_FETCH", "AWS_REGION", ...secrets].join(
+      ",",
+    ),
+  };
+  const { codex } = ownerModel();
+  const result = await suggestOwners(repo.path, [finding], {
+    environment,
+    codex,
+  });
+  expect(result.results[0]!.status).toBe("identified");
+  const traceData = await readFile(trace, "utf8");
+  expect(traceData).toContain("GIT_NO_LAZY_FETCH");
+  expect(traceData).toContain("synthetic-region");
+  expect(traceData.includes(value)).toBe(false);
+  for (const name of secrets) expect(environment).toHaveProperty(name, value);
 });
 
 test.skipIf(process.platform === "win32")(
@@ -416,8 +471,8 @@ test("renamed-file hints require the cited author and original blame commit but 
     findingId: "finding-" + index,
     occurrenceId: "occurrence-" + index,
     locations: [
-      { path, startLine: 1 },
-      { path, startLine: 2, endLine: 3 },
+      { path, startLine: 1, endLine: 2 },
+      { path, startLine: 3 },
     ],
     ...(ownerSuggestion && { extensions: { ownerSuggestion } }),
   }));
@@ -425,9 +480,17 @@ test("renamed-file hints require the cited author and original blame commit but 
     restore: (name: string, bytes: Uint8Array) =>
       writeFile(join(result.scanDir, name), bytes),
   };
-  const output = await writeScanOwnerSuggestions(repo.path, result, writer, {
+  const options = {
+    model: "recorded-model",
+    reasoningEffort: "recorded-effort",
     codex,
-  });
+  };
+  const output = await writeScanOwnerSuggestions(
+    repo.path,
+    result,
+    writer,
+    options,
+  );
   const report = JSON.parse(await readFile(output, "utf8"));
   const blame = (line: number) => ({
     kind: "blame",

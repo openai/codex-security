@@ -97,7 +97,23 @@ test("review-events reads one batch and forwards the explicit screening and revi
   });
 });
 
-test.each(["{", '{"schemaVersion":2,"source":"demo","groups":[]}'])(
+test("filtered event sources preserve text without emitting terminal controls", async () => {
+  const source = "audit\u001b[2J";
+  const deps = dependencies();
+  deps.recordsInput = Readable.from([JSON.stringify({ ...batch, source })]);
+  const cli = createCliTest(main);
+  expect(
+    await cli.runCli(["review-events", "--filter-output=source"], deps),
+  ).toBe(0);
+  expect(cli.stdout.text()).not.toContain("\u001b");
+  expect(JSON.parse(cli.stdout.text())).toBe(source);
+});
+
+test.each([
+  "{",
+  '{"schemaVersion":2,"source":"demo","groups":[]}',
+  String.raw`{"schemaVersion":1,"source":"demo","groups":[{"id":"g","events":["CEF:0|Example|Audit|1|100|Login|5|"]}],"gr\u006fups":[]}`,
+])(
   "invalid stdin fails on stderr without emitting a successful review",
   async (input) => {
     const deps = dependencies();
@@ -173,6 +189,16 @@ test("loads the YAML cutoff for SDK and CLI callers and gives explicit CLI optio
   }
   await writeFile(file, "review_events:\n  decisions_cutoff: 1.1\n");
   await expect(loadProjectConfig(file)).rejects.toThrow("decisions_cutoff");
+});
+
+test("partial project settings preserve explicit SDK defaults for omitted options", async () => {
+  const file = join(await temporaryDirectory(), "review.yaml");
+  await writeFile(file, "review_events:\n  screen_with_decisions: false\n");
+  const { reviewEvents } = await loadProjectConfig(file);
+  expect({ decisionsCutoff: 0.8, ...reviewEvents }).toEqual({
+    decisionsCutoff: 0.8,
+    screenWithDecisions: false,
+  });
 });
 
 test("rejects an out-of-range CLI cutoff", async () => {
@@ -312,4 +338,50 @@ test("SIGTERM cancels an active live review and preserves already written output
   expect(JSON.parse(cli.stdout.text()).lastLine).toBe(1);
   expect(cli.stderr.text()).toContain("canceled");
   expect(input.destroyed).toBe(true);
+});
+
+test.each(["--filter-output=source", "--token-count", "--format=yaml"])(
+  "live review rejects %s before sending unfiltered results",
+  async (flag) => {
+    const deps = dependencies();
+    deps.recordsInput = Readable.from([JSON.stringify(batch)]);
+    let reviews = 0;
+    deps.reviewSecurityEvents = (...args) => {
+      reviews++;
+      return reviewSecurityEventsInternal(...args);
+    };
+    const cli = createCliTest(main);
+    expect(await cli.runCli(["review-events", "--live", flag], deps)).toBe(2);
+    expect(cli.stderr.text()).toContain(flag.split("=")[0]!);
+    expect(cli.stdout.text()).toBe("");
+    expect(reviews).toBe(0);
+  },
+);
+
+test("a failed live write stops review and handles a delayed stream error", async () => {
+  const deps = dependencies();
+  deps.recordsInput = Readable.from([(JSON.stringify(batch) + "\n").repeat(2)]);
+  let writes = 0;
+  const output = new Writable({
+    write(_chunk, _encoding, done) {
+      writes++;
+      done(new Error("Disconnected reader"));
+    },
+    destroy(error, done) {
+      setImmediate(() => done(error));
+    },
+  });
+  const closed = new Promise<void>((resolve) => output.once("close", resolve));
+  const cli = createCliTest(main);
+  const status = await main(
+    ["review-events", "--live", "--batch-size", "1"],
+    output,
+    cli.stderr.stream,
+    deps,
+  );
+  await closed;
+  expect(status).toBe(2);
+  expect(cli.stderr.text()).toContain("Disconnected reader");
+  expect(writes).toBe(1);
+  expect(deps.recordsInput.destroyed).toBe(true);
 });

@@ -1,0 +1,6 @@
+{
+  "id": "DOC-1",
+  "title": "Missing owner check on document reads",
+  "description": "A signed-in user can read another user's private document by changing the document ID in the request URL.",
+  "location": { "path": "routes.py", "line": 10 }
+}

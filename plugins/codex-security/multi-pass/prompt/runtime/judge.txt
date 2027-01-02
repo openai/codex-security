@@ -1,0 +1,5 @@
+Run workspace_verification_command from the initial directory to confirm
+every staged tree. This records workspace access only. Report behavioral
+checks separately. Read each full diff from its patch_path and compare the
+matching repository_root against the common base. When reassess is true,
+check this exact proposal against all completed rounds, including later reviews.

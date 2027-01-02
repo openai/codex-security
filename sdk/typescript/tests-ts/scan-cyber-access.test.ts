@@ -1,3 +1,4 @@
+import { git } from "./git-fixture.js";
 import { execFileSync } from "node:child_process";
 import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -186,6 +187,20 @@ test("native catalog routing follows the scan's selected identity", async () => 
   );
 });
 
+test("stored login keeps private endpoints off catalog probe arguments", async () => {
+  using spawn = spyOn(await import("node:child_process"), "spawn");
+  const route = { openai_base_url: endpoint + "/v1?token=synthetic-secret" };
+  const options = { ...stored, onWarning: mock() };
+  expect(
+    await select("gpt-test", { ...route, model_catalog_json: null }, options),
+  ).toBe("standard");
+  expect(options.onWarning).toHaveBeenCalledTimes(1);
+  expect(await select("gpt-test", route, options)).toBe("daybreak_blue");
+  const args = JSON.stringify(spawn.mock.calls.map((call) => call[1]));
+  expect(args).toContain("app-server");
+  expect(args).not.toContain("synthetic-secret");
+});
+
 test.each([false, true])(
   "keeps the project catalog private (inherited: %p)",
   async (inherited) => {
@@ -313,18 +328,16 @@ function workspacePolicyEndpoints(
       return { managed, saved };
     },
     checkAuthorization() {
-      for (const { path, headers } of requests) {
-        if (path === bundle) {
-          expect(headers.get("authorization")).toBe(
-            `Bearer ${chatGptTokens.access_token}`,
-          );
-          expect(headers.get("chatgpt-account-id")).toBe(account);
-        }
-        if (path.startsWith("/project/"))
-          expect(headers.get("authorization")).toBe(
-            "Bearer synthetic-scan-key",
-          );
-      }
+      // Optional requests must not change the CI shard comparison's assertion count.
+      const misrouted = requests.find(({ path, headers }) =>
+        path === bundle
+          ? headers.get("authorization") !==
+              `Bearer ${chatGptTokens.access_token}` ||
+            headers.get("chatgpt-account-id") !== account
+          : path.startsWith("/project/") &&
+            headers.get("authorization") !== "Bearer synthetic-scan-key",
+      );
+      expect(misrouted?.path).toBeUndefined();
     },
   };
 }
@@ -336,7 +349,7 @@ test.each(["cli_daybreak", "api_key_cyber_access_programs"])(
     const { projectRoutes, requests, programs, bundle } = endpoints;
     using _server = endpoints.server;
     const repository = await temporaryDirectory();
-    execFileSync("git", ["init", "-q", repository]);
+    git(repository, "init", "-q");
     await writeFile(join(repository, "source.ts"), "export {};\n");
     const environment = keyEnvironment();
     const { managed, saved } = await endpoints.saveLogin(environment);
@@ -389,7 +402,7 @@ test("component planning keeps an ambient catalog login separate from the scan w
   ).toBe(false);
   requests.length = 0;
   const repository = await temporaryDirectory();
-  execFileSync("git", ["init", "-q", repository]);
+  git(repository, "init", "-q");
   await writeFile(join(repository, "source.ts"), "export {};\n");
   await expect(
     planComponents(repository, {
@@ -453,7 +466,6 @@ test.each(["standard", "daybreak_blue"] as const)(
         environment,
         createCodex: DEFAULT_DEPENDENCIES.createCodex,
         resolveScanCyberAccessProgram,
-        resolvePluginPython: async () => "/managed/python",
         repositoryRevision: async () => "deadbeef",
         runWorkbench: async (_, args, input) => {
           if (args[0] === "register-cli-scan") {
@@ -482,16 +494,24 @@ test.each(["standard", "daybreak_blue"] as const)(
 );
 
 test("explicit opt-outs request Standard even for a Red-only model", async () => {
-  for (const config of [
-    { daybreak: false },
-    { "features.cli_daybreak": false },
+  const flag = { "features.cli_daybreak": false };
+  for (const spelling of [
+    flag,
     { "features.cli_daybreak ": false },
     { features: { "cli_daybreak ": false } },
     { " features": { cli_daybreak: false } },
-    scanPreflightCodexConfig({ "features.cli_daybreak": false }),
   ] as JsonObject[]) {
-    for (const credentials of [stored, {}])
-      expect(await select("red", config, credentials)).toBe("standard");
+    expect(resolveCodexProfile(spelling)).toEqual({
+      features: { cli_daybreak: false },
+    });
+  }
+  for (const credentials of [stored, {}]) {
+    expect(await select("red", { daybreak: false }, credentials)).toBe(
+      "standard",
+    );
+    expect(
+      await select("red", scanPreflightCodexConfig(flag), credentials),
+    ).toBe("standard");
   }
   await expect(
     select("red", {

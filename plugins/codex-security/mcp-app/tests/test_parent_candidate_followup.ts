@@ -4,10 +4,8 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { importSource } from "./import-module.ts";
-import {
-  readFixtureCoverage,
-  createWorkbenchRunner,
-} from "./deep_scan_coverage_fixture.ts";
+import { readFixtureCoverage } from "./deep_scan_coverage_fixture.ts";
+import { createWorkbenchRunner } from "./workbench-command-fixture.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
 
 const { recordCodexSecurityScanDraftViaWorkbench } = await importSource(

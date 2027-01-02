@@ -1,6 +1,6 @@
 import { collidingInodes } from "./support/colliding-inodes.js";
 import { nodeCommand } from "./support/shell.js";
-import { parseJsonLines, readJsonLines } from "./support/json.js";
+import { parseJsonLines, readJsonLines, jsonLines } from "./support/json.js";
 import {
   access,
   appendFile,
@@ -18,8 +18,13 @@ import {
 } from "node:fs/promises";
 import * as filesystem from "node:fs/promises";
 import { hostname } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
+import {
+  resolveTrustedExecutable,
+  withProtectedExecutableRoots,
+} from "../src/trusted-executable.js";
+import { localFetchProtectionRoots } from "../src/local-git-metadata.js";
 import { buildGitHubCredentialArgs, runMultiscan } from "../src/multiscan.js";
 import { gitOutput, normalizeTarget } from "../src/targets.js";
 import { probeCodexSandbox, runCodexCommand } from "../src/runtime.js";
@@ -33,23 +38,34 @@ import {
   commit,
   git,
   repository,
-  completedScan,
-  completeRun,
   client,
-  options,
   results,
 } from "./support/multiscan.js";
 
-const { temporaryDirectory, fixture, repositoryFixture, cleanup } =
-  createMultiscanFixtures();
+const {
+  cleanup,
+  fixture,
+  repositoryFixture,
+  temporaryDirectory,
+  completedScan,
+  completeRun,
+  options,
+} = createMultiscanFixtures();
 const testPosix = process.platform === "win32" ? test.skip : test;
 
 afterEach(cleanup);
 
-function failRemoval(path: string, before?: () => Promise<void>) {
+function isolatedTest(name: string, run: () => Promise<void>) {
+  test(name, async () => {
+    if (!runTestInSubprocess(import.meta.path, name)) await run();
+  });
+}
+
+function failRemoval(path: string | RegExp, before?: () => Promise<void>) {
   const remove = filesystem.rm;
   return spyOn(filesystem, "rm").mockImplementation(async (...args) => {
-    if (String(args[0]) === path) {
+    const target = String(args[0]);
+    if (typeof path === "string" ? target === path : path.test(target)) {
       await before?.();
       throw new Error("Checkout in use");
     }
@@ -72,8 +88,113 @@ const expire = (path: string) => {
 };
 
 describe("multiscan", () => {
+  async function expectProtectedSource(
+    source: string,
+    { path, revision }: Awaited<ReturnType<typeof repository>>,
+  ) {
+    expect(git(path, "ls-remote", source, "HEAD")).toBe(`${revision}\tHEAD`);
+    const host = dirname(path);
+    const tool = process.platform === "win32" ? "git.exe" : "git";
+    await executable(join(path, tool), "#!/bin/sh\nexit 1\n");
+    await executable(join(host, tool), "#!/bin/sh\nexit 0\n");
+    const roots = await localFetchProtectionRoots(source);
+    await withProtectedExecutableRoots(roots, async () => {
+      const env = { PATH: [path, host].join(delimiter) };
+      expect(await resolveTrustedExecutable("git", env, [])).toMatchObject({
+        executable: join(host, tool),
+      });
+    });
+  }
+
+  test.each(["objects", "refs"])(
+    "skips tools in a linked worktree's external %s directory",
+    async (name) => {
+      const root = await temporaryDirectory();
+      const source = await repository(root, "source");
+      const linked = join(root, "linked");
+      git(source.path, "worktree", "add", "--detach", linked, source.revision);
+      const entry = join(source.path, ".git", name);
+      const storage = join(root, name);
+      await rename(entry, storage);
+      await linkDirectory(storage, entry);
+      await expectProtectedSource(linked, { ...source, path: storage });
+    },
+  );
+
+  testPosix.each(["FIFO", "stale commondir alias"])(
+    "protects only the selected suffixed repository after a %s",
+    async (kind) => {
+      const root = await temporaryDirectory();
+      const source = join(root, "source");
+      const selected = await repository(root, "source.git");
+      if (kind === "FIFO") {
+        expect(Bun.spawnSync(["mkfifo", source]).exitCode).toBe(0);
+      } else {
+        await repository(root, "source");
+        await writeFile(join(source, ".git", "commondir"), root + "/.\n");
+      }
+      await expectProtectedSource(source, selected);
+    },
+  );
+
+  testPosix(
+    "refuses a linked gitfile during local source discovery",
+    async () => {
+      const root = await temporaryDirectory();
+      const source = join(root, "source");
+      const pointer = join(root, "pointer");
+      await writeFile(pointer, "gitdir: storage\n");
+      await symlink(pointer, `${source}.git`);
+      await expect(localFetchProtectionRoots(source)).rejects.toThrow(
+        "Unexpected symbolic link in Git metadata",
+      );
+    },
+  );
+
+  testPosix.each([".", "objects/.."])(
+    "protects a gitfile source traversing a symlinked .git/%s",
+    async (suffix) => {
+      const root = await temporaryDirectory();
+      const selected = await repository(root, "checkout");
+      const marker = join(selected.path, ".git");
+      const storage =
+        suffix === "." && process.platform === "linux"
+          ? Buffer.concat([Buffer.from(`${root}/`), Buffer.of(0xff)])
+          : join(root, "storage");
+      await rename(marker, storage);
+      await symlink(storage, marker);
+      const outer = await repository(root, "outer");
+      const alias = join(outer.path, "via");
+      await symlink(selected.path, alias);
+      const source = join(root, "alias");
+      await writeFile(`${source}.git`, `gitdir: ${alias}/.git/${suffix}\n`);
+      await expectProtectedSource(source, selected);
+    },
+  );
+
+  test.skipIf(process.platform !== "linux")(
+    "protects the suffixed source when the literal objects lookup exceeds Git's symlink limit",
+    async () => {
+      const root = await temporaryDirectory();
+      const early = await repository(root, "source");
+      const selected = await repository(root, "source.git");
+      const objects = join(early.path, ".git", "objects");
+      await rename(objects, join(root, "objects"));
+      await symlink(join(root, "objects"), objects);
+      // Linux follows 40 links. Only the unsuffixed objects path needs a 41st.
+      await symlink(".", join(root, "hop"));
+      await expectProtectedSource(
+        join(root, "hop/".repeat(40), "source"),
+        selected,
+      );
+    },
+  );
+
   test("requires a bare host when selecting GitHub credentials", () => {
     expect(buildGitHubCredentialArgs(undefined)).toEqual([]);
+    expect(buildGitHubCredentialArgs("GitHub.com:443")).toEqual(
+      buildGitHubCredentialArgs("github.com"),
+    );
     for (const host of [
       "github.com/another-owner",
       "user@github.com",
@@ -113,11 +234,15 @@ describe("multiscan", () => {
       scanned.push({ mode: scan.mode, target: scan.target, targets });
       return completeRun(checkout, scan);
     };
-    const summary = await runMultiscan(
-      options(paths, client(run), {
-        scanOptionsByMode: { standard: { target: ["src"] } },
-      }),
-    );
+    const campaign = options(paths, client(run), {
+      scanOptionsByMode: { standard: { target: ["src"] } },
+    });
+    const summary = await runMultiscan(campaign);
+    expect(await runMultiscan(campaign)).toMatchObject({
+      completed: 2,
+      skipped: 2,
+      failed: 0,
+    });
     expect(scanned).toEqual([
       {
         mode: "deep",
@@ -141,11 +266,47 @@ describe("multiscan", () => {
     ]);
   });
 
-  test("a completed receipt defers failed checkout cleanup to the next supervisor", async () => {
+  // Forge the opposite cleanup request while the real checkout and its marker
+  // are still present. Neither that checkout nor the other path may be removed.
+  async function rejectSwappedCleanup(
+    campaign: MultiscanOptions,
+    checkout: string,
+    completed: number,
+  ) {
+    const ledger = join(campaign.outputDir, "results.jsonl");
+    const saved = await readFile(ledger, "utf8");
+    const receipts = parseJsonLines(saved);
+    const id = basename(checkout);
+    const receipt = receipts.find(
+      (row) => row.id === id && row.status === "completed",
+    );
+    receipt.cleanupPending =
+      receipt.cleanupPending === "checkout" ? "recovery-checkout" : "checkout";
+    await writeFile(ledger, jsonLines(receipts) + "\n");
+    const path =
+      receipt.cleanupPending === "checkout"
+        ? ["checkouts", id]
+        : ["recovery-checkouts", id, `attempt-${receipt.attempt}`, id];
+    const other = join(campaign.outputDir, ...path);
+    await mkdir(other, { recursive: true, mode: 0o700 });
+    const note = join(other, "retained.txt");
+    await writeFile(note, "Keep this work.");
+    expect(await runMultiscan(campaign)).toMatchObject({
+      completed,
+      skipped: completed,
+      failed: 0,
+    });
+    expect(await readFile(note, "utf8")).toBe("Keep this work.");
+    await access(join(checkout, ".git"));
+    await writeFile(ledger, saved);
+  }
+
+  test("a completed receipt authorizes deferred cleanup only of its original checkout", async () => {
     const { paths } = await repositoryFixture("stubborn");
     const checkout = join(paths.output, "checkouts", "stubborn");
     const run = mock(completeRun);
-    const configured = options(paths, client(run));
+    const progress = mock();
+    const configured = options(paths, client(run), { onProgress: progress });
     {
       using _remove = failRemoval(checkout);
       const summary = await runMultiscan(configured);
@@ -158,18 +319,22 @@ describe("multiscan", () => {
         },
       ]);
       await access(checkout);
+      expect(progress).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: "completed",
+          error: "Multiscan checkout cleanup failed: Checkout in use",
+        }),
+      );
     }
+    await rejectSwappedCleanup(configured, checkout, 1);
     expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
     expect(run).toHaveBeenCalledTimes(1);
     await expect(lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  test("records recovery before cleanup and continues after failed removal without rewriting the receipt", async () => {
+  test("recovery records success before cleanup, continues on failure, and refuses swapped or linked checkouts", async () => {
     const { paths, source } = await repositoryFixture("stubborn");
-    await appendFile(
-      paths.input,
-      ["next", source.path, source.revision].join(",") + "\n",
-    );
+    await appendFile(paths.input, `next,${source.path},${source.revision}\n`);
     const initial = await runMultiscan(
       options(paths, client(rejecting("Interrupted scan")), { maxAttempts: 1 }),
     );
@@ -178,10 +343,9 @@ describe("multiscan", () => {
       "recovery-checkouts",
       "stubborn",
       "attempt-2",
+      "stubborn",
     );
-    const progress = mock<NonNullable<MultiscanOptions["onProgress"]>>(
-      () => {},
-    );
+    const progress = mock();
     const run = mock(completeRun);
     const configured = options(paths, client(run));
     let committed = "";
@@ -221,41 +385,24 @@ describe("multiscan", () => {
     expect(parseJsonLines(ledger.slice(committed.length))).toMatchObject([
       { id: "next", status: "completed" },
     ]);
-    await access(checkout);
-    expect(await runMultiscan(configured)).toMatchObject({ skipped: 2 });
-    expect(run).toHaveBeenCalledTimes(2);
-    await expect(lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
-  test("resumed cleanup refuses linked parents even with a valid checkout marker", async () => {
-    const { paths } = await repositoryFixture("done");
-    const run = mock(completeRun);
-    const configured = options(paths, client(run));
-    const root = join(paths.output, "recovery-checkouts");
-    const task = join(root, "done");
-    const checkout = join(task, "attempt-2");
-    await runMultiscan(
-      options(paths, client(rejecting("Interrupted scan")), { maxAttempts: 1 }),
-    );
-    {
-      using _remove = failRemoval(checkout);
-      await runMultiscan({ ...configured, recoverScan: async () => undefined });
-    }
+    await rejectSwappedCleanup(configured, checkout, 2);
+    // Even with a valid marker and the correct receipt, both parents must be safe.
+    const task = dirname(dirname(checkout));
     const moved = join(paths.root, "outside");
-    for (const parent of [root, task]) {
+    for (const parent of [dirname(task), task]) {
       await rename(parent, moved);
       await linkDirectory(moved, parent);
       expect(await runMultiscan(configured)).toMatchObject({
-        completed: 1,
-        skipped: 1,
+        completed: 2,
+        skipped: 2,
       });
       await access(join(checkout, ".git"));
       await rm(parent);
       await rename(moved, parent);
     }
-    expect(await runMultiscan(configured)).toMatchObject({ skipped: 1 });
+    expect(await runMultiscan(configured)).toMatchObject({ skipped: 2 });
+    expect(run).toHaveBeenCalledTimes(2);
     await expect(lstat(checkout)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(run).toHaveBeenCalledTimes(1);
   });
 
   test("recovers a dispatched checkout interrupted before its first scan output", async () => {
@@ -329,7 +476,10 @@ describe("multiscan", () => {
     const run = mock(completeRun).mockRejectedValueOnce(
       new Error("Original scan failure"),
     );
-    const summary = await runMultiscan(options(paths, client(run)));
+    const progress = mock();
+    const summary = await runMultiscan(
+      options(paths, client(run), { onProgress: progress }),
+    );
     expect(summary).toMatchObject({ total: 2, completed: 1, failed: 1 });
     expect(run).toHaveBeenCalledTimes(2);
     const receipts = await results(summary.resultsPath);
@@ -350,6 +500,14 @@ describe("multiscan", () => {
       { id: "next", status: "completed", attempt: 1 },
     ]);
     expect(receipts[0]).not.toHaveProperty("cleanupPending");
+    expect(progress).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repository: "retry",
+        attempt: 1,
+        status: "failed",
+        error: receipts[0]!["error"],
+      }),
+    );
   });
 
   test("keeps a live supervisor exclusive even with a stale heartbeat and releases only its own lock", async () => {
@@ -362,6 +520,7 @@ describe("multiscan", () => {
       processStartedAt: performance.timeOrigin,
     };
     const replacement = { ...identity, ownerId: "another supervisor" };
+    let contenderError: string | undefined;
     const run: SecurityClient["run"] = async (checkout, scan) => {
       expect(JSON.parse(await readFile(ownerPath, "utf8"))).toEqual({
         ...identity,
@@ -372,9 +531,15 @@ describe("multiscan", () => {
         expect((await lstat(ownerPath)).mode & 0o777).toBe(0o600);
       }
       await expire(ownerPath);
-      await expect(
-        runMultiscan(options(paths, client(completeRun))),
-      ).rejects.toThrow(alreadyRunning);
+      // Block this supervisor's heartbeat until the other process exits.
+      contenderError = Bun.spawnSync([
+        process.execPath,
+        join(import.meta.dirname, "../src/cli.ts"),
+        "bulk-scan",
+        paths.input,
+        "--output-dir",
+        paths.output,
+      ]).stderr.toString();
       await rename(lock, join(paths.output, ".lock.stale-interrupted"));
       await mkdir(lock);
       await writeFile(ownerPath, JSON.stringify(replacement));
@@ -383,47 +548,200 @@ describe("multiscan", () => {
     const summary = await runMultiscan(
       options(paths, client(run), { maxAttempts: 1 }),
     );
+    expect(contenderError).toContain(alreadyRunning);
     expect(await results(summary.resultsPath)).toMatchObject([
       { status: "completed" },
     ]);
     expect(JSON.parse(await readFile(ownerPath, "utf8"))).toEqual(replacement);
   });
 
-  const oldOwner = {
-    pid: process.pid,
-    hostname: hostname(),
-    processStartedAt: performance.timeOrigin,
-    ownerId: "previous",
-  };
-  test.each([
-    ["incomplete", undefined],
-    ["null", null],
-    ["legacy live PID", { pid: process.pid }],
-    [
-      "reused PID",
-      { ...oldOwner, processStartedAt: performance.timeOrigin - 60_000 },
-    ],
-    ["same PID on another host", { ...oldOwner, hostname: "other-host" }],
-    ["PID missing locally", { ...oldOwner, pid: deadPid }],
-  ] as const)(
-    "keeps the %s lock until its timestamp expires",
-    async (_kind, owner) => {
-      const { paths } = await repositoryFixture("lease");
-      const lock = join(paths.output, ".lock");
+  test("preserves unrelated lock files and SQLite journals", async () => {
+    const { paths } = await repositoryFixture("occupied");
+    const directory = join(paths.output, ".supervisor");
+    await mkdir(directory, { mode: 0o700, recursive: true });
+    for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+      const file = join(directory, "lock.sqlite3" + suffix);
+      await writeFile(file, "keep");
+      await expect(
+        runMultiscan(options(paths, client(completeRun))),
+      ).rejects.toThrow("Invalid multiscan lock file");
+      expect(await readFile(file, "utf8")).toBe("keep");
+      await rm(file);
+    }
+  });
+
+  test("keeps a live process lease and reclaims incomplete, legacy or foreign leases on expiry", async () => {
+    const { paths } = await repositoryFixture("lease");
+    const lock = join(paths.output, ".lock");
+    const configured = options(paths, client(completeRun));
+    const owner = {
+      pid: process.pid,
+      hostname: hostname(),
+      processStartedAt: performance.timeOrigin,
+      ownerId: 'previous: "owner"',
+    };
+    const ownerPath = join(lock, "owner.json");
+    await mkdir(lock, { recursive: true, mode: 0o700 });
+    await writeFile(ownerPath, JSON.stringify(owner));
+    await expire(ownerPath);
+    // No SQLite writer is present to hide a failure to recognize this process.
+    await expect(runMultiscan(configured)).rejects.toThrow(alreadyRunning);
+    expect(await readFile(ownerPath, "utf8")).toBe(JSON.stringify(owner));
+    await rm(ownerPath);
+    // Every resume must acquire the lease, even when the receipt is complete.
+    for (const [name, identity] of Object.entries({
+      incomplete: undefined,
+      legacy: { pid: process.pid },
+      reused: { ...owner, processStartedAt: performance.timeOrigin - 60_000 },
+      foreign: { ...owner, hostname: "other-host" },
+      missing: { ...owner, pid: deadPid },
+    })) {
       await mkdir(lock, { recursive: true, mode: 0o700 });
-      const path = owner === undefined ? lock : join(lock, "owner.json");
-      if (owner !== undefined) await writeFile(path, JSON.stringify(owner));
-      const configured = options(paths, client(completeRun));
-      await expect(runMultiscan(configured)).rejects.toThrow(alreadyRunning);
-      if (owner !== undefined)
-        expect(await readFile(path, "utf8")).toBe(JSON.stringify(owner));
+      const path = identity ? join(lock, "owner.json") : lock;
+      if (identity) await writeFile(path, JSON.stringify(identity));
+      await expect(runMultiscan(configured), name).rejects.toThrow(
+        alreadyRunning,
+      );
+      if (identity)
+        expect(await readFile(path, "utf8")).toBe(JSON.stringify(identity));
       await expire(path);
-      expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+      expect(await runMultiscan(configured), name).toMatchObject({
+        completed: 1,
+        skipped: identity ? 1 : 0,
+        failed: 0,
+      });
       expect(
         (await readdir(paths.output)).filter((name) =>
           name.startsWith(".lock"),
         ),
       ).toEqual([]);
+    }
+  });
+
+  test("preserves malformed lease owners byte for byte even after expiry", async () => {
+    const { paths } = await repositoryFixture("ambiguous");
+    const configured = options(paths, client(completeRun));
+    const lock = join(paths.output, ".lock");
+    await mkdir(lock, { recursive: true, mode: 0o700 });
+    const path = join(lock, "owner.json");
+    for (const owner of [
+      `{"pid":${process.pid},"pid":${deadPid}}`,
+      `{"pid":${process.pid},"p\\u0069d":${deadPid}}`,
+      `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"first","ownerId":"second"}`,
+      `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1e999,"ownerId":"previous"}`,
+      Buffer.from(
+        `{"pid":${deadPid},"hostname":"other-host","processStartedAt":1,"ownerId":"\xff"}`,
+        "latin1",
+      ),
+    ]) {
+      await writeFile(path, owner);
+      await expire(path);
+      await expect(runMultiscan(configured), String(owner)).rejects.toThrow(
+        typeof owner === "string"
+          ? "unrecognized multiscan lock"
+          : "valid UTF-8",
+      );
+      expect(await readFile(path)).toEqual(Buffer.from(owner));
+    }
+    await expect(
+      lstat(join(paths.output, "manifest.json")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("never reclaims a linked lock or unrelated lock contents", async () => {
+    const { paths } = await repositoryFixture("unrelated");
+    const lock = join(paths.output, ".lock");
+    const other = join(paths.root, "private");
+    await mkdir(paths.output);
+    await mkdir(other);
+    await writeFile(
+      join(other, "owner.json"),
+      JSON.stringify({ pid: deadPid }),
+    );
+    const claim = join(other, ".recovering");
+    await writeFile(claim, "keep");
+    await expire(claim);
+    await linkDirectory(other, lock);
+    const configured = options(paths, client(completeRun));
+    await expect(runMultiscan(configured)).rejects.toThrow();
+    expect(await readFile(claim, "utf8")).toBe("keep");
+    await rm(lock);
+    await mkdir(lock);
+    for (const name of ["note", "owner.json", ".recovering"]) {
+      const path = join(lock, name);
+      await writeFile(path, "null");
+      await expire(path);
+      await expire(lock);
+      await expect(runMultiscan(configured)).rejects.toThrow();
+      expect(await readFile(path, "utf8")).toBe("null");
+      await rm(path);
+    }
+  });
+
+  test.each([".git fallback", "bare alias"])(
+    "protects the Git source selected by %s",
+    async (kind) => {
+      const { paths, source } = await repositoryFixture("source.git", "repo");
+      const requested = join(paths.root, "source");
+      let storage = source.path;
+      if (kind === "bare alias") {
+        storage = join(paths.root, "storage.git");
+        git(source.path, "clone", "--bare", "--quiet", source.path, storage);
+        await linkDirectory(storage, requested);
+      }
+      expect(git(storage, "ls-remote", requested, "HEAD")).toBe(
+        `${source.revision}\tHEAD`,
+      );
+      await writeFile(
+        paths.input,
+        `id,repository,revision\nrepo,${requested},${source.revision}\n`,
+      );
+      const outputDir = join(storage, "results");
+      const configured = options(paths, client(completeRun));
+      await expect(runMultiscan({ ...configured, outputDir })).rejects.toThrow(
+        "protected scan root",
+      );
+      await expect(lstat(outputDir)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+    },
+  );
+
+  test("checks campaign output and repository links before creating files", async () => {
+    const { paths, source } = await repositoryFixture("source");
+    const external = join(paths.root, "external");
+    await mkdir(external);
+    const link = join(source.path, "redirect");
+    await linkDirectory(external, link);
+    const configured = options(paths, client(completeRun));
+    for (const outputDir of [
+      join(source.path, "results"),
+      join(link, "results"),
+      ...(process.platform === "win32" ? [] : [link + "/../escaped"]),
+    ]) {
+      await expect(
+        runMultiscan({ ...configured, outputDir }),
+      ).rejects.toThrow();
+      await expect(lstat(outputDir)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
+  });
+
+  test.each(["checkouts", ".supervisor", "artifacts"])(
+    "refuses a source below campaign %s before taking the lock",
+    async (managed) => {
+      const { paths, source } = await repositoryFixture(
+        join(managed, "repo"),
+        "repo",
+      );
+      const before = await readdir(paths.root);
+      await expect(
+        runMultiscan({
+          ...options(paths, client(completeRun)),
+          outputDir: paths.root,
+        }),
+      ).rejects.toThrow("protected scan root");
+      expect(await readdir(paths.root)).toEqual(before);
+      expect(git(source.path, "rev-parse", "HEAD")).toBe(source.revision);
     },
   );
 
@@ -462,6 +780,19 @@ describe("multiscan", () => {
       "rejected",
     ]);
     expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  test("can retry immediately if cleanup of a stale lease fails", async () => {
+    const { paths } = await repositoryFixture("stale-cleanup");
+    const lock = join(paths.output, ".lock");
+    await mkdir(lock, { recursive: true });
+    await expire(lock);
+    const configured = options(paths, client(completeRun));
+    {
+      using _remove = failRemoval(/\.lock\.stale-/u);
+      await expect(runMultiscan(configured)).rejects.toThrow("Checkout in use");
+    }
+    expect(await runMultiscan(configured)).toMatchObject({ completed: 1 });
   });
 
   test("failed owner publication removes only the directory it created", async () => {
@@ -578,22 +909,45 @@ describe("multiscan", () => {
     },
   );
 
-  test("ignores repository-local Git shims while preserving credential configuration", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "ignores repository-local Git shims while preserving credential configuration",
-      )
-    )
-      return;
+  isolatedTest("skips repository shims and keeps Git credentials", async () => {
     const paths = await fixture();
     const first = await repository(paths.root, "first");
     const second = await repository(paths.root, "second");
+    const linked = join(paths.root, "linked");
+    git(second.path, "worktree", "add", "--detach", linked, second.revision);
+    // Fetch skips the malformed checkout and follows the suffixed gitfile.
+    const alias = await repository(paths.root, "alias");
+    await writeFile(join(alias.path, ".git", "HEAD"), "invalid\n");
+    const metadata = git(linked, "rev-parse", "--absolute-git-dir");
+    const gitfile = `${alias.path}.git`;
+    if (process.platform === "linux") {
+      // Git follows raw POSIX bytes in a gitfile before resolving symlinks.
+      const raw = Buffer.concat([
+        Buffer.from(`${paths.root}/`),
+        Buffer.from([0xff]),
+      ]);
+      const admin = Buffer.concat([Buffer.from(metadata), Buffer.of(0xff)]);
+      await rename(metadata, admin);
+      // Keep gitdir a regular file. Its relative target uses all 40 Linux
+      // symlink hops, so it must resolve from the actual admin directory.
+      const backlink = Buffer.concat([admin, Buffer.from("/gitdir")]);
+      await symlink(".", join(paths.root, "hop"));
+      await writeFile(
+        backlink,
+        `../../../../${"hop/".repeat(40)}linked/.git\n`,
+      );
+      await symlink(admin, metadata);
+      await mkdir(raw);
+      await symlink(admin, Buffer.concat([raw, Buffer.from("/link")]));
+      await writeFile(gitfile, "gitdir: \xff/link\n", "latin1");
+    } else {
+      await writeFile(gitfile, `gitdir: ${metadata}\n`);
+    }
     await writeFile(
       paths.input,
-      `id,repository,revision\nfirst,${first.path},${first.revision}\nsecond,${join(second.path, ".git")},${second.revision}\n`,
+      `id,repository,revision\nfirst,${first.path},${first.revision}\nsecond,${join(second.path, ".git")},${second.revision}\nlinked,alias,${second.revision}\n`,
     );
-    const shimDirectories = [first.path, second.path].map((root) =>
+    const shimDirectories = [first.path, second.path, linked].map((root) =>
       join(root, "node_modules", ".bin"),
     );
     const shimMarker = join(paths.root, "shim-ran");
@@ -607,8 +961,13 @@ describe("multiscan", () => {
       );
     }
     if (process.platform !== "win32") {
-      const operatorBin = join(paths.root, "operator-bin");
-      await mkdir(operatorBin);
+      // The fully specified first source takes precedence over this sibling.
+      const { path: operatorBin } = await repository(paths.root, "first.git");
+      // Git skips this shared storage because the alias has an invalid HEAD.
+      await writeFile(
+        join(alias.path, ".git", "commondir"),
+        join(operatorBin, ".git"),
+      );
       await executable(
         join(second.path, "sh"),
         '#!/bin/sh\n: > "$SHIM_MARKER"\nexec /bin/sh "$@"\n',
@@ -666,20 +1025,13 @@ describe("multiscan", () => {
         await expect(access(interpreterMarker)).rejects.toThrow();
         await access(gitMarker);
       }
-      expect(summary).toMatchObject({ completed: 2, failed: 0 });
+      expect(summary).toMatchObject({ completed: 3, failed: 0 });
     } finally {
       process.chdir(previousDirectory);
     }
   });
 
-  test("fetch excludes mixed-case repository variables and scopes credentials to the selected host", async () => {
-    if (
-      runTestInSubprocess(
-        import.meta.path,
-        "fetch excludes mixed-case repository variables and scopes credentials to the selected host",
-      )
-    )
-      return;
+  isolatedTest("fetch isolates Git variables and credentials", async () => {
     const { paths } = await repositoryFixture("isolated");
     const trace = join(paths.root, "git-events.jsonl");
 
@@ -692,13 +1044,16 @@ describe("multiscan", () => {
       "Git_Index_File",
       "gIt_Object_Directory",
       "Git_Alternate_Object_Directories",
+      "OPENAI_API_KEY",
+      "GH_TOKEN",
+      "AWS_SESSION_TOKEN",
     ];
     for (const name of repositoryVariables) {
       process.env[name] = join(paths.root, "missing-" + name);
     }
     process.env["GIT_TRACE2_EVENT"] = trace;
     process.env["GIT_TRACE2_ENV_VARS"] = repositoryVariables.join(",");
-    process.env["GIT_TRACE2_CONFIG_PARAMS"] = "credential.*";
+    process.env["GIT_TRACE2_CONFIG_PARAMS"] = "core.fsmonitor";
     const inherited = repositoryVariables.map((name) => process.env[name]);
     const configured = options(paths, client(completeRun), {
       githubHost: "github.acme.example",
@@ -716,20 +1071,280 @@ describe("multiscan", () => {
     const traceEvents = await readJsonLines(trace);
     const params = traceEvents.filter(({ event }) => event === "def_param");
     expect(params.filter(({ value }) => inherited.includes(value))).toEqual([]);
-    const fetch = traceEvents.find(
-      ({ event, name }) => event === "cmd_name" && name === "fetch",
+    for (const stage of ["fetch", "checkout"]) {
+      const cmd = traceEvents.find(
+        ({ event, name }) => event === "cmd_name" && name === stage,
+      );
+      const settings = params.filter(({ sid }) => sid === cmd.sid);
+      expect(settings).toContainEqual(
+        expect.objectContaining({
+          param: "core.fsmonitor",
+          value: "false",
+        }),
+      );
+    }
+  });
+
+  isolatedTest(
+    "bulk fetch credentials follow the rewritten HTTPS authority",
+    async () => {
+      const host = "github.example.test";
+      const codeCommit = "git-codecommit.us-east-1.amazonaws.com";
+      const aws = [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+      ];
+      const github = ["GH_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+      const keys = [
+        ...aws,
+        ...github,
+        "CODEX_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+      ];
+      for (const key of keys) process.env[key] = `synthetic-${key}`;
+      // Let Git reject the fetch before connecting, including after a rewrite.
+      process.env["GIT_ALLOW_PROTOCOL"] = "";
+      process.env["GIT_TRACE2_ENV_VARS"] = keys.join(",");
+      const param = `credential.https://${host}.helper`;
+      process.env["GIT_TRACE2_CONFIG_PARAMS"] = "credential.*,http.*";
+      process.env["GIT_CONFIG_COUNT"] = "3";
+      process.env["GIT_CONFIG_VALUE_0"] = `git@${host}:`;
+      process.env["GIT_CONFIG_VALUE_1"] = "true";
+      process.env["GIT_CONFIG_KEY_2"] = "http.followRedirects";
+      process.env["GIT_CONFIG_VALUE_2"] = "true";
+      for (const [destination, allowed, transport = "https"] of [
+        [codeCommit, aws],
+        [
+          "vpce-example.git-codecommit-fips.us-east-1.vpce.amazonaws.com:443",
+          aws,
+        ],
+        [host, github],
+        [host, [], "ssh"],
+        [`${host}.example.test`, []],
+        [`${codeCommit}.example.test`, []],
+        [`${codeCommit}:8443`, []],
+      ] as const) {
+        const paths = await fixture();
+        const trace = join(paths.root, "git-events.jsonl");
+        process.env["GIT_TRACE2_EVENT"] = trace;
+        process.env["GIT_CONFIG_KEY_0"] =
+          `url.${transport}://${destination}/.insteadOf`;
+        const source = `${transport}://${destination}/sample=repo.git`;
+        process.env["GIT_CONFIG_KEY_1"] = `http.${source}.followRedirects`;
+        await writeFile(
+          paths.input,
+          `id,repository,revision\nrepo,git@${host}:sample=repo.git,${"a".repeat(40)}\n`,
+        );
+        const summary = await runMultiscan(
+          options(paths, client(completeRun), {
+            githubHost: host,
+            maxAttempts: 1,
+          }),
+        );
+        expect(await results(summary.resultsPath)).toMatchObject([
+          {
+            status: "failed",
+            error: expect.stringContaining(
+              `transport '${transport}' not allowed`,
+            ),
+          },
+        ]);
+        const events = await readJsonLines(trace);
+        const fetch = events.find(
+          ({ event, name }) => event === "cmd_name" && name === "fetch",
+        );
+        const settings = events.filter(
+          ({ sid, event }) => sid === fetch.sid && event === "def_param",
+        );
+        for (const key of keys) {
+          const received = events.filter(
+            ({ event, value }) =>
+              event === "def_param" && value === process.env[key],
+          );
+          expect(received.map(({ sid }) => sid)).toEqual(
+            allowed.some((name) => name === key) ? [fetch.sid] : [],
+          );
+        }
+        expect(
+          settings
+            .filter(({ param: key }) => key === param)
+            .map(({ value }) => value),
+        ).toEqual(allowed === github ? ["", "!gh auth git-credential"] : []);
+        for (const key of [
+          "http.followredirects",
+          `http.${source}.followredirects`,
+        ]) {
+          expect(
+            settings.filter(({ param }) => param === key).at(-1)?.value,
+          ).toBe(allowed.length ? "false" : "true");
+        }
+      }
+    },
+  );
+
+  isolatedTest("CSV checkout honors the configured GitHub host", async () => {
+    const host = "github.example.test";
+    process.env["GH_TOKEN"] = "synthetic-csv-token";
+    process.env["GIT_ALLOW_PROTOCOL"] = "";
+    process.env["GIT_TRACE2_ENV_VARS"] = "GH_TOKEN";
+    for (const name of ["Gh_Host", "Codex_Security_Git_Host"]) {
+      delete process.env["GH_HOST"];
+      delete process.env["CODEX_SECURITY_GIT_HOST"];
+      process.env[process.platform === "win32" ? name : name.toUpperCase()] =
+        host;
+      const paths = await fixture();
+      const trace = join(paths.root, "git-events.jsonl");
+      process.env["GIT_TRACE2_EVENT"] = trace;
+      await writeFile(
+        paths.input,
+        [
+          "id,repository,revision",
+          `enterprise,https://${host}/repo.git,${"a".repeat(40)}`,
+          `cloud,https://github.com/repo.git,${"a".repeat(40)}`,
+        ].join("\n"),
+      );
+      const summary = await runMultiscan(
+        options(paths, client(completeRun), { maxAttempts: 1, workers: 1 }),
+      );
+      expect(summary.failed).toBe(2);
+      const events = await readJsonLines(trace);
+      const fetches = events.filter(
+        ({ event, name }) => event === "cmd_name" && name === "fetch",
+      );
+      expect(fetches).toHaveLength(2);
+      expect(
+        events
+          .filter(
+            ({ event, value }) =>
+              event === "def_param" && value === "synthetic-csv-token",
+          )
+          .map(({ sid }) => sid),
+      ).toEqual([fetches[0]?.sid]);
+    }
+  });
+
+  isolatedTest(
+    "bulk checkout accepts SSH rewrites and rejects other transports",
+    async () => {
+      const paths = await fixture();
+      const ssh = [
+        "git.example.test:org/repo.git",
+        "git@[2001:db8::1]:org/repo.git",
+        "git+ssh://git.example.test/org/repo.git",
+        "ssh+git://git.example.test/org/repo.git",
+        ...(process.platform === "win32"
+          ? []
+          : ["g:team/repo.git", "g:/srv/git/repo.git"]),
+      ];
+      // A reachable unselected checkout with the exact pinned SHA is still forbidden.
+      const unselected = await repository(paths.root, "unselected");
+      const blocked = [
+        unselected.path,
+        "ext::test",
+        "12::test",
+        "C:\\source\\repo",
+        ...(process.platform === "win32" ? ["Q:relative"] : []),
+        "\\\\server\\share@host:repo",
+        "relative/repo",
+      ];
+      const destinations = [...ssh, ...blocked];
+      const direct = [
+        "DOMAIN\\scanner@git.example.test:org/repo.git",
+        "scanner@domain@git.example.test:org/repo.git",
+      ];
+      const { revision } = unselected;
+      process.env["GIT_ALLOW_PROTOCOL"] = "";
+      process.env["GIT_CONFIG_COUNT"] = String(destinations.length);
+      const rows = destinations.map((destination, index) => {
+        const remote = `https://rewrite.example.test/repo-${index}.git`;
+        process.env[`GIT_CONFIG_KEY_${index}`] = `url.${destination}.insteadOf`;
+        process.env[`GIT_CONFIG_VALUE_${index}`] = remote;
+        return `rewrite-${index},${remote},${revision}`;
+      });
+      for (const [index, remote] of direct.entries())
+        rows.push(`direct-${index},${remote},${revision}`);
+      await writeFile(
+        paths.input,
+        ["id,repository,revision", ...rows].join("\n"),
+      );
+      const summary = await runMultiscan(
+        options(paths, client(completeRun), { maxAttempts: 1, workers: 1 }),
+      );
+      const sshError = "transport 'ssh' not allowed";
+      expect(await results(summary.resultsPath)).toMatchObject(
+        [
+          ...ssh.map(() => sshError),
+          ...blocked.map(() => "must resolve to HTTPS or SSH"),
+          ...direct.map(() => sshError),
+        ].map((error) => ({
+          status: "failed",
+          error: expect.stringContaining(error),
+        })),
+      );
+    },
+  );
+
+  isolatedTest("a Git rewrite retains a trailing carriage return", async () => {
+    const { paths, source } = await repositoryFixture("selected");
+    process.env["GIT_CONFIG_COUNT"] = "1";
+    process.env["GIT_CONFIG_KEY_0"] = `url.${source.path}\r.insteadOf`;
+    process.env["GIT_CONFIG_VALUE_0"] = source.path;
+    const summary = await runMultiscan(
+      options(paths, client(completeRun), { maxAttempts: 1 }),
     );
-    const credentials = params.filter(
-      ({ sid, param, scope }) =>
-        sid === fetch.sid &&
-        param.startsWith("credential.") &&
-        (!scope || scope === "command"),
-    );
-    const param = "credential.https://github.acme.example.helper";
-    expect(credentials).toMatchObject([
-      { param, value: "" },
-      { param, value: "!gh auth git-credential" },
+    expect(await results(summary.resultsPath)).toMatchObject([
+      {
+        status: "failed",
+        error: expect.stringContaining("redirected the selected local"),
+      },
     ]);
+  });
+
+  const invalidRewrite =
+    "a non-UTF-8 Git rewrite cannot substitute an unselected local checkout";
+  testPosix(invalidRewrite, async () => {
+    if (runTestInSubprocess(import.meta.path, invalidRewrite)) return;
+    const { paths, source } = await repositoryFixture("repo-\uFFFD");
+    const unselected = await repository(paths.root, "unselected");
+    const prefix = join(paths.root, "repo-");
+    const raw = Buffer.concat([Buffer.from(prefix), Buffer.of(0xff)]);
+    // Linux also exercises a real checkout at the byte-distinct path.
+    if (process.platform === "linux") await rename(unselected.path, raw);
+    const config = join(paths.root, "gitconfig");
+    // Place the raw byte before the escaped path's closing quote.
+    await writeFile(
+      config,
+      Buffer.concat([
+        Buffer.from(`[url ${JSON.stringify(prefix).slice(0, -1)}`),
+        Buffer.of(0xff),
+        Buffer.from(`"]\n\tinsteadOf = ${JSON.stringify(source.path)}\n`),
+      ]),
+    );
+    process.env["GIT_CONFIG_GLOBAL"] = config;
+    const trace = join(paths.root, "git-events.jsonl");
+    process.env["GIT_TRACE2_EVENT"] = trace;
+    await writeFile(
+      paths.input,
+      `id,repository,revision\nrepo,${source.path},${unselected.revision}\n`,
+    );
+
+    const scans = mock(completeRun);
+    const summary = await runMultiscan(
+      options(paths, client(scans), { maxAttempts: 1 }),
+    );
+    expect(await results(summary.resultsPath)).toMatchObject([
+      {
+        status: "failed",
+        error: expect.stringContaining("valid UTF-8"),
+      },
+    ]);
+    expect(scans).not.toHaveBeenCalled();
+    expect(await readJsonLines(trace)).not.toContainEqual(
+      expect.objectContaining({ event: "cmd_name", name: "fetch" }),
+    );
   });
 
   test("rejects output-directory links before writing through them", async () => {
@@ -770,7 +1385,7 @@ describe("multiscan", () => {
     }) as typeof originalLstat);
     await expect(
       runMultiscan(options(paths, client(completeRun))),
-    ).rejects.toThrow("symbolic links");
+    ).rejects.toThrow(/symbolic links|not a directory/u);
     expect(await readdir(external)).toEqual([]);
   });
 
@@ -833,6 +1448,12 @@ describe("multiscan", () => {
         completed: 1,
         failed: 0,
       });
+      const directory = join(paths.output, ".supervisor");
+      expect((await lstat(directory)).mode & 0o077).toBe(0);
+      await chmod(directory, 0o755);
+      await expect(runMultiscan(options(paths, security))).rejects.toThrow(
+        "must not be accessible to other users",
+      );
       expect(security.run.mock.calls.length).toBe(1);
     },
   );
@@ -893,14 +1514,7 @@ describe("multiscan", () => {
   });
 });
 
-test("uses the pinned object format over conflicting Git defaults, including older SHA-1 clients", async () => {
-  if (
-    runTestInSubprocess(
-      import.meta.path,
-      "uses the pinned object format over conflicting Git defaults, including older SHA-1 clients",
-    )
-  )
-    return;
+isolatedTest("pins the Git object format over client defaults", async () => {
   for (const [format, fallback] of [
     ["sha256", "sha1"],
     ["sha1", "sha256"],
@@ -943,4 +1557,65 @@ test("uses the pinned object format over conflicting Git defaults, including old
     ]);
     expect(process.env["GIT_DEFAULT_HASH"]).toBe(fallback);
   }
+});
+
+test("recovery advances past an ordinary retry interrupted during checkout allocation", async () => {
+  const id = "retry-interruption";
+  const { paths } = await repositoryFixture(id);
+  const { resultsPath: ledger } = await runMultiscan(
+    options(paths, client(rejecting("Initial interrupted scan")), {
+      maxAttempts: 1,
+    }),
+  );
+  const before = await readFile(ledger);
+  const attemptRoot = join(paths.output, "recovery-checkouts", id, "attempt-2");
+  const checkout = join(attemptRoot, id);
+  const marker = join(checkout, "retained.txt");
+  const originalMkdir = filesystem.mkdir;
+  const runs = mock(completeRun);
+  const configured = options(paths, client(runs), { maxAttempts: 1 });
+  const create = spyOn(filesystem, "mkdir").mockImplementation((async (
+    ...args: Parameters<typeof filesystem.mkdir>
+  ) => {
+    const result = await originalMkdir(...args);
+    if (String(args[0]) === checkout) {
+      await writeFile(marker, "Retained interrupted checkout.\n");
+      throw new Error("Synthetic interruption before Git checkout");
+    }
+    return result;
+  }) as typeof filesystem.mkdir);
+  try {
+    expect(await runMultiscan(configured)).toMatchObject({
+      completed: 0,
+      failed: 1,
+    });
+  } finally {
+    create.mockRestore();
+  }
+  expect((await results(ledger)).at(-1)).toMatchObject({
+    attempt: 2,
+    error: "Synthetic interruption before Git checkout",
+  });
+  expect(runs).toHaveBeenCalledTimes(0);
+  // A killed process retains its checkout but cannot append its receipt.
+  await writeFile(ledger, before);
+  const { dev, ino } = await lstat(attemptRoot, { bigint: true });
+  expect(
+    await runMultiscan({
+      ...configured,
+      recoverScan: async () => undefined,
+    }),
+  ).toMatchObject({ completed: 1, failed: 0 });
+  expect(runs).toHaveBeenCalledTimes(1);
+  expect((await results(ledger)).at(-1)).toMatchObject({
+    attempt: 3,
+    status: "completed",
+  });
+  expect(await lstat(attemptRoot, { bigint: true })).toMatchObject({
+    dev,
+    ino,
+  });
+  expect(await readFile(marker, "utf8")).toBe(
+    "Retained interrupted checkout.\n",
+  );
 });

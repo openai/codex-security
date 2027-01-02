@@ -1,14 +1,12 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import Papa from "papaparse";
 import { asset, repositoryUrl, row, selection } from "./support/tenable.js";
-import { runNodePython } from "./support/python-probe.js";
-import { useTestPython } from "./support/python.js";
 import { createTemporaryDirectoriesSync } from "./support/temporary-directories.js";
 
-const cli = join(import.meta.dir, "../../../examples/tenable-one/capture.py");
-const python = useTestPython();
+const cli = join(import.meta.dir, "../../../examples/tenable-one/capture.mts");
 const temporary = createTemporaryDirectoriesSync(true);
 afterEach(temporary.cleanup);
 
@@ -49,18 +47,37 @@ function capture(
   const path = join(directory, output);
   const bytes = () => (existsSync(path) ? readFileSync(path) : undefined);
   const previous = bytes();
-  const inputs = ["-X", "utf8", cli, "--assets", inventory, ...identity];
-  const args = [...inputs, "--output", path, "--findings", ...files, ...flags];
-  const result = runNodePython(python()!, args);
+  const args = [
+    "--assets",
+    inventory,
+    ...identity,
+    "--findings",
+    ...files,
+    ...flags,
+  ];
+  const result = spawnSync(
+    "node",
+    [
+      "--disable-warning=ExperimentalWarning",
+      "--experimental-strip-types",
+      cli,
+      ...args,
+      "--output",
+      path,
+    ],
+    { encoding: "utf8" },
+  );
   if (result.error) throw result.error;
   if (typeof expected === "string") {
     expect(result.status, result.stderr).toBe(1);
-    expect(result.stderr).toStartWith("capture.py: ");
+    expect(result.stderr).toStartWith("capture.mts: ");
     expect(result.stderr).toContain(expected);
     expect(bytes()).toStrictEqual(previous);
     return;
   }
   expect(result.status, result.stderr).toBe(0);
+  if (process.platform !== "win32")
+    expect(statSync(path).mode & 0o777).toBe(0o600);
   expect(JSON.parse(readFileSync(path, "utf8"))).toStrictEqual({
     ...selection,
     findings: expected,
@@ -92,6 +109,25 @@ test("selects fields and preserves case-sensitive IDs across chunks", () => {
   ];
   capture([first, second], expected, { flags: locations });
 });
+
+test("accepts a UTF-8 BOM and mixed line endings", () => {
+  capture(["\uFEFF" + chunk.replace("\r\n", "\r\n\n")], [finding]);
+});
+
+test("repeating --findings retains earlier chunks in order", () => {
+  const directory = temporary.create(prefix);
+  const path = join(directory, "last.csv");
+  const last = { ...finding, finding_id: "Demo:0002" };
+  writeFileSync(path, csv(last));
+  capture([chunk], [finding, last], { directory, flags: ["--findings", path] });
+});
+
+test.each([
+  ["row width", chunk + "truncated\n"],
+  ["unexpected end of data", chunk + '"unterminated'],
+  ["expected after", chunk + '"closed"more'],
+  ["duplicate or empty CSV column", chunk.replace("state", "state,state")],
+])("rejects malformed CSV: %s", (message, data) => capture([data], message));
 
 test("maps default vendor headers and omits unmapped locations", () => {
   const { finding_name, severity, ...fields } = finding;

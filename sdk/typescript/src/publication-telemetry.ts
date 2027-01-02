@@ -50,8 +50,16 @@ export class PublicationTelemetryRecorder {
 
   constructor(
     private readonly destination: PublicationTelemetry["destination"],
-    private readonly observer?: PublicationTelemetryObserver,
   ) {}
+
+  beginSubmission(submitted: number): void {
+    this.attempted = true;
+    this.counts.submitted = submitted;
+    this.counts.created = null;
+    this.counts.acknowledged = null;
+    this.counts.failed = null;
+    this.outcome = "indeterminate";
+  }
 
   snapshot(outcome = this.outcome): PublicationTelemetry {
     return Object.freeze({
@@ -66,20 +74,45 @@ export class PublicationTelemetryRecorder {
       counts: Object.freeze({ ...this.counts }),
     });
   }
+}
 
-  notifyFailure(options: { signal?: AbortSignal }): void {
-    const outcome =
-      this.outcome === "indeterminate" || this.outcome === "canceled"
-        ? this.outcome
-        : !this.attempted && explicitlyCanceled(options.signal)
-          ? "canceled"
-          : "failed";
-    this.notify(this.snapshot(outcome));
-  }
-
-  notify(telemetry: PublicationTelemetry): void {
+export async function recordPublication<
+  T extends { telemetry?: PublicationTelemetry },
+>(
+  destination: PublicationTelemetry["destination"],
+  {
+    dryRun,
+    signal,
+    onTelemetry,
+  }: {
+    dryRun?: boolean;
+    signal?: AbortSignal;
+    onTelemetry?: PublicationTelemetryObserver;
+  },
+  publish: (recorder: PublicationTelemetryRecorder) => Promise<T>,
+): Promise<T> {
+  const recorder = new PublicationTelemetryRecorder(destination);
+  const notify = (event: PublicationTelemetry) => {
     void Promise.resolve()
-      .then(() => this.observer?.(telemetry))
+      .then(() => onTelemetry?.(event))
       .catch(() => {});
+  };
+  try {
+    const result = await publish(recorder);
+    result.telemetry ??= recorder.snapshot(dryRun ? "preview" : "completed");
+    notify(result.telemetry);
+    return result;
+  } catch (error) {
+    const { outcome, attempted } = recorder;
+    notify(
+      recorder.snapshot(
+        outcome === "indeterminate" || outcome === "canceled"
+          ? outcome
+          : !attempted && explicitlyCanceled(signal)
+            ? "canceled"
+            : "failed",
+      ),
+    );
+    throw error;
   }
 }

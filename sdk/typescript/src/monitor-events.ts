@@ -130,23 +130,19 @@ export async function* monitorSecurityEventsInternal<T>(
       (error: unknown) => ({ error, received: performance.now() }),
     );
   let pending: ReturnType<typeof readNext> | undefined;
-  let records: SecurityEventBatch[] = [];
+  const records: SecurityEventBatch[] = [];
   let deadline = 0;
-  let count = 0;
-  let first = 1;
+  let lastLine = 0;
   async function flush() {
-    const window = records;
-    records = [];
+    const firstLine = lastLine - records.length + 1;
     try {
-      return {
-        ...(await review(combine(window), options, surface)),
-        firstLine: first,
-        lastLine: first + window.length - 1,
-      };
+      const result = await review(combine(records), options, surface);
+      records.length = 0;
+      return { ...result, firstLine, lastLine };
     } catch (cause) {
       signal?.throwIfAborted();
       throw new CodexSecurityError(
-        `Live input lines ${first}–${first + window.length - 1}: ${errorMessage(cause)}`,
+        `Live input lines ${firstLine}–${lastLine}: ${errorMessage(cause)}`,
         { cause },
       );
     }
@@ -163,10 +159,9 @@ export async function* monitorSecurityEventsInternal<T>(
       }
       // Reuse an outstanding read after the timer wins, including on quiet streams.
       pending ??= readNext();
-      const read = pending;
       const item = records.length
-        ? await readUntil(read, deadline)
-        : await read;
+        ? await readUntil(pending, deadline)
+        : await pending;
       signal?.throwIfAborted();
       // A late read can settle before the timer runs. Emit the due window
       // before decoding the next record or reporting its read error.
@@ -181,13 +176,12 @@ export async function* monitorSecurityEventsInternal<T>(
         if (records.length) yield await flush();
         return;
       }
-      count++;
       let record: SecurityEventBatch;
       try {
         record = parseSecurityEventBatch(decode(next.value));
       } catch (cause) {
         throw new CodexSecurityError(
-          `Live input line ${count}: ${errorMessage(cause)}`,
+          `Live input line ${lastLine + 1}: ${errorMessage(cause)}`,
           { cause },
         );
       }
@@ -199,11 +193,9 @@ export async function* monitorSecurityEventsInternal<T>(
       ) {
         yield await flush();
       }
-      if (!records.length) {
-        first = count;
-        deadline = received + wait;
-      }
+      if (!records.length) deadline = received + wait;
       records.push(record);
+      lastLine++;
     }
   } finally {
     const cleanup = iterator.return?.();

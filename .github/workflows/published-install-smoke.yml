@@ -16,6 +16,10 @@ on:
         description: Published npm version to verify, or latest
         type: string
         default: latest
+      paired:
+        description: Also verify Daybreak at the requested version
+        type: boolean
+        default: false
       ref:
         description: Source commit or tag containing the smoke checks
         type: string
@@ -35,6 +39,8 @@ jobs:
     name: published ${{ inputs.version || 'latest' }} / ${{ matrix.os }} / node-${{ matrix.node }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    env:
+      PUBLISHED_VERSION: ${{ inputs.version || 'latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +64,8 @@ jobs:
           package-manager-cache: false
       - name: Install and start the published package
         shell: bash
-        env:
-          PUBLISHED_VERSION: ${{ inputs.version || 'latest' }}
         run: node sdk/typescript/scripts/smoke-published-package.mjs "$PUBLISHED_VERSION"
+      - name: Install and start Daybreak
+        if: inputs.paired || (github.event_name == 'schedule' && vars.PUBLISH_DAYBREAK == 'true')
+        shell: bash
+        run: node sdk/typescript/scripts/smoke-published-package.mjs --daybreak "$PUBLISHED_VERSION"

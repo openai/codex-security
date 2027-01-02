@@ -250,7 +250,7 @@ test("local Continuum issue import keeps evidence and reprojects ranges for Clou
   });
 
   const normalized = normalize(report);
-  normalized.findings[0]!.evidence.details!.repository!.url =
+  normalized.findings[0]!.evidence.source_data!["sourceRepositoryUrl"] =
     "https://github.com/example/other";
   await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
     /repository/i,
@@ -537,7 +537,12 @@ test("an inferred weakness cannot exclude a Cloud finding at its evidence limit"
 
 test("retains status timestamps without inventing an update time from other AWS fields", () => {
   const summary = continuumSummary();
-  for (const statusUpdatedAt of [undefined, "unknown", "2026-01-02T00:01:00"]) {
+  for (const statusUpdatedAt of [
+    undefined,
+    "unknown",
+    "2026-01-02T00:01:00",
+    "2026-02-29T00:01:00Z",
+  ]) {
     const { findings, excluded } = normalize({ ...summary, statusUpdatedAt });
     expect(excluded).toEqual([]);
     expect(findings[0]!.evidence.source_updated_at).toBeNull();
@@ -729,10 +734,10 @@ test("local replay enriches one unassessed occurrence when the detailed record a
   );
   const updated = await updateStoredFinding(fixture, previous);
   const normalized = normalize(continuumDetail());
-  normalized.findings[0]!.evidence.details!.repository!.url =
+  normalized.findings[0]!.evidence.source_data!["sourceRepositoryUrl"] =
     "https://github.com/example/other";
   await expect(fixture.prepareNormalized(normalized)).rejects.toThrow(
-    /repository|remote/i,
+    /repository/i,
   );
   expect(updated.provider).toBe("continuum");
   expect(updated.evidence.details?.scanner_verdict).toBe("TRUE_POSITIVE");

@@ -1,4 +1,4 @@
-export function packageEnvironment(home, extraKeys = []) {
+export function packageEnvironment(home) {
   return {
     ...Object.fromEntries(
       [
@@ -11,7 +11,6 @@ export function packageEnvironment(home, extraKeys = []) {
         "TMP",
         "TEMP",
         "TMPDIR",
-        ...extraKeys,
       ]
         .filter((key) => process.env[key] !== undefined)
         .map((key) => [key, process.env[key]]),

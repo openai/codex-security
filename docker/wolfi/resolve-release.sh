@@ -88,7 +88,8 @@ archives=("$dir"/*.tgz)
 [[ ${#archives[@]} == 1 && -f ${archives[0]} ]]
 archive=${archives[0]}
 integrity=$(jq -er --arg version "$version" '.packages["node_modules/@openai/codex-security"] | select(.version == $version) | .integrity' "$lock")
-[[ $integrity == "sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" ]]
+archive_hash=$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)
+[[ $integrity == "sha512-$archive_hash" ]]
 if [[ $OS_UPDATE == true ]]; then
   bash docker/wolfi/verify-npm-release.sh "$lock" "$version" "$sha" "$archive"
 else
@@ -113,7 +114,7 @@ if jq -e --arg tag "$tag" '.Tags | index($tag) != null' "$dir/tags.json" >/dev/n
         "$dir/published-inputs.json" "$inputs" >/dev/null ||
       ! git diff --quiet "$published_recipe" "$recipe" -- \
       docker/wolfi/{apko.yaml,builder.yaml,melange.yaml,wolfi-signing.rsa.pub} \
-      docker/wolfi/{build.sh,ci-build.sh,snapshot-builder.py}; then
+      docker/wolfi/{build.sh,ci-build.sh,build-inputs.mts,snapshot-builder.mts}; then
       echo "::error::$tag already exists with different Wolfi build inputs. Increment image_revision."
       exit 1
     fi
@@ -124,9 +125,13 @@ if jq -e --arg tag "$tag" '.Tags | index($tag) != null' "$dir/tags.json" >/dev/n
 fi
 
 if [[ $OS_UPDATE == true ]]; then
-  # Use the original entrypoint, notices and scanner staging code; only the OS recipe advances.
+  # Use the original entrypoint, notices and scanner staging code for an OS update.
+  if [[ ! -f "$dir/base-recipe/docker/wolfi/payload/stage.mts" ]]; then
+    echo "::error::The base scanner predates the Node-only recipe and needs its original runtime."
+    exit 1
+  fi
   SCANNER_TARBALL="$archive" SCANNER_RUNTIME_LOCK="$lock" SCANNER_VERSION="$version" SCANNER_SHA="$sha" \
-    python3 "$dir/base-recipe/docker/wolfi/payload/stage.py" "$dir/base-payload"
+    node "$dir/base-recipe/docker/wolfi/payload/stage.mts" "$dir/base-payload"
   printf 'BASE_PAYLOAD_SHA=%s\nSTAGED_PAYLOAD=%s\n' "$base_payload" "$dir/base-payload/payload.tar.gz" >> "$GITHUB_ENV"
 fi
 printf 'SCANNER_RELEASE_TAG=%s\nSCANNER_VERSION=%s\nSCANNER_SHA=%s\nSCANNER_RECIPE_SHA=%s\nSCANNER_TARBALL=%s\nSCANNER_RUNTIME_LOCK=%s\nSCANNER_INTEGRITY=%s\n' \
