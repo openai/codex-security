@@ -468,9 +468,9 @@ A dry run checks local setup and requires `fail-on-severity: none`.
 Use the [required PR check](#scan-pull-requests) to handle skipped scan jobs as
 well as the Action's own results.
 
-The Action checks that required JSON reports identify the same scan as the CLI
-result. It verifies the saved manifest's target and status and checks that the
-saved finding count matches the CLI result.
+The Action checks the required JSON reports against the CLI result. It verifies
+the scan ID, manifest target and status, finding count, finding identities,
+severities and annotation locations.
 
 After an execution failure, the Action returns paths to usable reports and sets
 `sarif-upload-ready: false`. Invalid or missing required reports, a changed
@@ -486,21 +486,18 @@ and JSON reports remain available, and the scan outcome is preserved. This repor
 availability status does not describe scan coverage. A requested
 artifact upload that fails still fails the Action.
 
-The Action compares current and legacy SARIF exports with the completed JSON scan.
+The Action withholds the SARIF path and artifact and logs the reason if the
+export disagrees with the scan.
 
-- Codex Security schema `1.0` requires a scan ID in `properties.codexSecurityScanId`
-  or legacy `automationDetails.id`. Each supplied ID must match the manifest before
-  migration. With a matching current ID, an automation ID ending in `/` is a GitHub category.
+- Each supplied scan ID must match the manifest. Codex Security schema `1.0`
+  requires `properties.codexSecurityScanId` or legacy `automationDetails.id`.
+  With a matching current ID, an automation ID ending in `/` is a GitHub category.
 - Each supplied `versionControlProvenance[].revisionId` must match the scanned
   commit or diff head. Older diff exports and scans without a remote can omit it.
-- The total result count across runs must match the JSON finding count. Empty
-  or omitted results contribute zero. Schema `1.0` requires matching occurrence IDs,
-  rule IDs, finding IDs and primary fingerprints in both reports, regardless
-  of result order. For exports without this schema
-  marker, it compares the identity fields present in both reports.
-
-A mismatch withholds the SARIF path and artifact and reports the reason in
-the job diagnostics. The JSON reports and severity policy outcome remain available.
+- Results across all runs must match the JSON finding count, regardless of order.
+  Schema `1.0` also requires matching occurrence IDs, rule IDs, finding IDs and
+  primary fingerprints. For unmarked exports, the Action compares only identity
+  fields present in both reports.
 
 ### GitHub code scanning
 

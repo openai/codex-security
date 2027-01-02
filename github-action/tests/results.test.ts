@@ -190,6 +190,7 @@ test('Missing or mismatched SARIF is omitted without changing the scan or policy
     [{...run, properties: {...properties, codexSecurityScanId: 'another-scan'}}],
     [{...run, properties: {...properties, codexSecurityScanId: null}}],
     [{...run, versionControlProvenance: [...run.versionControlProvenance, {revisionId: 'b'.repeat(40)}]}],
+    [{...run, properties: undefined, results: [{message: hit.message, properties: {occurrenceId: 'stale'}}]}],
     ...[undefined, [], [hit, hit], [{message: hit.message}], [{...hit, ruleId: 'stale'}],
       [{...hit, properties: {...hit.properties, occurrenceId: 'stale'}}],
       [{...hit, properties: {...hit.properties, findingId: 'stale'}}],
