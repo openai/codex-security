@@ -813,18 +813,30 @@ export async function normalizeScanScope(
     const selections = overlapIndex(resolved.paths);
     // Only ask Git for names on permission errors. Keep an exclusion literal
     // if no tracked file or non-ignored addition could match it.
-    let relevant: Set<string> | undefined;
+    const relevant = new Set<string>();
+    const pending = new Set([""]);
+    let overlaps: ReturnType<typeof overlapIndex> | undefined;
     async function gitOmits(path: string) {
       if (resolved.kind !== "working_tree") return false;
-      if (!relevant) {
+      overlaps ??= overlapIndex([...exclusions]);
+      // Git lists an untracked repository as a directory. Consult its own
+      // index and ignore rules only for an exclusion under that repository.
+      for (const prefix of pending) {
+        if (prefix && excludedSuffix(prefix.slice(0, -1), path) === undefined)
+          continue;
+        pending.delete(prefix);
+        const checkout = prefix ? await directGitChild(root, prefix) : root;
+        if (!checkout) continue;
         const names = await gitOutput(
-          root,
+          checkout,
           ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
           signal,
         );
-        const overlaps = overlapIndex([...exclusions]);
-        // Git reports nested repositories with a trailing slash.
-        relevant = new Set(names.split(/\/?\0/u).values().flatMap(overlaps));
+        for (const name of names.split("\0")) {
+          if (!name) continue;
+          if (name.endsWith("/")) pending.add(prefix + name);
+          else for (const match of overlaps(prefix + name)) relevant.add(match);
+        }
       }
       return !relevant.has(path);
     }

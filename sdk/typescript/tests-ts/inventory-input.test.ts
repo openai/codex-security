@@ -360,19 +360,19 @@ test("SDK saves the same stored spelling for overlapping selections and exclusio
   expect(f.paths(...scope.normalized.paths)).toEqual(same ? [] : [stored]);
 });
 
-testPermissions(
-  "working-tree exclusions do not require listing ignored directories",
-  async () => {
+testPermissions.each(["", "nested/"])(
+  "working-tree exclusions respect %s.gitignore in unreadable directories",
+  async (prefix) => {
     const f = fixture();
-    f.write(".gitignore", "ignored/\n");
     f.write("tracked", "before");
     const base = f.commit();
     f.write("tracked", "after");
-    const skipped = "ignored/private/skip";
+    if (prefix) git(f.repo, "init", "-q", prefix);
+    f.write(prefix + ".gitignore", "ignored/\n");
+    const skipped = prefix + "ignored/private/skip";
     const parent = dirname(f.write(skipped));
-    const staged = "ignored/private/staged";
-    f.write(staged);
-    git(f.repo, "add", "--force", staged);
+    const staged = prefix + "ignored/private/staged";
+    git(join(f.repo, prefix), "add", "--force", f.write(staged));
     const target = DiffTarget.workingTree({ base });
     try {
       for (const mode of [0o100, 0]) {
