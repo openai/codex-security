@@ -1141,32 +1141,29 @@ test
   "a hosted scan follows safe.directory for a checkout of another account (%s)",
   async (scope) => {
     const input = await fixture();
+    const { repository } = input;
     if (scope === "diff") {
       delete input.scope;
       input.baseRevision = input.revision;
-      // Cleanliness verification must also read the tree into a private index.
+      // Force cleanliness verification to read the tree into a private index.
       git(
-        input.repository,
+        repository,
         "update-index",
         "--assume-unchanged",
         "service-b/index.ts",
       );
-      git(input.repository, "rm", "-q", "service-a/index.ts");
-      git(input.repository, "commit", "-qm", "remove file");
-      input.revision = git(input.repository, "rev-parse", "HEAD");
+      git(repository, "rm", "-q", "service-a/index.ts");
+      git(repository, "commit", "-qm", "remove file");
+      input.revision = git(repository, "rev-parse", "HEAD");
     }
     if (scope === "wildcard") delete input.scope;
     const home = await temporaryDirectory();
-    await otherOwnerGit(home, input.repository);
+    await otherOwnerGit(home, repository);
+    const config = join(home, ".gitconfig");
     if (scope === "paths" || scope === "reset")
-      git(
-        home,
-        "config",
-        "--file",
-        join(home, ".gitconfig"),
-        "safe.directory",
-        input.repository,
-      );
+      git(home, "config", "--file", config, "safe.directory", repository);
+    const grant =
+      scope === "reset" ? "" : scope === "wildcard" ? "*" : repository;
     const { messages, code, stderr } = await runHostCli(
       process.execPath,
       [join(import.meta.dirname, "../src/cli.ts"), "scan", "--host"],
@@ -1174,14 +1171,10 @@ test
       async (message, send) => {
         if (message.method !== "execution.run") return;
         // The executor keeps its own home directory and Git configuration.
-        for (const key of [
-          "HOME",
-          "GIT_CONFIG_GLOBAL",
-          "GIT_CONFIG_COUNT",
-          "GIT_CONFIG_VALUE_0",
-          "GIT_CONFIG_VALUE_1",
-        ])
-          expect(message.params.runtime.environment).not.toHaveProperty(key);
+        const keys = Object.keys(message.params.runtime.environment);
+        expect(keys.filter((key) => /^(HOME$|GIT_CONFIG)/iu.test(key))).toEqual(
+          [],
+        );
         await writeDraft(message.params);
         send({ id: message.id, result: receipt(message.params) });
       },
@@ -1191,12 +1184,7 @@ test
           GIT_CONFIG_KEY_0: "http.extraHeader",
           GIT_CONFIG_VALUE_0: "synthetic-header",
           GIT_CONFIG_KEY_1: "safe.directory",
-          GIT_CONFIG_VALUE_1:
-            scope === "reset"
-              ? ""
-              : scope === "wildcard"
-                ? "*"
-                : input.repository,
+          GIT_CONFIG_VALUE_1: grant,
           HOME: home,
           PATH: [home, process.env["PATH"]].join(delimiter),
           TMPDIR: process.env["TMPDIR"],

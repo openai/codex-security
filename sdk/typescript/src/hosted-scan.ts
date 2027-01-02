@@ -152,6 +152,7 @@ function scopeAlias(path: string) {
 
 // Leave room for Git, the checkout and quoting within Windows' 32K command line.
 function* scopeBatches(paths: readonly string[]) {
+  if (paths[0] === ".") return;
   // A tracked child proves its parents exist. Asking ls-tree for both
   // would also return unrelated siblings.
   const leaves = new Set(paths);
@@ -181,7 +182,7 @@ async function prepareHostedRepository(
   signal?: AbortSignal,
 ) {
   const repository = await normalizeRepository(input.repository, signal);
-  const git = await trustedGitCommand(
+  const { executable, environment: caller } = await trustedGitCommand(
     repository,
     true,
     process.env,
@@ -190,24 +191,17 @@ async function prepareHostedRepository(
   );
   // Check HEAD with the same isolated configuration the workbench will use.
   // A missing ownership exception must fail before executor dispatch.
+  const directory = await safeDirectory(repository, executable, caller, signal);
   const ownership = {
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: "safe.directory",
-    GIT_CONFIG_VALUE_0: await safeDirectory(
-      repository,
-      git.executable,
-      git.environment,
-      signal,
-    ),
+    GIT_CONFIG_VALUE_0: directory,
   };
-  if (
-    (await repositoryRevision(repository, signal, {
-      ...environment,
-      ...ownership,
-    })) !== input.revision
-  )
+  const isolated = { ...environment, ...ownership };
+  const head = await repositoryRevision(repository, signal, isolated);
+  if (head !== input.revision)
     throw new HostedScanPreparationError(
       "revision_mismatch",
       "Checkout does not match the frozen revision.",
@@ -236,7 +230,6 @@ async function prepareHostedRepository(
       );
     if (target !== selected) throw scopeAlias(path);
   }
-  if (input.scope.paths[0] === ".") return { repository, ownership };
   for (const paths of scopeBatches(input.scope.paths)) {
     const listing = await gitOutput(
       repository,
