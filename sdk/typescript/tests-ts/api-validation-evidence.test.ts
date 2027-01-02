@@ -11,7 +11,7 @@ import { git } from "./git-fixture.js";
 import { scanRegistrationArguments } from "./support/workbench-command.js";
 import { dirname, join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { runWorkbench } from "../src/runtime.js";
+import { workbenchInProcess } from "./support/workbench-fixtures.js";
 
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { createValidationFixtures } from "./support/validation.js";
@@ -33,8 +33,8 @@ describe("CodexSecurity finding validation", () => {
   ): Promise<string> {
     const scanDir = join(fixture.root, "scan");
     await mkdir(scanDir, { mode: 0o700 });
-    const registration = await runWorkbench(
-      { python: fixture.python, pluginRoot: PLUGIN_ROOT, environment },
+    const registration = await fixture.workbench(
+      { pluginRoot: PLUGIN_ROOT, environment },
       scanRegistrationArguments(fixture.options.repositoryPath, scanDir),
     );
     return registration["scanId"] as string;
@@ -53,6 +53,7 @@ describe("CodexSecurity finding validation", () => {
       },
     );
     await using client = fixture.client;
+    fixture.workbench.mockImplementation(workbenchInProcess);
     client.config.codexOverrides!["project_doc_fallback_filenames"] = [
       "REVIEW.md",
     ];
@@ -63,6 +64,16 @@ describe("CodexSecurity finding validation", () => {
     const systemConfig = join(outputRoot, "OpenAI", "Codex", "config.toml");
     if (process.platform !== "win32") setSystemConfig(systemConfig);
     const instructions = "Consult the deployment policy.";
+    async function expectFresh(path: string) {
+      const guided = { ...assessment, report: `Review with ${path}` };
+      fixture.model.mockImplementationOnce(() =>
+        validationEvents(JSON.stringify(guided)),
+      );
+      const result = await client.validate(request);
+      expect(result, path).toMatchObject(guided);
+      expect(result.outputDir, path).not.toBe(saved.outputDir);
+    }
+
     for (const path of [
       systemConfig,
       join(fixture.codexHome, "AGENTS.md"),
@@ -76,20 +87,18 @@ describe("CodexSecurity finding validation", () => {
           ? 'developer_instructions = "' + instructions + '"\n'
           : instructions,
       );
-      expect((await client.validate(request)).outputDir, path).not.toBe(
-        saved.outputDir,
-      );
+      await expectFresh(path);
       await rm(path);
     }
 
     function addWhileFingerprinting(path: string) {
       fixture.workbench.mockImplementation(async (options, args, input) => {
-        const result = await runWorkbench(options, args, input);
+        const result = await workbenchInProcess(options, args, input);
         if (
           args[0] === "finding-workflow" &&
           JSON.parse(input!).evidence === true
         ) {
-          fixture.workbench.mockImplementation(runWorkbench);
+          fixture.workbench.mockImplementation(workbenchInProcess);
           await writeFile(path, instructions);
         }
         return result;
@@ -97,8 +106,7 @@ describe("CodexSecurity finding validation", () => {
     }
     const fallback = join(outputRoot, "REVIEW.md");
     addWhileFingerprinting(fallback);
-    const redirected = await client.validate(request);
-    expect(redirected.outputDir).not.toBe(saved.outputDir);
+    await expectFresh(fallback);
     await rm(fallback);
 
     const unrelated = join(outputRoot, "unrelated.txt");
@@ -128,6 +136,7 @@ describe("CodexSecurity finding validation", () => {
       }
       const fixture = await persistedValidationClient(events);
       await using client = fixture.client;
+      fixture.workbench.mockImplementation(workbenchInProcess);
       const repository = fixture.options.repositoryPath;
       const source = join(repository, "source.ts");
       await writeFile(source, "original");
@@ -142,8 +151,8 @@ describe("CodexSecurity finding validation", () => {
         const payload =
           args[0] === "finding-workflow" ? JSON.parse(input!) : undefined;
         if (payload?.action !== "source" || !payload.evidence)
-          return await runWorkbench(options, args, input);
-        fixture.workbench.mockImplementation(runWorkbench);
+          return await workbenchInProcess(options, args, input);
+        fixture.workbench.mockImplementation(workbenchInProcess);
         if (evidence === "changed")
           await writeFile(
             join(payload.repository, "proof.txt"),
@@ -151,7 +160,7 @@ describe("CodexSecurity finding validation", () => {
           );
         if (evidence === "missing")
           await rm(payload.repository, { recursive: true });
-        const response = await runWorkbench(options, args, input);
+        const response = await workbenchInProcess(options, args, input);
         if (change === "recorded checkout") {
           await rename(repository, join(fixture.root, "original-repository"));
           await mkdir(repository);
@@ -218,6 +227,7 @@ describe("CodexSecurity finding validation", () => {
     };
     const scanId = await registerValidationScan(fixture, environment);
     const request = { ...(await fixture.workflowRequest(environment)), scanId };
+    fixture.workbench.mockClear();
     const first = await client.validate(request);
     expect(await client.validate(request)).toEqual(first);
     expect(first.disposition).toBe(assessment.disposition);

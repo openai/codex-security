@@ -160,6 +160,7 @@ function summarizeArm(
   };
 }
 
+type ArmSummary = ReturnType<typeof summarizeArm>;
 type Costs = { baseline: number | null; candidate: number | null };
 
 function addCosts(a: Costs, b: Costs): Costs {
@@ -183,8 +184,9 @@ function equalRevisionCost(
     repository: string;
     revision: string;
     pairs: number;
+    baseline: ArmSummary;
+    candidate: ArmSummary;
     costs: Costs;
-    confirmed: Record<keyof Costs, number>;
   }[],
 ) {
   // Sum both sides of each omission so one unknown price only affects
@@ -201,7 +203,7 @@ function equalRevisionCost(
     if (spend === null) return null;
     // Match the sum of revision means used for spend, including empty scans.
     const confirmed = revisions.reduce(
-      (sum, revision) => sum + revision.confirmed[arm] / revision.pairs,
+      (sum, revision) => sum + revision[arm].confirmed / revision.pairs,
       0,
     );
     return ratio(spend, confirmed);
@@ -261,31 +263,18 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
     ).values(),
     (group) => {
       const { repository, revision } = group[0].pair;
-      return { repository, revision, ...summarize(group) };
+      const summary = summarize(group);
+      const meanCost = (arm: ArmSummary) =>
+        arm.missingCosts ? null : arm.knownCostUsd / summary.pairs;
+      const costs = {
+        baseline: meanCost(summary.baseline),
+        candidate: meanCost(summary.candidate),
+      };
+      return { repository, revision, ...summary, costs };
     },
   );
-  const revisions = groups.map(
-    ({ repository, revision, pairs, baseline, candidate }) => ({
-      repository,
-      revision,
-      pairs,
-      confirmed: {
-        baseline: baseline.confirmed,
-        candidate: candidate.confirmed,
-      },
-      costs: {
-        baseline: baseline.missingCosts ? null : baseline.knownCostUsd / pairs,
-        candidate: candidate.missingCosts
-          ? null
-          : candidate.knownCostUsd / pairs,
-      },
-    }),
-  );
   function averageRevisions(
-    rate: (
-      arm: ReturnType<typeof summarizeArm>,
-      pairs: number,
-    ) => number | null,
+    rate: (arm: ArmSummary, pairs: number) => number | null,
   ) {
     let revisions = 0;
     let baseline = 0;
@@ -320,7 +309,7 @@ export function summarizeDelivery(pairs: DeliveryPair[], deadlineMs: number) {
   const summary = {
     deadlineMs,
     ...summarize(scores),
-    equalRevisionCost: equalRevisionCost(revisions),
+    equalRevisionCost: equalRevisionCost(groups),
     equalRevisionRecall: {
       overall: averageRevisions((arm) => arm.overall.recall),
       critical: averageRevisions((arm) => arm.critical.recall),

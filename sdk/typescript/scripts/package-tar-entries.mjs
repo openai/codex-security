@@ -2,7 +2,7 @@ import { resolveNpmTar } from "./package-smoke-npm.mjs";
 import { assertPublicText } from "./package-public-content.mjs";
 
 const blockSize = 512;
-function invalidTarEntry() {
+export function invalidTarEntry() {
   throw new Error("npm tarball contains an invalid tar entry.");
 }
 
@@ -59,6 +59,7 @@ const tar = await resolveNpmTar();
 function readNpmInventory(bytes, entries, files) {
   const pending = new Set(entries.map(({ path }) => path));
   const npmFiles = new Map();
+  const modes = new Map();
   let valid = pending.size === entries.length;
   let finished = false;
   const reject = () => {
@@ -71,6 +72,7 @@ function readNpmInventory(bytes, entries, files) {
     onwarn: reject,
     onentry(entry) {
       const { path, type } = entry;
+      modes.set(path, entry.mode);
       if (!pending.delete(path)) reject();
       if (type === "Directory" && path.endsWith("/")) return;
       if (type !== "File" && type !== "OldFile") return reject();
@@ -93,7 +95,11 @@ function readNpmInventory(bytes, entries, files) {
   // zstd magic. One write of the expanded tar avoids buffering chunks past EOF.
   if (bytes[0]) parser.write(Buffer.alloc(blockSize));
   parser.end(bytes);
-  return { npmFiles, matchesNpm: finished && valid && pending.size === 0 };
+  return {
+    npmFiles,
+    modes,
+    matchesNpm: finished && valid && pending.size === 0,
+  };
 }
 
 export function readTarArchive(archiveBytes) {
@@ -197,4 +203,27 @@ export function readTarArchive(archiveBytes) {
     metadata: archiveMetadata,
     ...readNpmInventory(archiveBytes, entries, archiveFiles),
   };
+}
+
+// Sizes in the raw archive already fit within the bounded gunzip output.
+export function verifiedTarListing(listing, entries) {
+  const lines = listing.split(/\r?\n/u).filter(Boolean);
+  if (lines.some((line) => !line.startsWith("d") && !line.startsWith("-"))) {
+    throw new Error(
+      "npm tarball contains a non-regular entry (symbolic or hard link, device, or pipe).",
+    );
+  }
+  if (lines.length !== entries.length) invalidTarEntry();
+  for (const [index, line] of lines.entries()) {
+    const { path, size } = entries[index];
+    const directory = path.endsWith("/");
+    if (directory !== line.startsWith("d")) invalidTarEntry();
+    if (directory) continue;
+    // GNU combines numeric owners; BSD lists the link count, UID and GID.
+    const match = /^\S+\s+(?:\d+\/\d+\s+|\d+\s+\d+\s+\d+\s+)(\d+)\s/u.exec(
+      line,
+    );
+    if (Number(match?.[1]) !== size) invalidTarEntry();
+  }
+  return lines;
 }

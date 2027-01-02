@@ -1,7 +1,7 @@
 # Import GitHub code scanning findings
 
-Use the JSON array from `codex-security import github`. It includes each
-alert and the instance GitHub returned for the selected ref.
+`codex-security import github` exports a JSON array containing each alert and
+the instance GitHub returned for the selected ref.
 
 ## Quick start
 
@@ -57,15 +57,18 @@ selected Cloud repository. If the preview matches,
 
 ## Identity and evidence
 
-The host, repository, alert number and ref identify a finding. The same alert
-on two refs keeps separate evidence. The finding URL opens the GitHub alert.
-The file, line and commit come from the selected instance. Severity comes from
+A finding is identified by its host, repository, alert number, and ref. Evidence
+for the same alert on two refs remains separate. Its URL opens the GitHub alert;
+the selected instance supplies the file, line, and commit. Severity comes from
 the rule’s security rating. A SARIF level such as `error` leaves a missing
 security rating `unknown`.
 
 A GitHub dismissal applies to the entire alert, even when a selected ref's
 instance is open or fixed. A GitHub connection in Codex can select records.
 The CLI collector authenticates separately with `gh`.
+
+When `updated_at` is present, the importer checks its `YYYY-MM-DD` date
+before applying the offset. An invalid date excludes only that alert.
 
 ## Use the SDK
 
@@ -113,11 +116,12 @@ import {
   importGitHubCodeScanningAlerts,
 } from "@openai/codex-security";
 
+const githubToken = process.env["GH_TOKEN"];
 const findings = await importGitHubCodeScanningAlerts({
   repository: "example/repository",
   alertNumbers: [12, 18], // Omit for all open alerts on the default branch.
   githubHost: "github.com",
-  githubToken: process.env["GH_TOKEN"],
+  ...(githubToken ? { githubToken } : {}),
 });
 
 const security = new CodexSecurity();

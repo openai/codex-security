@@ -1,3 +1,4 @@
+import type { PublicationDelivery } from "./publication.js";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -22,29 +23,37 @@ import {
   codexSecurityCredentialHome,
   codexSecurityHasStoredFileCredentials,
   credentialHomeUsesFileStorage,
+  refreshSharedLogin,
   withCredentialHomeLock,
   expandHome,
 } from "./runtime.js";
-import { canonicalJson } from "./record.js";
+import { canonicalDigest } from "./record.js";
 import { notify } from "./value.js";
-import { VERSION } from "./version.js";
+import { CLI_NAME, VERSION } from "./version.js";
 import { cloudPublishUrl } from "./cloud-endpoint.js";
-const CHATGPT_LOGIN_REQUIRED =
-  "Cloud publication requires a ChatGPT login already available to Codex Security and saved to a file. Set cli_auth_credentials_store = \"file\" in ~/.codex/config.toml (or $CODEX_HOME/config.toml), run 'codex-security login', then retry.";
+const CHATGPT_LOGIN_REQUIRED = `Cloud publication requires a ChatGPT login already available to Codex Security and saved to a file. Set cli_auth_credentials_store = "file" in ~/.codex/config.toml (or $CODEX_HOME/config.toml), run '${CLI_NAME} login', then retry.`;
 
-const credentialsSchema = z.object({
-  auth_mode: z.literal("chatgpt").optional(),
-  OPENAI_API_KEY: z.null().optional(),
-  tokens: z.object({
-    access_token: z.string().trim().min(1),
-    account_id: z.string().trim().min(1),
-  }),
+const cloudTokens = z.object({
+  access_token: z.string().trim().min(1),
+  account_id: z.string().trim().min(1),
 });
+export type CloudCredentials = z.infer<typeof cloudTokens>;
+
+const credentialsSchema = z
+  .object({
+    auth_mode: z.literal("chatgpt").optional(),
+    OPENAI_API_KEY: z.string().nullish(),
+    tokens: cloudTokens,
+  })
+  // A saved key selects API-key login only when Codex omitted the mode.
+  .refine(
+    (auth) => auth.auth_mode === "chatgpt" || auth.OPENAI_API_KEY == null,
+  );
 
 const receiptSchema = z.object({
   status: z.literal("accepted"),
   finding_ids: z.array(z.string().regex(/\S/u)),
-  finding_count: z.number().int().positive(),
+  finding_count: z.int().positive(),
 });
 
 export interface CloudPublicationResult {
@@ -167,7 +176,7 @@ async function publishCloudPayload(
   findings: Finding[],
   dependencies: CloudPublicationDependencies,
   retryHint = "",
-): Promise<CloudPublicationResult> {
+): Promise<CloudPublicationResult & PublicationDelivery> {
   dependencies.signal?.throwIfAborted();
   if (dependencies.dryRun) {
     return {
@@ -193,7 +202,7 @@ async function publishCloudPayload(
   // Different directories can contain copies of the same sealed report.
   // A lost response is still an attempt, so record it before sending.
   if (dependencies.attemptedPayloads) {
-    const digest = sha256(canonicalJson(payload));
+    const digest = canonicalDigest(payload);
     if (dependencies.attemptedPayloads.has(digest)) {
       throw new CodexSecurityError(
         `Skipped a duplicate upload for scan ${scan.id}. Check the earlier attempt in this batch before retrying.`,
@@ -270,6 +279,18 @@ async function publishCloudPayload(
   };
 }
 
+/** @internal Retain the same account and token through approval and upload. */
+export function snapshotCloudCredentials(value: unknown): CloudCredentials {
+  try {
+    return cloudTokens.parse(value);
+  } catch {
+    // Neither parsing errors nor property getters should expose credentials.
+    throw new AuthenticationRequiredError(
+      "Cloud publication requires an access token and account ID.",
+    );
+  }
+}
+
 /** @internal Shared sign-in for local Cloud publishers. */
 export async function readCloudCredentials(
   environment: NodeJS.ProcessEnv,
@@ -285,6 +306,7 @@ export async function readCloudCredentials(
         ) {
           throw new AuthenticationRequiredError(CHATGPT_LOGIN_REQUIRED);
         }
+        await refreshSharedLogin(dedicatedHome);
         if (await codexSecurityHasStoredFileCredentials(dedicatedHome)) {
           if (await credentialHomeUsesFileStorage(dedicatedHome))
             return readCloudLoginFile(dedicatedHome);

@@ -1,16 +1,21 @@
-import type {
-  CyberAccessProgram,
-  ThreadOptions,
-} from "../../sdk/typescript/node_modules/@openai/codex-sdk/dist/index.js";
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import {
+  z,
+  type CyberAccessProgram,
+  type ThreadEvent,
+  type ThreadOptions,
+  type TurnCompletedEvent,
+  type TurnOptions,
+} from "../../sdk/typescript/scripts/eval-sdk.mjs";
 import { createFixture, writeFixture } from "./fixtures.mts";
 import { gradeResult } from "./grade.mts";
 import {
   DEEP_SCAN_WORKER_PERMISSION_PROFILE_ID,
   bundledCodexSdkEnvironment,
   deepScanPermissionProfileFallbackError,
+  environmentEntry,
   executablePathForSpawn,
   inlineToml,
   preflightDeepScanWorkerPermissionProfile,
@@ -23,45 +28,30 @@ export interface EvalSettings {
   configOverrides: string[];
   apiKey?: string;
 }
-interface EvalEvent {
-  type: string;
-  message?: string;
-  item?: { type: string; text?: string; message?: string };
-  usage?: unknown;
-  error?: { message: string };
-}
-export interface EvalCodex {
+export interface StreamedEvalClient<K extends keyof TurnOptions = never> {
   startThread(settings: ThreadOptions): {
-    runStreamed(
+    runStreamed: (
       prompt: string,
-      options: {
-        outputSchema: unknown;
-        signal: AbortSignal;
-        cyberAccessProgram?: CyberAccessProgram;
-      },
-    ): Promise<{ events: AsyncIterable<EvalEvent> }>;
+      options: TurnOptions & Required<Pick<TurnOptions, "signal" | K>>,
+    ) => Promise<{ events: AsyncIterable<ThreadEvent> }>;
   };
 }
+export type EvalCodex = StreamedEvalClient<"outputSchema">;
 
 const pluginRoot = join(import.meta.dirname, "../../plugins/codex-security/");
-const text = { type: "string" };
-const array = (items: unknown) => ({ type: "array", items });
-const object = (properties: Record<string, unknown>) => ({
-  type: "object",
-  properties,
-  required: Object.keys(properties),
-  additionalProperties: false,
-});
+const text = z.string();
+const array = z.array;
+const object = z.strictObject;
 const summary = object({ summary: text });
 const location = object({
   path: text,
-  startLine: { type: "integer" },
-  endLine: { type: ["integer", "null"] },
+  startLine: z.int(),
+  endLine: z.int().nullable(),
   role: text,
 });
 
 // A compact projection of the production semantic draft, with no case labels.
-export const outputSchema = object({
+export const semanticDraft = object({
   threatModel: object({
     summary: text,
     assets: array(text),
@@ -77,23 +67,23 @@ export const outputSchema = object({
       summary: text,
       taxonomy: object({ category: text, cwe: array(text) }),
       severity: object({
-        level: { enum: ["critical", "high", "medium", "low"] },
+        level: z.enum(["critical", "high", "medium", "low"]),
         rationale: text,
       }),
       confidence: object({
-        level: { enum: ["high", "medium", "low"] },
+        level: z.enum(["high", "medium", "low"]),
         rationale: text,
       }),
       locations: array(location),
       rootCause: summary,
-      validation: summary,
+      validation: object({ summary: text, limitations: array(text) }),
       attackPath: object({ dataflow: summary, reachability: summary }),
       codeEvidence: array(
         object({
           id: text,
           label: text,
           path: text,
-          startLine: { type: "integer" },
+          startLine: z.int(),
           code: text,
           explanation: text,
         }),
@@ -105,15 +95,13 @@ export const outputSchema = object({
     surfaces: array(
       object({
         label: text,
-        disposition: {
-          enum: [
-            "reported",
-            "no_issue_found",
-            "rejected",
-            "not_applicable",
-            "needs_follow_up",
-          ],
-        },
+        disposition: z.enum([
+          "reported",
+          "no_issue_found",
+          "rejected",
+          "not_applicable",
+          "needs_follow_up",
+        ]),
         notes: text,
       }),
     ),
@@ -123,13 +111,19 @@ export const outputSchema = object({
   }),
 });
 
+export const outputSchema = z.toJSONSchema(semanticDraft);
+delete outputSchema.$schema;
+
 export async function prepareEval(
   root: string,
-  { corePromptPath = join(pluginRoot, "references/core-scan.md") } = {},
+  {
+    corePromptPath = join(pluginRoot, "references/core-scan.md"),
+    externalTokenScanner = false,
+  } = {},
 ) {
   const repo = join(root, "repository");
   const runtime = join(root, "runtime");
-  const fixture = createFixture();
+  const fixture = createFixture(externalTokenScanner);
   await writeFixture(repo, fixture);
   const policyFiles = (
     await readdir(repo, { recursive: true, withFileTypes: true })
@@ -147,6 +141,7 @@ export async function prepareEval(
   const siblings = new Set(await readdir(referenceDir));
   const auditBriefs = [
     "baseline-auditor.md",
+    "chain-findings.md",
     "focused-investigator.md",
     "validate-scan-findings.md",
   ].filter((name) => core.includes(name));
@@ -163,7 +158,7 @@ export async function prepareEval(
         : join(pluginRoot, "references");
     const contents = await readFile(join(directory, name));
     await writeFile(join(runtime, "references", name), contents);
-    referenceSha256[name] = createHash("sha256").update(contents).digest("hex");
+    referenceSha256[name] = hash("sha256", contents);
   }
   for (const name of ["schemas", "examples/completed-scan"]) {
     await cp(join(pluginRoot, name), join(runtime, name), { recursive: true });
@@ -185,7 +180,10 @@ export async function prepareEval(
     runtime,
     fixture,
     prompt,
-    promptSha256: createHash("sha256").update(core).digest("hex"),
+    reportingPolicy: externalTokenScanner
+      ? "external-token-scanner"
+      : "default",
+    promptSha256: hash("sha256", core),
     referenceSha256,
   };
 }
@@ -268,6 +266,19 @@ export function codexSettings(
   };
 }
 
+export function skillEvalSettings(
+  home: string,
+  codexPath: string,
+  environment = process.env,
+) {
+  // Keep the caller's ~/.agents/skills out of discovery as well as their Codex config.
+  return codexSettings(home, codexPath, {
+    ...environment,
+    HOME: home,
+    ...(process.platform === "win32" ? { USERPROFILE: home } : {}),
+  });
+}
+
 function permissionProfile(home: string, codexPath: string) {
   return {
     filesystem: {
@@ -283,7 +294,7 @@ function permissionProfile(home: string, codexPath: string) {
 export async function preflightEval(
   prepared: Pick<PreparedEval, "repo">,
   settings: EvalSettings,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ) {
   const openAiApiKey = environmentEntry(settings.env, "OPENAI_API_KEY")?.trim();
   const codexApiKey = environmentEntry(settings.env, "CODEX_API_KEY")?.trim();
@@ -306,13 +317,15 @@ export async function preflightEval(
   };
 }
 
-function environmentEntry(environment: NodeJS.ProcessEnv, requested: string) {
-  const exact = environment[requested];
-  if (exact !== undefined || process.platform !== "win32") return exact;
-  // Plain snapshots need the same case-insensitive lookup as Windows process.env.
-  return Object.entries(environment).find(
-    ([name]) => name.toUpperCase() === requested,
-  )?.[1];
+export function abortOnProfileFallback(
+  event: ThreadEvent,
+  controller: AbortController,
+) {
+  const item = event.type === "item.completed" ? event.item : event;
+  if (item.type !== "error") return;
+  const error = deepScanPermissionProfileFallbackError(item.message);
+  if (error) controller.abort(error);
+  return error;
 }
 
 export async function runStructuredTurn(
@@ -341,35 +354,23 @@ export async function runStructuredTurn(
     ...(cyberAccessProgram && { cyberAccessProgram }),
   });
   let finalResponse = "";
-  let usage;
-  let completed = false;
+  let completed: TurnCompletedEvent | undefined;
   let failure;
   let streamError;
   try {
     for await (const event of events) {
-      const warning =
-        event.type === "error"
-          ? event.message
-          : event.type === "item.completed" && event.item!.type === "error"
-            ? event.item!.message
-            : undefined;
-      const fallback = deepScanPermissionProfileFallbackError(warning);
-      if (fallback && !failure) {
-        failure = fallback;
-        controller.abort(fallback);
-      }
+      failure ??= abortOnProfileFallback(event, controller);
       // Drain the aborted SDK stream so its child exits before state cleanup.
       if (failure) continue;
       if (
         event.type === "item.completed" &&
-        event.item!.type === "agent_message"
+        event.item.type === "agent_message"
       ) {
-        finalResponse = event.item!.text!;
+        finalResponse = event.item.text;
       } else if (event.type === "turn.completed") {
-        completed = true;
-        usage = event.usage;
+        completed = event;
       } else if (event.type === "turn.failed") {
-        failure = new Error(event.error!.message);
+        failure = new Error(event.error.message);
       } else if (event.type === "error") {
         // Transport retries also emit errors. Retain the diagnostic if the turn never completes.
         streamError = new Error(event.message);
@@ -383,7 +384,16 @@ export async function runStructuredTurn(
   if (!completed)
     throw streamError ?? new Error("Eval stream ended before turn.completed");
   if (!finalResponse) throw new Error("Eval turn completed without an answer");
-  return { finalResponse, usage };
+  return { finalResponse, usage: completed.usage };
+}
+
+export function gradeAnswer(answer: unknown, fixture: PreparedEval["fixture"]) {
+  const checked = semanticDraft.safeParse(answer);
+  if (checked.success) return gradeResult(checked.data, fixture);
+  return {
+    ...gradeResult(undefined, fixture),
+    errors: [checked.error.message],
+  };
 }
 
 export async function runPreparedEval(
@@ -398,15 +408,16 @@ export async function runPreparedEval(
     outputSchema,
     { model, signal },
   );
-  const semanticResult = JSON.parse(finalResponse);
+  const semanticResult: unknown = JSON.parse(finalResponse);
   const report = {
+    reportingPolicy: prepared.reportingPolicy,
     requestedModel: model ?? null,
     modelSelection: model
       ? "explicit"
       : "Codex default; SDK does not expose resolved model",
     promptSha256: prepared.promptSha256,
     referenceSha256: prepared.referenceSha256,
-    ...gradeResult(semanticResult, prepared.fixture),
+    ...gradeAnswer(semanticResult, prepared.fixture),
     usage,
   };
   return { report, semanticResult };

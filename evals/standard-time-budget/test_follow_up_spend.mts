@@ -21,23 +21,37 @@ const plan = planFollowUps({
 });
 
 const attempts = (["targeted", "random"] as const).flatMap((arm) =>
-  plan[arm].map((id) => ({ arm, id, attemptId: arm + id, cost: 5 })),
+  plan[arm].map((id) => ({ arm, id, attemptId: arm + "-" + id, cost: 5 })),
 );
 
-test("a failed attempt before a retry can put only one arm over budget", () => {
-  const failed = { ...attempts[1], attemptId: "failed", cost: 2 };
-  const result = compareFollowUpSpend(plan, [failed, ...attempts]);
-  assert.equal(result.equalSpend, false);
-  assert.deepEqual(result.targeted, {
-    attempts: 3,
-    knownCost: 12,
-    missingCosts: 0,
-    missingUnits: [],
-    totalCost: 12,
-    overBudget: true,
-  });
-  assert.equal(result.random.totalCost, 10);
-  assert.equal(result.random.overBudget, false);
+test("match bills by attempt ID, including failed attempts before a retry", () => {
+  const failed = { ...attempts[1], attemptId: "failed" };
+  const bills = [
+    { attemptId: "random-review", cost: 6 },
+    { attemptId: "random-audit", cost: 3 },
+    { attemptId: "targeted-review", cost: 8 },
+    { attemptId: "targeted-audit", cost: 2 },
+  ];
+  for (const [cost, total, overBudget] of [
+    [null, null, null],
+    [0, 10, false],
+    [2, 12, true],
+  ] as const) {
+    const charges =
+      cost === null ? bills : [...bills, { attemptId: "failed", cost }];
+    const result = compareFollowUpCharges(plan, [failed, ...attempts], charges);
+    assert.deepEqual(result.targeted, {
+      attempts: 3,
+      knownCost: total ?? 10,
+      missingCosts: cost === null ? 1 : 0,
+      missingUnits: [],
+      totalCost: total,
+      overBudget,
+    });
+    assert.equal(result.random.totalCost, 9);
+    assert.equal(result.random.overBudget, false);
+    assert.equal(result.equalSpend, cost === null ? null : false);
+  }
 });
 
 test("charge independent audits in both arms and count measured zero", () => {
@@ -118,30 +132,6 @@ test("known charges can prove an overrun despite an unpriced attempt", () => {
   assert.equal(result.targeted.overBudget, true);
   assert.equal(result.targeted.totalCost, null);
   assert.equal(result.equalSpend, null);
-});
-
-test("a priced retry cannot hide a missing bill for the first attempt", () => {
-  const failed = {
-    arm: "targeted" as const,
-    id: "review",
-    attemptId: "failed",
-  };
-  const executions = [failed, ...attempts];
-  const priced = attempts.map((attempt, index) => ({
-    ...attempt,
-    cost: index + 1,
-  }));
-  const bills = priced
-    .map(({ attemptId, cost }) => ({ attemptId, cost }))
-    .reverse();
-  for (const cost of [null, 0, 2]) {
-    const charges =
-      cost === null ? bills : [...bills, { attemptId: failed.attemptId, cost }];
-    assert.deepEqual(
-      compareFollowUpCharges(plan, executions, charges),
-      compareFollowUpSpend(plan, [{ ...failed, cost }, ...priced]),
-    );
-  }
 });
 
 test("reject duplicate bills, unmatched bills and duplicate executions", () => {

@@ -1,0 +1,7 @@
+{
+  "synthetic": true,
+  "authorized_scope": "Only the /records/ proxy location in the supplied complete configuration",
+  "configuration_kind": "candidate source; no deployed configuration dump supplied",
+  "external_includes": [],
+  "deployment_confirmed": false
+}

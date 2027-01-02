@@ -1,9 +1,9 @@
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { buildNodeModule } from "./support/test-subprocess.js";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import {
@@ -14,9 +14,11 @@ import { csvReport, csvRow } from "./support/wiz-csv-fixture.js";
 import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import type { ExternalFindingEvidence } from "../src/external-import-models.js";
-import { readVendorFindings, normalizeWizJson } from "../src/wiz-findings.js";
+import { readExternalFindings } from "../src/external-findings-read.js";
+import { readWizSelection, normalizeWizJson } from "../src/wiz-findings.js";
 import { capture } from "./cli-fixtures.js";
-import { createCliTest, failingOutput } from "./support/cli-run.js";
+import { expectCliExit } from "./support/cli-expect.js";
+import { failingOutput } from "./support/cli-run.js";
 import roundtripFixtures from "./fixtures/wiz-details-roundtrip.json" with { type: "json" };
 
 const wizPackage = {
@@ -134,10 +136,45 @@ async function read(contents: string | Buffer) {
   await using dir = await scopedTemporaryDirectory("wiz-findings-");
   const file = join(dir.path, "selected.json");
   await writeFile(file, contents);
-  return await readVendorFindings(file);
+  return (await readWizSelection(file, "cloud")).findings;
 }
 
 const parse = (payload: unknown) => normalizeWizJson(payload, "cloud");
+
+test.each(["local", "cloud"] as const)(
+  "Wiz excludes impossible update days before applying offsets (%s)",
+  (target) => {
+    const invalid = "2026-02-29T23:30:00-02:00";
+    const leap = "2024-02-29T23:30:00.999-02:00";
+    const result = normalizeWizJson(
+      [
+        { ...wizPackage, updatedAt: invalid },
+        { ...wizPackage, id: "leap", updatedAt: leap },
+        { ...wizPackage, id: "undated" },
+      ],
+      target,
+    );
+    expect(result.excluded).toMatchObject([
+      {
+        position: 1,
+        source_finding_id: "package",
+        reason: expect.stringContaining("updatedAt"),
+      },
+    ]);
+    expect(
+      result.findings.map(({ evidence }) => evidence.source_updated_at),
+    ).toEqual([Date.UTC(2024, 2, 1, 1, 30) / 1000, null]);
+    for (const [root, field, record] of [
+      ["secretInstances", "lastUpdatedAt", secret],
+      ["iacFindings", "updatedAt", iac],
+    ] as const) {
+      const source = envelope(root, [{ ...record, [field]: invalid }]);
+      expect(normalizeWizJson(source, target).excluded).toMatchObject([
+        { reason: expect.stringContaining(field) },
+      ]);
+    }
+  },
+);
 
 test("SAST maps source range, CWE, scanner verdict, and repository inventory", () => {
   const parsed = parse(envelope("sastFindings", [sast]));
@@ -432,19 +469,18 @@ test("the CLI publishes all three Wiz families with separate IDs for one vendor 
   };
   const f = await cloudFixture({ data });
   const ids = ["sast:occurrence-1", "secret:occurrence-1", "iac:occurrence-1"];
-  const preview = createCliTest(main);
-  expect(await preview.runCli([...f.command, "--dry-run"], f.cliDeps)).toBe(0);
+  const preview = await expectCliExit(
+    0,
+    [...f.command, "--dry-run"],
+    f.cliDeps,
+  );
   expect(
-    JSON.parse(preview.stdout.text()).findings.map(
+    JSON.parse(preview.stdout).findings.map(
       (row: { source_finding_id: string }) => row.source_finding_id,
     ),
   ).toEqual(ids);
   expect(f.posts).toBeEmpty();
-  const upload = createCliTest(main);
-  expect(
-    await upload.runCli([...f.command, "--yes"], f.cliDeps),
-    upload.stderr.text(),
-  ).toBe(0);
+  await expectCliExit(0, [...f.command, "--yes"], f.cliDeps);
   const request = JSON.parse(f.posts[0]!);
   expect(request.items).toMatchObject([
     { source_finding_id: ids[0], evidence: { source_data: sast } },
@@ -548,18 +584,42 @@ test("gzipped CSV with a BOM preserves the package and opaque cells", async () =
   expect(Object.hasOwn(stored as object, "__proto__")).toBe(true);
 });
 
-test("CSV uses vendor then CVSS severity only when the higher-priority column is empty", async () => {
-  const rows = [
+test("CSV requires a severity and uses the first nonempty severity column", async () => {
+  const changes: Record<string, string>[] = [
     { Severity: "", VendorSeverity: "MEDIUM" },
     { Severity: "", VendorSeverity: "" },
     { Severity: "", VendorSeverity: "NONE" },
-  ].map((fields, i) => ({ ...csvRow, ...fields, ID: String(i) }));
-  const { findings } = await read(csvReport(rows));
+    { Severity: "", VendorSeverity: "", CVSSSeverity: "" },
+  ];
+  const rows = changes.map((fields, i) => ({
+    ...csvRow,
+    ...fields,
+    ID: String(i),
+  }));
+  const { findings, excluded } = await read(csvReport(rows));
+  expect(excluded).toMatchObject([{ position: 4 }]);
   expect(findings.map(({ evidence }) => evidence.severity)).toEqual([
     "medium",
     "critical",
     "unknown",
   ]);
+});
+
+test("Wiz checks only the selected primary URL for each JSON finding", () => {
+  const bad = "https://bad host/1";
+  const packages = parse([{ ...wizPackage, portalUrl: bad }]);
+  expect(packages.excluded).toMatchObject([{ position: 1 }]);
+  const result = parse(
+    envelope("iacFindings", [
+      { ...iac, portalUrl: bad },
+      { ...iac, id: "invalid", wizUrl: bad, portalUrl: iac.wizUrl },
+      { ...iac, id: "fallback", wizUrl: "", portalUrl: bad },
+    ]),
+  );
+  expect(result).toMatchObject({
+    findings: [{ evidence: { url: iac.wizUrl } }],
+    excluded: [{ position: 2 }, { position: 3 }],
+  });
 });
 
 test("an unrated Wiz vendor score takes precedence over severity in JSON", () => {
@@ -596,6 +656,118 @@ test("CSV reports malformed row positions and retains an independent occurrence"
   expect(excluded.map((row) => row.position)).toEqual([1, 2, 4, 5, 6, 7, 8, 9]);
 });
 
+test("Wiz rejects ambiguous GitHub repository claims before URL normalization", async () => {
+  const urls = [
+    "not-a-url",
+    "https://@github.com/example/project/tree/main",
+    "https://github.com\\example/project/tree/main",
+    "https://github.com/ex\tample/project/tree/main",
+    "https://github.com/example/%2e%2e/tree/main",
+    "https://github.com/example/project%2Fother/tree/main",
+    repositoryUrl + "/../other/tree/main",
+    repositoryUrl + "/%2e%2e/other/tree/main",
+    repositoryUrl + "/tree/../tree/main",
+    repositoryUrl + "/tree/feature%2F..%2Fother",
+    repositoryUrl + "/tree/main//src",
+    repositoryUrl + "/tree/%5C",
+    repositoryUrl + "/tree/%zz",
+  ];
+  const csv = await read(
+    csvReport(
+      urls.map((CloudProviderURL, i) => ({
+        ...csvRow,
+        ID: String(i),
+        CloudProviderURL,
+      })),
+    ),
+  );
+  const json = parse(
+    urls.map((cloudProviderURL, i) => ({
+      ...wizPackage,
+      id: String(i),
+      vulnerableAsset: {
+        id: "branch",
+        nativeType: "github#repositoryBranch",
+        cloudProviderURL,
+      },
+    })),
+  );
+  for (const batch of [csv, json]) {
+    expect(batch.findings).toBeEmpty();
+    expect(batch.excluded.map((row) => row.position)).toEqual(
+      urls.map((_, i) => i + 1),
+    );
+    for (const row of batch.excluded)
+      expect(row.reason).toContain("GitHub repository");
+  }
+});
+
+test("Wiz preserves native repository claims and rejects conflicting sources", async () => {
+  const branch = (id: string, cloudProviderURL: string) => ({
+    ...wizPackage,
+    id,
+    vulnerableAsset: { id, type: "REPOSITORY_BRANCH", cloudProviderURL },
+  });
+  const group = "https://git.example.test/org/group/repo";
+  const rows = [
+    branch("github", repositoryUrl + "/tree/feature/parser"),
+    branch("group", group),
+    branch("port", "https://github.com:99999/example/project/tree/main"),
+    {
+      ...branch("conflict", repositoryUrl + "/tree/main"),
+      format: "wiz-code-vulnerability-csv",
+      row: {
+        ...csvRow,
+        CloudProviderURL: "https://github.com/example/other/tree/main",
+      },
+    },
+  ];
+  await using dir = await scopedTemporaryDirectory("wiz-branches-");
+  const file = join(dir.path, "report.json");
+  await writeFile(file, JSON.stringify(rows));
+  const { findings, sourceRepositories } = await readExternalFindings(file, {
+    provider: "wiz",
+  });
+  expect(sourceRepositories).toEqual([
+    { url: repositoryUrl, platform: "github" },
+    { url: group },
+  ]);
+  expect(findings.excluded.map((row) => row.source_finding_id)).toEqual([
+    "port",
+    "conflict",
+  ]);
+});
+
+test.each(["local", "cloud"] as const)(
+  "Wiz keeps encoded refs and excludes only malformed replay rows (%s)",
+  async (target) => {
+    await using dir = await scopedTemporaryDirectory("wiz-replay-");
+    const file = join(dir.path, "report");
+    const url = "HTTPS://Git.Example.test:443/Org/Repo";
+    const row = {
+      ...csvRow,
+      CloudProviderURL: url + "/tree/release%2Fv1.2/?ref=1#top",
+    };
+    const invalid = { ...row, CloudProviderURL: url + "/TREE/main" };
+    const select = () =>
+      readExternalFindings(file, { provider: "wiz" }, target);
+    await writeFile(file, csvReport([invalid, row]));
+    const csv = await select();
+    expect(csv.sourceRepositories).toEqual([{ url, platform: "github" }]);
+    expect(csv.findings.excluded).toMatchObject([{ position: 1 }]);
+    const [valid] = csv.findings.findings;
+    expect(valid?.evidence.source_data).toMatchObject({ row });
+
+    const bad = structuredClone(valid!);
+    bad.evidence.source_data!["row"] = invalid;
+    await writeFile(
+      file,
+      [bad, valid].map((item) => JSON.stringify(item)).join("\n"),
+    );
+    expect(await select()).toEqual(csv);
+  },
+);
+
 test("Wiz CSV accepts an empty report and rejects duplicate occurrence IDs", async () => {
   expect(await read(csvReport([]))).toEqual({
     read: 0,
@@ -625,7 +797,11 @@ test("CSV and its normalized rows bind to the same explicit Cloud port", async (
   const f = await cloudFixture({}, url.replace(":443", ""));
   const row = { ...csvRow, CloudProviderURL: url + "/tree/main" };
   await writeFile(f.file, csvReport([row]));
-  const normalized = await readVendorFindings(f.file);
+  const { findings: normalized, sourceRepositories } = await readWizSelection(
+    f.file,
+    "cloud",
+  );
+  expect(sourceRepositories).toEqual([{ url, platform: "github" }]);
   await expect(f.prepareFile()).rejects.toThrow("does not match");
   await expect(f.prepareNormalized(normalized)).rejects.toThrow(
     "does not match",
@@ -648,21 +824,14 @@ test("Node resumes the same CSV request across locales and reordered Unicode col
     "e\u0301": "combining",
   };
   const rows = [row, { ...row, ID: "csv-occurrence-2" }];
-  const bundle = await mkdtemp(
-    join(import.meta.dir, "..", ".wiz-publication-"),
-  );
-  try {
-    const modulePath = await buildNodeModule(
-      join(import.meta.dir, "../src/external-findings-publish.ts"),
-      bundle,
-    );
-    const publish = async (locale: string) => {
-      const { stdout } = await promisify(execFile)(
-        Bun.which("node")!,
-        [
-          "--input-type=module",
-          "-e",
-          `
+  const modulePath = await buildNodeModule("src/external-findings-publish.ts");
+  const publish = async (locale: string) => {
+    const { stdout } = await promisify(execFile)(
+      Bun.which("node")!,
+      [
+        "--input-type=module",
+        "-e",
+        `
           const [module, file] = process.argv.slice(1);
           // Windows ICU reads the user locale independently of LC_ALL.
           if (process.platform === "win32") {
@@ -681,39 +850,36 @@ test("Node resumes the same CSV request across locales and reordered Unicode col
             order: Math.sign("z".localeCompare("ä")), resumed: prepared.preview.resumed, ...result,
           }));
         `,
-          pathToFileURL(modulePath).href,
-          f.file,
-        ],
-        {
-          env: {
-            ...f.environment,
-            LANG: locale,
-            LC_ALL: locale,
-            CODEX_SECURITY_CLOUD_BASE_URL: `http://127.0.0.1:${f.port}`,
-          },
+        pathToFileURL(modulePath).href,
+        f.file,
+      ],
+      {
+        env: {
+          ...f.environment,
+          LANG: locale,
+          LC_ALL: locale,
+          CODEX_SECURITY_CLOUD_BASE_URL: `http://127.0.0.1:${f.port}`,
         },
-      );
-      return JSON.parse(stdout);
-    };
-    await writeFile(f.file, csvReport(rows));
-    f.state.loseResponse = true;
-    const first = await publish("en-US");
-    const savedSubmission = await f.pendingPath();
-    expect(first).toMatchObject({ order: 1, resumed: false, savedSubmission });
-    expect(f.posts).toHaveLength(1);
-    await writeFile(f.file, csvReport(rows, Object.keys(row).reverse()));
-    const retry = await publish("sv-SE");
-    expect(retry).toMatchObject({
-      order: -1,
-      resumed: true,
-      status: "complete",
-      verified: 2,
-    });
-    expect(f.posts).toEqual([f.posts[0]!, f.posts[0]!]);
-    expect(await Bun.file(savedSubmission).exists()).toBe(false);
-  } finally {
-    await rm(bundle, { recursive: true, force: true });
-  }
+      },
+    );
+    return JSON.parse(stdout);
+  };
+  await writeFile(f.file, csvReport(rows));
+  f.state.loseResponse = true;
+  const first = await publish("en-US");
+  const savedSubmission = await f.pendingPath();
+  expect(first).toMatchObject({ order: 1, resumed: false, savedSubmission });
+  expect(f.posts).toHaveLength(1);
+  await writeFile(f.file, csvReport(rows, Object.keys(row).reverse()));
+  const retry = await publish("sv-SE");
+  expect(retry).toMatchObject({
+    order: -1,
+    resumed: true,
+    status: "complete",
+    verified: 2,
+  });
+  expect(f.posts).toEqual([f.posts[0]!, f.posts[0]!]);
+  expect(await Bun.file(savedSubmission).exists()).toBe(false);
   expect([...f.reports.keys()]).toEqual([
     "csv-occurrence-1",
     "csv-occurrence-2",
@@ -721,18 +887,6 @@ test("Node resumes the same CSV request across locales and reordered Unicode col
   expect(
     f.reports.get("csv-occurrence-1")!.evidence.source_data!["row"],
   ).toEqual(row);
-});
-
-test("saved typed requests resume by repository ID after a repository rename", async () => {
-  const f = await cloudFixture(envelope("sastFindings", [sast]));
-  const original = await interrupt(f);
-  f.state.repositoryUrl = "https://github.com/example/renamed";
-  expect((await resume(f, original)).destination.url).toBe(
-    f.state.repositoryUrl,
-  );
-  expect(
-    f.reports.get("sast:occurrence-1")!.evidence.details!.repository!.url,
-  ).toBe(repositoryUrl);
 });
 
 // Expected details were serialized by the canonical Cloud validation model.
@@ -801,7 +955,7 @@ test("a raw or normalized Wiz selection must bind the same GitHub repository bef
     url.replace("team/project", "team/other"),
   ])
     await expect(prepare(source)).rejects.toThrow("does not match");
-  const foreign = await readVendorFindings(f.file);
+  const { findings: foreign } = await readWizSelection(f.file, "cloud");
   await expect(f.prepareNormalized(foreign)).rejects.toThrow("does not match");
   expect(f.state.sourceLookups).toBeEmpty();
   expect(f.posts).toBeEmpty();
@@ -829,56 +983,46 @@ test.each(["named collection", "normalized JSONL"])(
           source_data,
         },
       });
-    const bundle = await mkdtemp(join(import.meta.dir, "..", ".wiz-parser-"));
-    try {
-      const input = join(bundle, "export.json");
-      await writeFile(
-        input,
-        normalized
-          ? records.map(encode).join("\n")
-          : JSON.stringify(envelope("vulnerabilityFindings", records, false)),
-      );
-      const modulePath = await buildNodeModule(
-        join(import.meta.dir, "../src/wiz-findings.ts"),
-        bundle,
-      );
-      // Large collections hit Node's argument limit if spread into a call.
-      // Probing large JSONL as CSV can exhaust the heap before normalization.
-      execFileSync(Bun.which("node")!, [
-        ...(normalized ? ["--max-old-space-size=256"] : []),
-        "--input-type=module",
-        "-e",
-        `
+    const modulePath = await buildNodeModule("src/wiz-findings.ts");
+    const input = join(dirname(modulePath), "export.json");
+    await writeFile(
+      input,
+      normalized
+        ? records.map(encode).join("\n")
+        : JSON.stringify(envelope("vulnerabilityFindings", records, false)),
+    );
+    // Large collections hit Node's argument limit if spread into a call.
+    // Probing large JSONL as CSV can exhaust the heap before normalization.
+    execFileSync(Bun.which("node")!, [
+      ...(normalized ? ["--max-old-space-size=256"] : []),
+      "--input-type=module",
+      "-e",
+      `
           import assert from "node:assert/strict";
-          const { readVendorFindings } = await import(process.argv[1]);
-          const { findings, excluded } = await readVendorFindings(process.argv[2]);
+          const { readWizSelection } = await import(process.argv[1]);
+          const { findings, excluded } = (await readWizSelection(process.argv[2], "cloud")).findings;
           assert.equal(findings.length, 150000);
           assert.equal(excluded.length, 0);
           assert.equal(findings[0].source_finding_id, "vendor-0");
           assert.equal(findings.at(-1).source_finding_id, "vendor-149999");
           `,
-        pathToFileURL(modulePath).href,
-        input,
-      ]);
-    } finally {
-      await rm(bundle, { recursive: true, force: true });
-    }
+      pathToFileURL(modulePath).href,
+      input,
+    ]);
   },
 );
 
 test("failed CLI preparations keep diagnostics with output filters and full output", async () => {
   const f = await cloudFixture();
   await rm(f.file);
-  const fail = async (...flags: string[]) => {
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
+  const fail = async (...flags: string[]) =>
+    (
+      await expectCliExit(
+        2,
         [...f.command.slice(0, -2), ...flags, "--yes"],
         f.cliDeps,
-      ),
-    ).toBe(2);
-    return cli.stdout.text() || cli.stderr.text();
-  };
+      )
+    ).stdout;
   expect(
     JSON.parse(await fail("--format", "json", "--filter-output", "counts")),
   ).toMatchObject({
@@ -901,15 +1045,12 @@ test("failed CLI preparations keep diagnostics with output filters and full outp
   expect(f.state.catalogReads).toBe(0);
 });
 
-test("interrupted full output preserves acknowledged receipts and resumes", async () => {
+test("interrupted full output preserves acknowledged receipts and resumes after a repository rename", async () => {
   const f = await cloudFixture(envelope("sastFindings", [sast]));
   f.state.brokenReadback = true;
   const command = [...f.command, "--full-output", "--yes"];
-  const run = async (exit: number) => {
-    const cli = createCliTest(main);
-    expect(await cli.runCli(command, f.cliDeps)).toBe(exit);
-    return JSON.parse(cli.stdout.text());
-  };
+  const run = async (exit: number) =>
+    JSON.parse((await expectCliExit(exit, command, f.cliDeps)).stdout);
   const first = await run(2);
   expect(first).toMatchObject({
     ok: false,
@@ -922,12 +1063,21 @@ test("interrupted full output preserves acknowledged receipts and resumes", asyn
     },
   });
   expect(first.data.receipts).toHaveLength(1);
+  expect(first.data.error).toContain("Readback unavailable");
+  f.state.repositoryUrl = "https://github.com/example/renamed";
+  const { preview } = await f.prepareFile();
+  expect(preview.resumed).toBe(true);
+  expect(preview.destination.url).toBe(f.state.repositoryUrl);
+  expect(preview.requests).toEqual([JSON.parse(f.posts[0]!)]);
   f.state.brokenReadback = false;
   expect(await run(0)).toMatchObject({
     ok: true,
     data: { status: "complete", verified: 1 },
   });
   expect(f.posts).toHaveLength(1);
+  expect(
+    f.reports.get("sast:occurrence-1")!.evidence.details!.repository!.url,
+  ).toBe(repositoryUrl);
 });
 
 // Synthetic nodes follow Wiz's documented VersionControlResources platform field.
@@ -978,6 +1128,15 @@ test("a GitHub inventory hint accepts an equivalent supplied URL and preserves i
     details: { repository: { url } },
     source_data: record,
   });
+});
+
+test("Wiz GitHub inventory only folds ASCII letters in repository paths", () => {
+  const urls = [
+    "https://github.example.test/org/kit",
+    "https://github.example.test/org/Kit",
+  ];
+  const nodes = urls.map((url) => inventoryNode("GITHUB", url));
+  expect(() => parse(sastInventory(sast, nodes))).toThrow("conflicting URLs");
 });
 
 test.each([undefined, "GITLAB", "github"])(
@@ -1046,7 +1205,7 @@ test("a changed source branch or projected inventory name requires fresh approva
       original.requests[0]!.request_id,
     );
   };
-  const normalized = await readVendorFindings(f.file);
+  const { findings: normalized } = await readWizSelection(f.file, "cloud");
   expect((await f.prepareNormalized(normalized)).preview.resumed).toBe(true);
   normalized.findings[0]!.evidence.branch = "changed";
   const typed = await f.prepareNormalized(normalized);

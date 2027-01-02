@@ -1,11 +1,11 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  isConfigTable,
   resolveCodexProfile,
   selectedScanProfile,
   type JsonObject,
 } from "./config.js";
-import { isRecord } from "./record.js";
 import { canonicalConfigPath } from "./runtime.js";
 import { isWithin } from "./trusted-executable.js";
 
@@ -35,19 +35,28 @@ export async function scanSkillConfig(
   if (paths.size === 0) return config;
   const configured = resolveCodexProfile(config)["skills"];
   // Leave malformed user settings intact so native configuration reports them.
-  if (configured !== undefined && !isRecord(configured)) return config;
+  if (configured !== undefined && !isConfigTable(configured)) return config;
   const entries = configured?.["config"];
   if (entries !== undefined && !Array.isArray(entries)) return config;
-  const selection = {
+  // Only replace plain path rules. Keep malformed or extended rules for Codex.
+  const retained = (entries ?? []).filter((rule) => {
+    if (!isConfigTable(rule)) return true;
+    const { path, enabled } = rule;
+    return !(
+      typeof path === "string" &&
+      paths.has(path) &&
+      typeof enabled === "boolean" &&
+      Object.keys(rule).length === 2
+    );
+  });
+  const selection: JsonObject = {
     ...configured,
     config: [
-      ...(entries ?? []).filter(
-        (entry) => !isRecord(entry) || !paths.has(String(entry["path"])),
-      ),
+      ...retained,
       // Codex resolves path aliases and applies the last matching rule.
       ...Array.from(paths, (path) => ({ path, enabled: false })),
     ],
-  } as JsonObject;
+  };
   const updated = structuredClone(config);
   updated["skills"] = selection;
   const profile = selectedScanProfile(updated);

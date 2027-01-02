@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 
 type Candidate = {
   id: string;
@@ -53,9 +53,7 @@ export function planFollowUps({
 
   // Separate draws keep the control independent of targeting and tie breaks.
   function draw(purpose: string, id: string) {
-    return createHash("sha256")
-      .update(JSON.stringify([seed, purpose, id]))
-      .digest("hex");
+    return hash("sha256", JSON.stringify([seed, purpose, id]));
   }
 
   const ids = new Set<string>();

@@ -18,16 +18,16 @@ export function listenForSignals(
   }
   dependencies.addSignalListener("SIGINT", interrupt);
   dependencies.addSignalListener("SIGTERM", terminate);
-  return { onInterrupt: interrupt, remove };
+  return { onInterrupt: interrupt, removeSignals: remove };
 }
 
-export function listenForAbort(
+export function commandSignal(
   dependencies: SignalListeners & { now(): number },
-  controller: AbortController,
   onRepeatedSignal?: (signal: SignalName) => void,
-): () => void {
+) {
+  const controller = new AbortController();
   let firstSignalAt = 0;
-  return listenForSignals(dependencies, (signal, remove) => {
+  const listeners = listenForSignals(dependencies, (signal, remove) => {
     if (onRepeatedSignal !== undefined) {
       if (controller.signal.aborted) {
         // Ignore duplicate initial delivery; a later or different signal exits.
@@ -43,5 +43,6 @@ export function listenForAbort(
       firstSignalAt = dependencies.now();
     }
     controller.abort(signal);
-  }).remove;
+  });
+  return { signal: controller.signal, ...listeners };
 }

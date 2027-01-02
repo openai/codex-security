@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { importSource } from "./import-module.ts";
 
-const { renderDiscoveryPrompt } = await importSource(
+const { deepRoleDigests, renderDiscoveryPrompt } = await importSource(
   "src/deep-scan/templates.ts",
 );
 
@@ -29,6 +31,7 @@ assert.deepEqual(discoveryContext, {
 });
 
 const scoped = {
+  previousFindings: ["src/api/send.ts:12 Unchecked destination $&"],
   includePaths: ["src/api", "background jobs/worker.py"],
   userContext: "preserve literal {{DISCOVERY_CONTEXT_JSON}} and $&",
 };
@@ -48,3 +51,11 @@ function firstJsonBlock(prompt: string) {
   assert.ok(match, "prompt should contain a JSON context block");
   return JSON.parse(match[1]);
 }
+
+const bytes = await readFile(
+  new URL("../../references/deep-scan/discovery.md", import.meta.url),
+);
+assert.equal(
+  deepRoleDigests.discovery,
+  createHash("sha256").update(bytes).digest("hex"),
+);

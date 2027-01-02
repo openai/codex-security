@@ -4,16 +4,16 @@ import childProcess, {
   type SpawnOptions,
 } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { assertFlagPair } from "./assertions.ts";
-import {
-  CodexSdkWorkerExecutor,
-  fakeCodexFixture,
-} from "./deep_scan_executor_fixture.ts";
+import { DEFAULT_DEEP_SCAN_SETTINGS } from "../src/deep-scan-settings.ts";
+import { CodexSdkWorkerExecutor } from "./support/deep-scan-executor-module.ts";
+import { fakeCodexFixture } from "./deep_scan_executor_fixture.ts";
 import { trustedParentSandbox } from "./support/fake-codex-fixture.ts";
-import { restoreEnv } from "./support/fake-codex-source.ts";
+import { replaceEnvironment } from "./support/environment.ts";
 
 export function mockWorkerSpawn(
   executablePath: string,
@@ -23,8 +23,7 @@ export function mockWorkerSpawn(
     options: SpawnOptions,
   ) => void,
 ) {
-  const previousPath = process.env.CODEX_CLI_PATH;
-  process.env.CODEX_CLI_PATH = process.execPath;
+  const restore = replaceEnvironment({ CODEX_CLI_PATH: process.execPath });
   const originalSpawn = childProcess.spawn;
   childProcess.spawn = ((
     command: string,
@@ -44,7 +43,7 @@ export function mockWorkerSpawn(
   }) as typeof childProcess.spawn;
   syncBuiltinESMExports();
   return () => {
-    restoreEnv("CODEX_CLI_PATH", previousPath);
+    restore();
     childProcess.spawn = originalSpawn;
     syncBuiltinESMExports();
   };
@@ -62,6 +61,10 @@ export async function testWorkerCancellation() {
       assertFlagPair(args, "--thread-source", "security_scan");
       worker = child;
       workerSignal = options.signal;
+      // Simulate a writer that has used this attempt's lock before cancellation.
+      const attempt = options.env?.CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH;
+      assert.ok(attempt);
+      writeFileSync(attempt + ".sqlite", "");
       const kill = child.kill;
       child.kill = function (...args: Parameters<ChildProcess["kill"]>) {
         cancelDuringCleanup?.();
@@ -75,6 +78,7 @@ export async function testWorkerCancellation() {
     await mkdir(workingDirectory);
     const executor = new CodexSdkWorkerExecutor({
       parentSandbox: trustedParentSandbox,
+      deepScanConfig: DEFAULT_DEEP_SCAN_SETTINGS,
       artifactContext: {
         pluginRoot: fixture.root,
         repoRoot: fixture.root,
@@ -163,7 +167,9 @@ export async function testWorkerCancellation() {
         assert.equal(workerSignal.aborted, false);
       }
       assert.equal(
-        (await readdir(fixture.root)).some((name) => name.startsWith("scope-")),
+        (await readdir(fixture.root)).some((name) =>
+          /^(scope|limits)-/.test(name),
+        ),
         false,
       );
       assert.notEqual(workerSignal, controller.signal);

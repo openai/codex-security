@@ -1,9 +1,6 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
-import {
-  scanProgressUpdatesFromEvent,
-  workerStatusFromEvent,
-} from "../src/worker-progress.js";
+import * as fc from "fast-check";
+import { scanProgressFromEvent } from "../src/worker-progress.js";
 import { propertyOptions } from "./support/property.js";
 
 function message(marker: string, data: Record<string, unknown>) {
@@ -30,25 +27,23 @@ const workerPhase = fc.constantFrom(
 );
 
 test("preserves ordered counts through maximum safe totals", () => {
-  fc.assert(
+  return fc.assert(
     fc.property(count, count, scanPhase, workerPhase, (a, b, phase, worker) => {
       const completed = Math.min(a, b);
       const total = Math.max(a, b);
       const progress = { phase, filesCompleted: completed, filesTotal: total };
       const dispatch = { phase: worker, planned: total, started: completed };
       expect(
-        scanProgressUpdatesFromEvent(
-          message("CODEX_SECURITY_SCAN_PROGRESS", progress),
-        ),
+        scanProgressFromEvent(message("CODEX_SECURITY_SCAN_PROGRESS", progress))
+          .updates,
       ).toEqual([progress]);
       expect(
-        workerStatusFromEvent(
-          message("CODEX_SECURITY_WORKER_STATUS", dispatch),
-        ),
+        scanProgressFromEvent(message("CODEX_SECURITY_WORKER_STATUS", dispatch))
+          .workerStatus,
       ).toEqual({ kind: "dispatch", ...dispatch });
     }),
     {
-      ...propertyOptions,
+      ...propertyOptions(),
       examples: [
         [0, 0, "preflight", "ranking"],
         [
@@ -76,22 +71,22 @@ test.each([
   "rejects invalid progress and dispatch counts %j of %j",
   (completed, total) => {
     expect(
-      scanProgressUpdatesFromEvent(
+      scanProgressFromEvent(
         message("CODEX_SECURITY_SCAN_PROGRESS", {
           phase: "discovery",
           filesCompleted: completed,
           filesTotal: total,
         }),
-      ),
+      ).updates,
     ).toEqual([]);
     expect(
-      workerStatusFromEvent(
+      scanProgressFromEvent(
         message("CODEX_SECURITY_WORKER_STATUS", {
           phase: "ranking",
           started: completed,
           planned: total,
         }),
-      ),
+      ).workerStatus,
     ).toBeNull();
   },
 );

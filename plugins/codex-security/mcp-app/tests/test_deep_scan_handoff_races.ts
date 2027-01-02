@@ -51,36 +51,35 @@ try {
       let metadataMutations = 0;
       let queuedFailureSeen = false;
       const workers = new Map<string, Record<string, unknown>>();
-      const store = new WorkbenchDeepScanStore(async (args: string[]) => {
-        const value = (flag: string) => args[args.indexOf(flag) + 1];
-        switch (args[0]) {
+      const runWorkbench = async (
+        command: string,
+        fields: Record<string, unknown>,
+      ) => {
+        switch (command) {
           case "claim-deep-scan-coordinator":
             return { deepScan: run, coordinatorDisposition: "claimed" };
           case "update-progress":
             return { deepScan: run };
           case "upsert-deep-scan-worker": {
+            const { workerId, status, promptPath, artifactDir } = fields;
+            assert.ok(typeof workerId === "string");
+            const hasThread = fields.sdkThreadId !== undefined;
             if (
               acceptance
-                ? value("--status") === "succeeded"
-                : args.includes("--sdk-thread-id") ||
-                  (concurrent && metadataMutations > 0)
+                ? status === "succeeded"
+                : hasThread || (concurrent && metadataMutations > 0)
             ) {
-              if (
-                args.includes("--sdk-thread-id") &&
-                value("--status") === "running"
-              )
-                metadataMutations += 1;
-              else if (concurrent && !args.includes("--sdk-thread-id"))
-                queuedFailureSeen = true;
+              if (hasThread && status === "running") metadataMutations += 1;
+              else if (concurrent && !hasThread) queuedFailureSeen = true;
               throw new Error(diagnostic);
             }
-            workers.set(value("--worker-id"), {
-              id: value("--worker-id"),
+            workers.set(workerId, {
+              id: workerId,
               kind: "discovery",
-              status: value("--status"),
+              status,
               mergeState: "none",
-              promptPath: value("--prompt-path"),
-              artifactDir: value("--artifact-dir"),
+              promptPath,
+              artifactDir,
               attempt: 1,
             });
             return { deepScan: { ...run, workers: [...workers.values()] } };
@@ -88,7 +87,7 @@ try {
           case "get-deep-scan":
             reads += 1;
             if (reads === (scenario === "ordinary failure" ? 1 : 2))
-              throw new Error("sqlite3.OperationalError: database is locked");
+              throw new Error("database is locked");
             return {
               deepScan:
                 scenario === "ordinary failure"
@@ -111,15 +110,14 @@ try {
               deepScan: {
                 ...run,
                 status: "failed",
-                error: args
-                  .find((arg) => arg.startsWith("--message="))!
-                  .slice("--message=".length),
+                error: fields.message,
               },
             };
           default:
-            throw new Error(`Unexpected fixture operation: ${args[0]}`);
+            throw new Error(`Unexpected fixture operation: ${command}`);
         }
-      });
+      };
+      const store = new WorkbenchDeepScanStore(runWorkbench);
       await store.claimCoordinator({
         scanId: run.scanId,
         threadId: "fixture-owner",

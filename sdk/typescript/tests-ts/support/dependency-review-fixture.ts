@@ -1,5 +1,5 @@
-import type { Claim } from "../../src/exploitability/analyzers/repository/claims.js";
-import type { PremiseRef } from "../../src/exploitability/analyzers/repository/review-queue.js";
+import type { Claim } from "../../src/validation/analyzers/repository/claims.js";
+import type { PremiseRef } from "../../src/validation/analyzers/repository/review-queue.js";
 
 // Echo the received identity independently so a host reference bug cannot cancel itself out.
 export function reference({ id, revision, hash }: PremiseRef) {

@@ -13,33 +13,35 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  fixtureGit,
+  gitFixtureEnv,
+} from "../../plugins/codex-security/mcp-app/tests/support/git-fixture.mjs";
 
 const checker = fileURLToPath(
   new URL("./check_plugin_source_compatibility.mjs", import.meta.url),
 );
-function git(root: string, ...args: string[]): void {
-  const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr);
-}
-
 function fixture(
   t: TestContext,
   files: Record<string, string | Buffer> = {},
 ): string {
   const root = mkdtempSync(join(tmpdir(), "plugin-source-check-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  git(root, "init", "--quiet");
+  fixtureGit(root, ["init", "--quiet"]);
   for (const [name, content] of Object.entries(files)) {
     const path = join(root, name);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, content);
   }
-  git(root, "add", ".");
+  fixtureGit(root, ["add", "."]);
   return root;
 }
 
 function runChecker(...args: string[]) {
-  return spawnSync(process.execPath, [checker, ...args], { encoding: "utf8" });
+  return spawnSync(process.execPath, [checker, ...args], {
+    encoding: "utf8",
+    env: gitFixtureEnv(),
+  });
 }
 
 test("reports every tracked violation in order after closed CRLF front matter and fences", (t) => {
@@ -47,7 +49,7 @@ test("reports every tracked violation in order after closed CRLF front matter an
     "inline.md":
       "```inline span```\n- Example:\n\n    ```text\n  Wrapped\n  code\n  ```\n\nProse continues\nhere.",
     "plain.md": "Prose continues\nhere.",
-    "oversized.py": "é".repeat(75_000) + "x",
+    "oversized.ts": "é".repeat(75_000) + "x",
     "nested/pnpm-lock.yaml": "x".repeat(2_000_001),
     "notes.MD":
       "---\r\ntitle: |\r\n  ~~~\r\n---\r\n```md\r\ncode\r\n````\r\nProse continues\r\n`here`.\r\n",
@@ -59,7 +61,7 @@ test("reports every tracked violation in order after closed CRLF front matter an
     "inline.md:9: prose is hard-wrapped mid-sentence; use a natural Markdown line",
     "nested/pnpm-lock.yaml: file is 2000001 bytes; maximum is 2000000 bytes",
     "notes.MD:8: prose is hard-wrapped mid-sentence; use a natural Markdown line",
-    "oversized.py: file is 150001 bytes; maximum is 150000 bytes",
+    "oversized.ts: file is 150001 bytes; maximum is 150000 bytes",
     "plain.md:1: prose is hard-wrapped mid-sentence; use a natural Markdown line",
     "",
   ]);
@@ -113,41 +115,38 @@ test("checkout preserves LF source and launcher bytes with autocrlf", (t) => {
     ".gitattributes": readFileSync(
       new URL("../../.gitattributes", import.meta.url),
     ),
-    "module.py": "pass\n".repeat(30_000),
+    "module.ts": "// x\n".repeat(30_000),
     "module.mts": "null\n".repeat(30_000),
     "plugins/codex-security/scripts/launch_codex_security_mcp":
       "#!/bin/sh\nexit 0\n",
   };
   const root = fixture(t, files);
-  git(root, "config", "--local", "core.autocrlf", "true");
+  fixtureGit(root, ["config", "--local", "core.autocrlf", "true"]);
   for (const [name, expected] of Object.entries(files)) {
     if (name === ".gitattributes") continue;
     const path = join(root, name);
     unlinkSync(path);
-    git(root, "checkout-index", "--", name);
+    fixtureGit(root, ["checkout-index", "--", name]);
     assert.deepEqual(readFileSync(path), Buffer.from(expected), name);
   }
   const result = runChecker("--plugin-root", root);
   assert.equal(result.status, 0, result.stderr);
 });
 
-test(
-  "does not follow tracked symlinks outside the plugin",
-  { skip: process.platform === "win32" },
-  (t) => {
-    const outside = fixture(t, { "outside.md": "Wrapped\ntext." });
-    const root = fixture(t);
-    symlinkSync(join(outside, "outside.md"), join(root, "linked.md"));
-    git(root, "add", "--", "linked.md");
-    const result = runChecker("--plugin-root", root);
-    assert.equal(result.status, 0, result.stderr);
-  },
-);
+test("does not follow tracked symlinks outside the plugin", (t) => {
+  const outside = fixture(t, { "outside.md": "Wrapped\ntext." });
+  const root = fixture(t);
+  fixtureGit(root, ["config", "--local", "core.symlinks", "true"]);
+  symlinkSync(join(outside, "outside.md"), join(root, "linked.md"), "file");
+  fixtureGit(root, ["add", "--", "linked.md"]);
+  const result = runChecker("--plugin-root", root);
+  assert.equal(result.status, 0, result.stderr);
+});
 
 test("reports Git, missing tracked files, and invalid UTF-8 as check failures", (t) => {
   const root = fixture(t, { "README.md": Buffer.from([0xff]) });
   const noGit = spawnSync(process.execPath, [checker, "--plugin-root", root], {
-    env: { ...process.env, PATH: root },
+    env: { ...gitFixtureEnv(), PATH: root },
     encoding: "utf8",
   });
   assert.equal(noGit.status, 2);
