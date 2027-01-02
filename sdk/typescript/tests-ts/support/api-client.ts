@@ -3,6 +3,13 @@ import type { JsonObject } from "../../src/config.js";
 import { throwing } from "./errors.js";
 
 type ClientArguments = ConstructorParameters<typeof CodexSecurity>;
+type Dependencies = NonNullable<ClientArguments[1]>;
+
+export const deepScanTestDependencies = {
+  runDeepScan: throwing("Unexpected direct Deep Scan in test"),
+  readDeepScanParentConfig: async ({ codexOptions }) =>
+    codexOptions.config ?? {},
+} satisfies Partial<Dependencies>;
 
 export const TEST_SNAPSHOT_DIGEST = `codex-security-snapshot/v1:sha256:${"a".repeat(64)}`;
 
@@ -40,13 +47,34 @@ export function mockScanRegistration(
   };
 }
 
+export function measuredScanUsage(
+  inputTokens: number,
+  cachedInputTokens: number,
+  outputTokens: number,
+  reasoningOutputTokens = 0,
+): JsonObject {
+  return {
+    coverage: "complete",
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens: 0,
+    outputTokens,
+    reasoningOutputTokens,
+    totalTokens: inputTokens + outputTokens,
+    byRole: { workers: { threadCount: 0 } },
+  };
+}
+
 export function mockWorkbench(
   args: readonly string[],
   input?: string,
 ): JsonObject {
+  if (args[0] === "list-scans") return { scans: [] };
+  if (args[0] === "list-unmatched-scan-pairs") return { batches: [] };
   if (args[0] === "register-cli-scan") {
     return mockScanRegistration(args, input);
   }
+  if (args[0] === "read-scan-usage") return measuredScanUsage(10, 2, 3, 1);
   if (args[0] === "get-scan-feedback") {
     return {
       scanId: "scan_example_001",
@@ -71,8 +99,10 @@ export class TestClient extends CodexSecurity {
     super(
       config,
       {
+        ...deepScanTestDependencies,
         createCodex: throwing("Unexpected Codex invocation in test"),
         environment: {},
+        createOperationTelemetry: () => null,
         probeCodexSandbox: async () => {},
         prepareScanArtifactRestorer: async () => ({
           restore: async () => {},

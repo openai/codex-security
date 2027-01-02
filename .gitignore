@@ -4,8 +4,6 @@ dist/
 # GitHub Actions executes these checked-in bundles without a build step.
 !/github-action/dist/
 /github-action/build/
-__pycache__/
-.pytest_cache/
 *.egg-info/
 .env
 .DS_Store
@@ -27,6 +25,11 @@ __pycache__/
 
 # Emitted by sdk/typescript's build:ci script.
 /.github/scripts/check_plugin_source_compatibility.mjs
+/.github/scripts/compare_npm_capabilities.mjs
+/.github/scripts/invoice-desk-metrics.mjs
+/.github/scripts/require_native_report.mjs
+/.github/scripts/test_compare_npm_capabilities.mjs
+/.github/scripts/test_require_native_report.mjs
 /.github/scripts/test_check_plugin_source_compatibility.mjs
 
 # Emitted by sdk/typescript's build:examples script.

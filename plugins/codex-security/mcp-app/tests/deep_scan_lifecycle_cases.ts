@@ -1,76 +1,399 @@
+import type { TestContext } from "node:test";
+import {
+  coordinatorFixture,
+  startCoordinator,
+  DeepScanCoordinatorRegistry,
+  FakeExecutor,
+  FakeStore,
+  pausePoint,
+  fixtureRun,
+  immediateClock,
+} from "./deep_scan_coordinator_fixture.ts";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { DeepScanRunState } from "../src/deep-scan/types.js";
 
-type LifecycleFixtures = Pick<
-  typeof import("./deep_scan_coordinator_fixture.ts"),
-  | "fixtureRun"
-  | "FakeStore"
-  | "FakeExecutor"
-  | "createCoordinator"
-  | "DeepScanCoordinatorRegistry"
-  | "immediateClock"
->;
-
-export async function testDeepScanLifecycle({
-  fixtureRun,
-  FakeStore,
-  FakeExecutor,
-  createCoordinator,
-  DeepScanCoordinatorRegistry,
-  immediateClock,
-}: LifecycleFixtures) {
-  const config = {
-    workers: 1,
-    subagents: 0,
-    stopAfterNoNew: 1,
-    maxDiscoveryRuns: 1,
-  };
-  const errors = [];
-  for (const test of [
+export async function testDeepScanLifecycle(context: TestContext) {
+  for (const check of [
+    unavailableParentReadPermitsRetry,
+    cancellationWaitsForPublicationAndPersistence,
+    externalFailureDuringPublicationWins,
+    failedParentStopsWorkerWhenCleanupReadFails,
+    unpersistedWorkerFailureCanStillBeCanceled,
+    lateAdmissionPreservesSavedFailure,
+    staleHeartbeatCannotErasePersistedFailure,
+    heartbeatObservesParentStop,
+    settledDiscoveryDeclinesCancellation,
     canceledPublicationWaitsForHeartbeat,
-    delayedReducerDoesNotReplaceStoppedState,
+    delayedIterationDoesNotReplaceStoppedState,
     replacementWaitsForTerminalResult,
     concurrentOwnershipReadsKeepReplacementResult,
     lateFailurePersistenceKeepsStoppedState,
     shutdownStopsReplacementObservation,
-    failedCancellationStillPreservesResults,
-    lateCancellationKeepsPersistedFailure,
-    terminalDiscoveryWaitsForCleanup,
     orphanWorkerDirectoriesAreNotReused,
-    ancestorNamesDoNotChooseWorkerSequence,
   ]) {
-    try {
-      await test();
-    } catch (error) {
-      errors.push(new Error(test.name, { cause: error }));
+    await context.test(check.name, check);
+  }
+
+  async function unavailableParentReadPermitsRetry(t: TestContext) {
+    const { fixture, store } = await coordinatorFixture();
+    const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
+    const coordinator = startCoordinator(fixture, store, executor);
+    await executor.discoveryStarted.promise;
+    const admission = pausePoint();
+    const persist = t.mock.fn(async () => {
+      store.run.status = "canceled";
+    });
+    const read = t.mock.fn(async () => {
+      await admission.pause();
+      throw new Error("parent state unavailable");
+    });
+    const cancel = () =>
+      coordinator.cancelAfterPersistence("stop", persist, read);
+    const first = assert.rejects(cancel(), /parent state unavailable/);
+    await admission.entered;
+    const joined = assert.rejects(cancel(), /parent state unavailable/);
+    admission.release();
+    await Promise.all([first, joined]);
+    assert.equal(read.mock.callCount(), 1);
+    assert.equal(persist.mock.callCount(), 0);
+    assert.equal(executor.runningDiscovery, 1);
+    assert.equal(await coordinator.wait(undefined, 0), undefined);
+    const retry = await coordinator.cancelAfterPersistence(
+      "retry",
+      persist,
+      async () => store.run,
+    );
+    assert.equal(retry.status, "canceled");
+    assert.equal(persist.mock.callCount(), 1);
+    assert.equal(executor.runningDiscovery, 0);
+  }
+
+  async function cancellationWaitsForPublicationAndPersistence(t: TestContext) {
+    const { fixture, store } = await coordinatorFixture();
+    const publication = pausePoint();
+    const writing = pausePoint();
+    const onStopped = t.mock.fn(async () => {});
+    const coordinator = startCoordinator(fixture, store, new FakeExecutor(), {
+      threadId: "owner",
+      onComplete: publication.pause,
+      onStopped,
+    });
+    await publication.entered;
+    const persist = t.mock.fn(async () => {
+      await writing.pause();
+      store.run.status = "canceled";
+    });
+    const cancel = coordinator.cancelAfterPersistence(
+      "stop",
+      persist,
+      async () => store.run,
+    );
+    await nextTurn();
+    assert.equal(persist.mock.callCount(), 0, "must wait for the draft writer");
+    publication.release();
+    await writing.entered;
+    assert.equal(await coordinator.wait(undefined, 0), undefined);
+    assert.equal(onStopped.mock.callCount(), 0);
+    writing.release();
+    assert.equal((await cancel).status, "canceled");
+    assert.deepEqual(store.finishCalls, []);
+    assert.equal(onStopped.mock.callCount(), 1);
+  }
+
+  async function externalFailureDuringPublicationWins(t: TestContext) {
+    const { fixture, store } = await coordinatorFixture();
+    const publication = pausePoint();
+    const canceling = Promise.withResolvers<void>();
+    const coordinator = startCoordinator(fixture, store, new FakeExecutor(), {
+      threadId: "owner",
+      onComplete: publication.pause,
+      log: ({ event }) => {
+        if (event === "coordinator_cancel_requested") canceling.resolve();
+      },
+    });
+    await publication.entered;
+    const persist = t.mock.fn(async () => {});
+    const cancel = coordinator.cancelAfterPersistence(
+      "stop",
+      persist,
+      async () => store.run,
+    );
+    await canceling.promise;
+    coordinator.failExternallyPersisted("saved failure during cleanup");
+    publication.release();
+    const stopped = await cancel;
+    assert.equal(stopped.status, "failed");
+    assert.equal(stopped.error, "saved failure during cleanup");
+    assert.equal(persist.mock.callCount(), 0);
+  }
+
+  async function failedParentStopsWorkerWhenCleanupReadFails(t: TestContext) {
+    const { fixture, store } = await coordinatorFixture();
+    const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
+    const onStopped = t.mock.fn(async () => {});
+    const coordinator = startCoordinator(fixture, store, executor, {
+      threadId: "owner",
+      onStopped,
+    });
+    await executor.discoveryStarted.promise;
+    store.run.status = "failed";
+    store.run.error = "saved parent failure";
+    store.failNextTerminalGet = true;
+    const canceled = await coordinator.cancelAfterPersistence(
+      "stop",
+      assert.fail,
+      async () => ({
+        status: "failed",
+        failureMessage: store.run.error,
+      }),
+    );
+    assert.equal(canceled.status, "failed");
+    assert.equal(canceled.error, "saved parent failure");
+    assert.equal(executor.runningDiscovery, 0);
+    assert.equal(
+      onStopped.mock.callCount(),
+      0,
+      "publication requires a confirmed generation",
+    );
+  }
+
+  function failingWorker() {
+    return new FakeExecutor({ nonRetryableDiscoveryMessage: "worker failure" });
+  }
+
+  async function unpersistedWorkerFailureCanStillBeCanceled(t: TestContext) {
+    for (const threadId of ["owner", undefined]) {
+      const { fixture, store } = await coordinatorFixture();
+      store.rejectFailurePersistence = true;
+      const writing = pausePoint();
+      const onStopped = t.mock.fn(async () => {});
+      let cancel: Promise<DeepScanRunState>;
+      const persist = async () => {
+        await writing.pause();
+        store.run.status = "canceled";
+      };
+      const coordinator = startCoordinator(fixture, store, failingWorker(), {
+        threadId,
+        onStopped,
+        log: ({ event }) => {
+          if (event === "coordinator_failed") {
+            cancel = coordinator.cancelAfterPersistence(
+              "stop",
+              persist,
+              async () => store.run,
+            );
+          }
+        },
+      });
+      await writing.entered;
+      assert.equal(await coordinator.wait(undefined, 0), undefined);
+      writing.release();
+      assert.equal((await cancel!).status, "canceled");
+      assert.equal(onStopped.mock.callCount(), threadId ? 1 : 0);
     }
   }
-  if (errors.length)
-    throw new AggregateError(errors, "Deep Scan lifecycle regressions");
+
+  async function lateAdmissionPreservesSavedFailure(t: TestContext) {
+    for (const race of [
+      "lost failure response",
+      "unavailable parent",
+      "external failure",
+      "rejected cancellation",
+    ]) {
+      await t.test(race, async (t) => {
+        const { fixture, store } = await coordinatorFixture();
+        const finalRead = pausePoint();
+        const admission = pausePoint();
+        const onStopped = t.mock.fn(async () => {});
+        const fail = store.fail.bind(store);
+        const get = store.get.bind(store);
+        store.fail = async (...args) => {
+          if (race === "lost failure response" || race === "unavailable parent")
+            await fail(...args);
+          store.get = async () => {
+            const saved = await get();
+            await finalRead.pause();
+            return saved;
+          };
+          throw new Error("failure response unavailable");
+        };
+        const coordinator = startCoordinator(fixture, store, failingWorker(), {
+          threadId: "owner",
+          onStopped,
+        });
+        await finalRead.entered;
+        const persistenceError = new Error("cancellation rejected");
+        const persist = t.mock.fn(async () => {
+          throw persistenceError;
+        });
+        const read = async () => {
+          const { status, error } = store.run;
+          await admission.pause();
+          if (race === "unavailable parent")
+            throw new Error("parent read failed");
+          return { status, failureMessage: error };
+        };
+        const cancel = () =>
+          coordinator.cancelAfterPersistence("stop", persist, read);
+        const first = cancel();
+        await admission.entered;
+        const joined = cancel();
+        if (race === "external failure") {
+          await fail(store.run.scanId, "saved external failure");
+          coordinator.failExternallyPersisted("saved external failure");
+        }
+        finalRead.release();
+        assert.equal(await coordinator.wait(undefined, 0), undefined);
+        admission.release();
+        const terminal = coordinator.settled();
+        if (race === "rejected cancellation") {
+          await Promise.all(
+            [first, joined, terminal].map((p) =>
+              assert.rejects(p, (error: unknown) => error === persistenceError),
+            ),
+          );
+          assert.equal(persist.mock.callCount(), 1);
+          assert.equal(onStopped.mock.callCount(), 0);
+          return;
+        }
+        if (race === "unavailable parent") {
+          await Promise.all(
+            [first, joined].map((p) => assert.rejects(p, /parent read failed/)),
+          );
+        } else {
+          assert.equal((await first).status, "failed");
+          assert.equal((await joined).status, "failed");
+        }
+        const saved = await terminal;
+        assert.equal(saved.status, "failed");
+        assert.match(
+          saved.error,
+          race === "external failure"
+            ? /saved external failure/
+            : /worker failure/,
+        );
+        assert.equal(persist.mock.callCount(), 0);
+        assert.equal(onStopped.mock.callCount(), 1);
+      });
+    }
+  }
+
+  async function staleHeartbeatCannotErasePersistedFailure(t: TestContext) {
+    const { fixture, store } = await coordinatorFixture();
+    const writing = pausePoint();
+    const stale = pausePoint();
+    const final = pausePoint();
+    const fail = store.fail.bind(store);
+    store.fail = async (...args) => {
+      await writing.pause();
+      return fail(...args);
+    };
+    const coordinator = startCoordinator(fixture, store, failingWorker(), {
+      threadId: "owner",
+      onStopped: async () => {},
+    });
+    await writing.entered;
+    const get = store.get.bind(store);
+    store.get = async () => {
+      const result = await get();
+      await (result.status === "running" ? stale : final).pause();
+      return result;
+    };
+    const heartbeat = coordinator.renewHeartbeat();
+    await stale.entered;
+    writing.release();
+    await nextTurn();
+    assert.equal(store.run.status, "failed");
+    stale.release();
+    await heartbeat;
+    await final.entered;
+    const persist = t.mock.fn(async () => {});
+    const cancel = coordinator.cancelAfterPersistence(
+      "stop",
+      persist,
+      async () => ({ status: "running" }),
+    );
+    final.release();
+    assert.equal((await cancel).status, "failed");
+    assert.equal(persist.mock.callCount(), 0);
+  }
+
+  async function heartbeatObservesParentStop(t: TestContext) {
+    for (const status of ["failed", "interrupted"] as const) {
+      const { fixture, store } = await coordinatorFixture();
+      const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
+      const onStopped = t.mock.fn(async () => {});
+      const coordinator = startCoordinator(fixture, store, executor, {
+        threadId: "owner",
+        onStopped,
+      });
+      await executor.discoveryStarted.promise;
+      store.run.status = status;
+      await coordinator.renewHeartbeat();
+      const stopped = await coordinator.cancelAfterPersistence(
+        "stop",
+        assert.fail,
+        async () => ({ status: "running" }),
+      );
+      assert.equal(stopped.status, status);
+      assert.equal(onStopped.mock.callCount(), status === "failed" ? 1 : 0);
+    }
+  }
+
+  async function settledDiscoveryDeclinesCancellation(t: TestContext) {
+    const { fixture, store } = await coordinatorFixture();
+    const finalRead = pausePoint();
+    const get = store.get.bind(store);
+    store.get = async () => {
+      const result = await get();
+      if (result.status === "succeeded") {
+        store.get = get;
+        await finalRead.pause();
+      }
+      return result;
+    };
+    const persist = t.mock.fn(async () => {});
+    let late: Promise<DeepScanRunState> | undefined;
+    const coordinator = startCoordinator(fixture, store, new FakeExecutor(), {
+      threadId: "owner",
+      onStopped: async () => {},
+      log: ({ event }) => {
+        if (event === "coordinator_cleanup_settled")
+          queueMicrotask(() => {
+            late = coordinator.cancelAfterPersistence(
+              "stop",
+              persist,
+              async () => ({ status: "running" }),
+            );
+          });
+      },
+    });
+    await finalRead.entered;
+    await coordinator.renewHeartbeat();
+    finalRead.release();
+    assert.equal((await coordinator.settled()).status, "succeeded");
+    assert.equal((await late)?.status, "succeeded");
+    assert.equal(persist.mock.callCount(), 0);
+  }
 
   async function canceledPublicationWaitsForHeartbeat() {
-    const fixture = await fixtureRun(config);
+    const fixture = await fixtureRun();
     fixture.run.coordinatorGeneration = 1;
     const store = new FakeStore(fixture.run);
     const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
-    const publishing = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const coordinator = createCoordinator(fixture, store, executor, {
+    const publication = pausePoint();
+    const coordinator = startCoordinator(fixture, store, executor, {
       threadId: "fixture-owner",
       heartbeatIntervalMs: 60_000,
-      onStopped: async () => {
-        publishing.resolve();
-        await release.promise;
-      },
+      onStopped: async () => await publication.pause(),
     });
-    coordinator.start();
     await executor.discoveryStarted.promise;
     store.run.status = "canceled";
     coordinator.cancel("fixture cancellation");
-    await publishing.promise;
+    await publication.entered;
     try {
       await coordinator.renewHeartbeat();
       assert.equal(
@@ -79,51 +402,43 @@ export async function testDeepScanLifecycle({
         "heartbeat must not release waiters while saved results are being published",
       );
     } finally {
-      release.resolve();
+      publication.release();
       await coordinator.settled();
     }
   }
 
-  async function delayedReducerDoesNotReplaceStoppedState() {
+  async function delayedIterationDoesNotReplaceStoppedState() {
     for (const status of ["canceled", "failed"] as const) {
-      const fixture = await fixtureRun(config);
+      const fixture = await fixtureRun();
       fixture.run.coordinatorGeneration = 1;
       const store = new FakeStore(fixture.run);
-      const committed = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      const commit = store.commitDedup.bind(store);
-      store.commitDedup = async (input) => {
+      const commitResponse = pausePoint();
+      const commit = store.recordIteration.bind(store);
+      store.recordIteration = async (input) => {
         const response = await commit(input);
-        committed.resolve();
-        await release.promise;
+        await commitResponse.pause();
         return response;
       };
-      const coordinator = createCoordinator(
-        fixture,
-        store,
-        new FakeExecutor(),
-        {
-          threadId: "fixture-owner",
-          heartbeatIntervalMs: 60_000,
-        },
-      );
-      coordinator.start();
-      await committed.promise;
+      const coordinator = startCoordinator(fixture, store, new FakeExecutor(), {
+        threadId: "fixture-owner",
+        heartbeatIntervalMs: 60_000,
+      });
+      await commitResponse.entered;
       store.run.status = status;
       await coordinator.renewHeartbeat();
-      release.resolve();
+      commitResponse.release();
       assert.equal((await coordinator.settled()).status, status);
     }
   }
 
   async function replacementWaitsForTerminalResult() {
-    const fixture = await fixtureRun(config);
+    const fixture = await fixtureRun();
     fixture.run.coordinatorGeneration = 1;
     const store = new FakeStore(fixture.run);
     const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
     const observing = Promise.withResolvers<void>();
     const replacement = Promise.withResolvers<DeepScanRunState>();
-    const coordinator = createCoordinator(fixture, store, executor, {
+    const coordinator = startCoordinator(fixture, store, executor, {
       threadId: "fixture-owner",
       heartbeatIntervalMs: 60_000,
       observeReplacement: async () => {
@@ -131,7 +446,6 @@ export async function testDeepScanLifecycle({
         return await replacement.promise;
       },
     });
-    coordinator.start();
     await executor.discoveryStarted.promise;
     store.run.coordinatorGeneration = 2;
     const heartbeat = coordinator.renewHeartbeat();
@@ -154,16 +468,11 @@ export async function testDeepScanLifecycle({
   }
 
   async function concurrentOwnershipReadsKeepReplacementResult() {
-    for (const [readFails, leaseLossConfirmed] of [
-      [false, false],
-      [true, false],
-      [true, true],
-    ]) {
-      const fixture = await fixtureRun(config);
+    for (const readFails of [false, true]) {
+      const fixture = await fixtureRun();
       fixture.run.coordinatorGeneration = 2;
       const store = new FakeStore(fixture.run);
-      const preparing = Promise.withResolvers<void>();
-      const failProgress = Promise.withResolvers<void>();
+      const progressWrite = pausePoint();
       const heartbeatReadStarted = Promise.withResolvers<void>();
       const failureReadStarted = Promise.withResolvers<void>();
       const heartbeatRead = Promise.withResolvers<DeepScanRunState>();
@@ -174,13 +483,10 @@ export async function testDeepScanLifecycle({
       let reads = 0;
       let failureCalls = 0;
       let observations = 0;
-      store.updateProgress = async () => {
-        preparing.resolve();
-        await failProgress.promise;
+      store.startDiscovery = async () => {
+        await progressWrite.pause();
         throw new Error(
-          leaseLossConfirmed
-            ? "Deep Scan coordinator lease belongs to a newer generation."
-            : "fixture progress persistence failure",
+          "Deep Scan coordinator lease belongs to a newer generation.",
         );
       };
       store.get = async () => {
@@ -199,25 +505,19 @@ export async function testDeepScanLifecycle({
           "Deep Scan coordinator lease belongs to a newer generation.",
         );
       };
-      const coordinator = createCoordinator(
-        fixture,
-        store,
-        new FakeExecutor(),
-        {
-          threadId: "fixture-owner",
-          heartbeatIntervalMs: 60_000,
-          observeReplacement: async () => {
-            observations += 1;
-            observing.resolve();
-            return await replacement.promise;
-          },
+      const coordinator = startCoordinator(fixture, store, new FakeExecutor(), {
+        threadId: "fixture-owner",
+        heartbeatIntervalMs: 60_000,
+        observeReplacement: async () => {
+          observations += 1;
+          observing.resolve();
+          return await replacement.promise;
         },
-      );
-      coordinator.start();
-      await preparing.promise;
+      });
+      await progressWrite.entered;
       const heartbeat = coordinator.renewHeartbeat();
       await heartbeatReadStarted.promise;
-      failProgress.resolve();
+      progressWrite.release();
       await failureReadStarted.promise;
       const newer = { ...store.run, coordinatorGeneration: 3 };
       store.run = newer;
@@ -248,24 +548,22 @@ export async function testDeepScanLifecycle({
   async function lateFailurePersistenceKeepsStoppedState() {
     for (const status of ["succeeded", "canceled", "failed"] as const) {
       for (const rejectFailure of [false, true]) {
-        const fixture = await fixtureRun(config);
+        const fixture = await fixtureRun();
         fixture.run.coordinatorGeneration = 2;
         const store = new FakeStore(fixture.run);
-        store.failProgressAt = 1;
-        const failing = Promise.withResolvers<void>();
-        const release = Promise.withResolvers<void>();
+        store.failNextProgress = true;
+        const failureWrite = pausePoint();
         store.fail = async (_scanId, message) => {
           const stale = {
             ...store.run,
             status: "failed" as const,
             error: message,
           };
-          failing.resolve();
-          await release.promise;
+          await failureWrite.pause();
           if (rejectFailure) throw new Error("fixture stale failure rejected");
           return stale;
         };
-        const coordinator = createCoordinator(
+        const coordinator = startCoordinator(
           fixture,
           store,
           new FakeExecutor(),
@@ -279,8 +577,7 @@ export async function testDeepScanLifecycle({
             }),
           },
         );
-        coordinator.start();
-        await failing.promise;
+        await failureWrite.entered;
         try {
           if (status === "succeeded") {
             store.run.coordinatorGeneration = 3;
@@ -293,7 +590,7 @@ export async function testDeepScanLifecycle({
             coordinator.failExternallyPersisted("fixture external failure");
           }
         } finally {
-          release.resolve();
+          failureWrite.release();
         }
         const terminal = await coordinator.settled();
         assert.equal(terminal.status, status);
@@ -311,7 +608,7 @@ export async function testDeepScanLifecycle({
   }
 
   async function shutdownStopsReplacementObservation() {
-    const fixture = await fixtureRun(config);
+    const fixture = await fixtureRun();
     fixture.run.coordinatorGeneration = 1;
     const store = new FakeStore(fixture.run);
     const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
@@ -327,166 +624,30 @@ export async function testDeepScanLifecycle({
     });
     await executor.discoveryStarted.promise;
     store.run.coordinatorGeneration = 2;
+    const get = store.get.bind(store);
+    store.get = async (...args) => {
+      // Only the replacement observer reads after the registry detaches the coordinator.
+      if (!registry.get(fixture.run.scanId))
+        registry.shutdown("fixture transport closed");
+      return get(...args);
+    };
     const heartbeat = coordinator.renewHeartbeat();
-    await new Promise(setImmediate);
-    registry.shutdown("fixture transport closed");
-    const terminal = await coordinator.wait(undefined, 100);
-    // Release the old implementation's detached observer even on failure.
-    store.run.status = "succeeded";
-    await heartbeat;
-    assert.equal(terminal?.status, "canceled");
-  }
-
-  async function failedCancellationStillPreservesResults() {
-    const fixture = await fixtureRun(config);
-    const store = new FakeStore(fixture.run);
-    const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
-    const publishing = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    let publications = 0;
-    let cancellationSettled = false;
-    const coordinator = createCoordinator(fixture, store, executor, {
-      threadId: "fixture-owner",
-      onStopped: async () => {
-        publishing.resolve();
-        await release.promise;
-        publications += 1;
-      },
-    });
-    coordinator.start();
-    const terminal = coordinator.settled().catch((error: Error) => error);
-    await executor.discoveryStarted.promise;
-    const cancellation = coordinator
-      .cancelAfterPersistence("fixture cancellation", async () => {
-        store.run.status = "canceled";
-        throw new Error("fixture cancellation response lost");
-      })
-      .catch((error: Error) => {
-        cancellationSettled = true;
-        return error;
-      });
-    await publishing.promise;
-    await new Promise<void>((resolve) => setImmediate(resolve));
     try {
-      assert.equal(
-        cancellationSettled,
-        false,
-        "lost response must wait for saved result publication",
-      );
+      const terminal = await coordinator.wait(undefined, 5_000);
+      assert.equal(terminal?.status, "canceled");
     } finally {
-      release.resolve();
-      await terminal;
-    }
-    assert.match((await cancellation).message, /response lost/);
-    const result = await terminal;
-    assert.equal(
-      publications,
-      1,
-      "cancellation response failure must not skip saved results",
-    );
-    assert.match(result.message, /response lost/);
-  }
-
-  async function lateCancellationKeepsPersistedFailure() {
-    const fixture = await fixtureRun(config);
-    const store = new FakeStore(fixture.run);
-    const executor = new FakeExecutor({ blockDiscoveryAfterCalls: 0 });
-    const publishing = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    let cancellations = 0;
-    const coordinator = createCoordinator(fixture, store, executor, {
-      threadId: "fixture-owner",
-      onStopped: async () => {
-        publishing.resolve();
-        await release.promise;
-      },
-    });
-    coordinator.start();
-    await executor.discoveryStarted.promise;
-    store.run.status = "failed";
-    coordinator.failExternallyPersisted("fixture worker failure");
-    await publishing.promise;
-    const cancellation = coordinator.cancelAfterPersistence(
-      "late cancellation",
-      async () => {
-        cancellations += 1;
-      },
-    );
-    release.resolve();
-    const result = await cancellation;
-    assert.equal(
-      cancellations,
-      0,
-      "a failed scan cannot be canceled while publication settles",
-    );
-    assert.equal(result.status, "failed");
-  }
-
-  async function terminalDiscoveryWaitsForCleanup() {
-    for (const status of ["succeeded", "failed"] as const) {
-      const fixture = await fixtureRun(config);
-      const store = new FakeStore(fixture.run);
-      store.failFinish = status === "failed";
-      store.rejectFailurePersistence = status === "failed";
-      let coordinator: ReturnType<typeof createCoordinator>;
-      const finalRead = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      const originalGet = store.get.bind(store);
-      store.get = async (...args) => {
-        if (coordinator?.snapshot().status === status) {
-          finalRead.resolve();
-          await release.promise;
-        }
-        return await originalGet(...args);
-      };
-      const registry = new DeepScanCoordinatorRegistry();
-      coordinator = registry.start({
-        run: fixture.run,
-        store,
-        executor: new FakeExecutor(),
-        pluginRoot: fixture.pluginRoot,
-        clock: immediateClock,
-        threadId: "fixture-owner",
-        onStopped: async () => {},
-      });
-      await finalRead.promise;
-      let persisted = false;
-      let resolved = false;
-      const cancellation = registry
-        .cancelAndWait(fixture.run.scanId, "cancel parent", async () => {
-          persisted = true;
-        })
-        .then((handled: boolean) => {
-          resolved = true;
-          return handled;
-        });
-      await Promise.resolve();
-      assert.equal(
-        resolved,
-        false,
-        "wait for all coordinator cleanup before durable parent cancellation",
-      );
-      release.resolve();
-      assert.equal(
-        await cancellation,
-        true,
-        "local cleanup completed; the server checks durable parent state",
-      );
-      assert.equal(
-        persisted,
-        false,
-        "the server performs durable cancellation after coordinator cleanup",
-      );
-      assert.equal(
-        store.run.status,
-        status === "failed" ? "running" : "succeeded",
-      );
+      // Release a detached observer even if shutdown failed.
+      store.run.status = "succeeded";
+      await heartbeat;
     }
   }
 
   async function orphanWorkerDirectoriesAreNotReused() {
-    for (const suffix of ["0001", "9007199254740992"]) {
-      const fixture = await fixtureRun(config);
+    for (const [suffix, next] of [
+      ["0001", "0002"],
+      ["9007199254740992", "9007199254740993"],
+    ]) {
+      const fixture = await fixtureRun();
       const savedPrompts: string[] = [];
       for (const [directory, kind] of [
         ["workers", "discovery"],
@@ -506,18 +667,13 @@ export async function testDeepScanLifecycle({
       }
       const store = new FakeStore(fixture.run);
       const executor = new FakeExecutor();
-      const coordinator = createCoordinator(fixture, store, executor);
-      coordinator.start();
+      const coordinator = startCoordinator(fixture, store, executor);
       const terminal = await coordinator.wait(undefined, 5_000);
       assert.equal(terminal?.status, "succeeded", terminal?.error);
-      const next = String(BigInt(suffix) + 1n).padStart(4, "0");
-      for (const kind of ["discovery", "dedup"]) {
-        assert.ok(
-          [...store.workers.values()].some((worker) =>
-            worker.promptPath.includes(`${kind}-${next}`),
-          ),
-        );
-      }
+      const labels = [...store.workers.values()].map((worker) =>
+        path.basename(path.dirname(worker.artifactDir)),
+      );
+      assert.deepEqual(labels.sort(), [`dedup-${next}`, `discovery-${next}`]);
       for (const prompt of savedPrompts) {
         assert.equal(
           await readFile(prompt, "utf8"),
@@ -525,47 +681,5 @@ export async function testDeepScanLifecycle({
         );
       }
     }
-  }
-
-  async function ancestorNamesDoNotChooseWorkerSequence() {
-    const fixture = await fixtureRun({ ...config, maxDiscoveryRuns: 3 });
-    const scanDir = path.join(
-      path.dirname(fixture.run.scanDir),
-      "service-discovery-2",
-    );
-    await mkdir(fixture.run.scanDir, { recursive: true });
-    await rename(fixture.run.scanDir, scanDir);
-    fixture.run.scanDir = scanDir;
-    const root = path.join(
-      scanDir,
-      "artifacts",
-      "deep_discovery",
-      "workers",
-      "discovery-0003",
-    );
-    await mkdir(root, { recursive: true });
-    await writeFile(path.join(root, "prompt.md"), "previous worker\n");
-    fixture.run.dispatchedCount = 2;
-    fixture.run.persistedWorkers = [
-      {
-        id: randomUUID(),
-        kind: "discovery",
-        status: "canceled",
-        attempt: 0,
-        promptPath: path.join(root, "prompt.md"),
-        artifactDir: path.join(root, "output"),
-        mergeState: "none",
-      },
-    ];
-    const store = new FakeStore(fixture.run);
-    const coordinator = createCoordinator(fixture, store, new FakeExecutor());
-    coordinator.start();
-    const terminal = await coordinator.wait(undefined, 5_000);
-    assert.equal(terminal?.status, "succeeded", terminal?.error);
-    assert.ok(
-      [...store.workers.values()].some((worker) =>
-        worker.promptPath.includes("discovery-0004"),
-      ),
-    );
   }
 }

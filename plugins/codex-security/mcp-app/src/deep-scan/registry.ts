@@ -16,6 +16,7 @@ export {
 export class DeepScanCoordinatorRegistry {
   private readonly coordinators = new Map<string, DeepScanCoordinator>();
   private readonly observers = new Set<DeepScanCoordinator>();
+  private closed = false;
 
   get(scanId: string): DeepScanCoordinator | undefined {
     return this.coordinators.get(scanId);
@@ -24,6 +25,7 @@ export class DeepScanCoordinatorRegistry {
   start(options: CoordinatorOptions): DeepScanCoordinator {
     const existing = this.coordinators.get(options.run.scanId);
     if (existing) return existing;
+    if (this.closed) throw new Error("Deep Scan coordinator host has closed.");
     let coordinator!: DeepScanCoordinator;
     coordinator = new DeepScanCoordinator({
       ...options,
@@ -50,42 +52,16 @@ export class DeepScanCoordinatorRegistry {
       }
     };
     void coordinator.settled().then(removeCoordinator, removeCoordinator);
+    options.onStart?.(coordinator);
     coordinator.start();
     return coordinator;
   }
 
-  async cancelAndWait(
-    scanId: string,
-    reason: string,
-    persistCancellation: () => Promise<void>,
-  ): Promise<boolean> {
-    const coordinator = this.coordinators.get(scanId);
-    if (!coordinator) return false;
-    await coordinator.cancelAfterPersistence(reason, persistCancellation);
-    return true;
-  }
-
   shutdown(reason: string): void {
+    this.closed = true;
     for (const coordinator of this.coordinators.values())
       coordinator.cancel(reason);
     for (const coordinator of this.observers) coordinator.cancel(reason);
-  }
-}
-
-/** Serializes asynchronous operations in invocation order. */
-export class AsyncLock {
-  private tail: Promise<void> = Promise.resolve();
-
-  async run<T>(operation: () => Promise<T>): Promise<T> {
-    const predecessor = this.tail;
-    const { promise, resolve: release } = Promise.withResolvers<void>();
-    this.tail = promise;
-    await predecessor;
-    try {
-      return await operation();
-    } finally {
-      release();
-    }
   }
 }
 
@@ -101,15 +77,7 @@ export class DeepScanRemoteCoordinator {
     },
   ) {}
 
-  async wait(signal: AbortSignal | undefined): Promise<DeepScanRunState>;
-  async wait(
-    signal: AbortSignal | undefined,
-    timeoutMs: number,
-  ): Promise<DeepScanRunState | undefined>;
-  async wait(
-    signal: AbortSignal | undefined,
-    timeoutMs?: number,
-  ): Promise<DeepScanRunState | undefined> {
+  async wait(signal: AbortSignal | undefined): Promise<DeepScanRunState> {
     const { options, registry } = this.input;
     const threadId = options.threadId;
     if (!threadId) {
@@ -117,8 +85,6 @@ export class DeepScanRemoteCoordinator {
         "Observing a Deep Scan requires its owning Codex thread.",
       );
     }
-    const deadline =
-      timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
     while (true) {
       if (signal?.aborted) throw remoteAbortError(signal.reason);
       let run: DeepScanRunState | undefined;
@@ -139,11 +105,7 @@ export class DeepScanRemoteCoordinator {
           Date.now() >= this.nextClaimAt
         ) {
           const local = registry.get(run.scanId);
-          if (local) {
-            return deadline === undefined
-              ? await local.wait(signal)
-              : await local.wait(signal, Math.max(0, deadline - Date.now()));
-          }
+          if (local) return await local.wait(signal);
           let claim: DeepScanCoordinatorClaim | undefined;
           try {
             claim = await options.store.claimCoordinator({
@@ -163,33 +125,21 @@ export class DeepScanRemoteCoordinator {
             }
           }
           if (claim?.acquired) {
-            const coordinator = registry.start({ ...options, run: claim.run });
-            return deadline === undefined
-              ? await coordinator.wait(signal)
-              : await coordinator.wait(
-                  signal,
-                  Math.max(0, deadline - Date.now()),
-                );
+            const coordinator = registry.start({ ...options, ...claim });
+            return await coordinator.wait(signal);
           }
           if (claim) this.nextClaimAt = Date.now() + COORDINATOR_LEASE_MS;
         }
       }
 
-      const remaining =
-        deadline === undefined ? COORDINATOR_POLL_MS : deadline - Date.now();
-      if (remaining <= 0) return undefined;
-      await delay(Math.min(COORDINATOR_POLL_MS, remaining), undefined, {
-        signal,
-      });
+      await delay(COORDINATOR_POLL_MS, undefined, { signal });
     }
   }
 }
 
-export async function startOrJoinDeepScanCoordinator(input: {
-  run: DeepScanRunState;
-  registry: Pick<DeepScanCoordinatorRegistry, "get" | "start">;
-  options: Omit<CoordinatorOptions, "run" | "observeReplacement">;
-}): Promise<{
+export async function startOrJoinDeepScanCoordinator(
+  input: ConstructorParameters<typeof DeepScanRemoteCoordinator>[0],
+): Promise<{
   coordinator: DeepScanCoordinator | DeepScanRemoteCoordinator;
   joined: boolean;
 }> {
@@ -216,8 +166,10 @@ export async function startOrJoinDeepScanCoordinator(input: {
       joined: true,
     };
   }
+  // A waiter that later takes over an expired lease did not initiate the scan.
+  input.options.executor.watchParentTurn?.(threadId);
   return {
-    coordinator: input.registry.start({ ...input.options, run: claim.run }),
+    coordinator: input.registry.start({ ...input.options, ...claim }),
     joined: false,
   };
 }

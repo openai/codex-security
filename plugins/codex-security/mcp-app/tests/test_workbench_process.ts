@@ -1,170 +1,283 @@
+import { setEnv, saveEnvironment } from "./support/environment.ts";
+import { installedPlugin, workbenchPath } from "./support/commands.ts";
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { spawnSync } from "node:child_process";
+import { test, type TestContext } from "node:test";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { mkdir, rm } from "node:fs/promises";
-import { temporaryDirectory } from "./support/temporary-directories.ts";
-import { loadWorkbenchProcess } from "./support/workbench-process.ts";
-import { PassThrough } from "node:stream";
-import type { ExecFileOptionsWithStringEncoding } from "node:child_process";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { workbenchArgs } from "../src/workbench-arguments.ts";
+import { testDirectories } from "./support/temporary-directories.ts";
+import { importSource } from "./import-module.ts";
 
-type WorkbenchProcessFixture = (
-  python: string,
-  args: string[],
-  options: ExecFileOptionsWithStringEncoding,
-) => Promise<{ stdout: string; stderr: string }> & {
-  child: { stdin: PassThrough };
-};
-
-declare global {
-  var workbenchProcessFixture: WorkbenchProcessFixture | undefined;
+async function workbench(root = installedPlugin) {
+  return importSource("src/workbench-client.ts", {
+    define: { "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(root) },
+  });
 }
 
-interface WorkbenchModule {
-  executeWorkbench(
-    python: string,
-    args: string[],
-    stateDir?: string,
-    input?: string | Buffer,
-  ): Promise<Record<string, unknown>>;
-}
-const invocations: {
-  args: string[];
-  options: ExecFileOptionsWithStringEncoding;
-}[] = [];
-let failure: Error | undefined;
-globalThis.workbenchProcessFixture = (_python, args, options) => {
-  invocations.push({ args, options });
-  return Object.assign(
-    failure
-      ? Promise.reject(failure)
-      : Promise.resolve({ stdout: "{}", stderr: "" }),
-    { child: { stdin: new PassThrough() } },
+async function fixture(t: TestContext) {
+  const root = await testDirectories(t).create("workbench-process-");
+  t.after(
+    saveEnvironment([
+      "CODEX_SECURITY_STATE_DIR",
+      "CODEX_SECURITY_SCAN_ROOT",
+      "CODEX_MCP_NODE_PATH",
+      "PATH",
+    ]),
   );
-};
-try {
-  const { executeWorkbench } = (await loadWorkbenchProcess((source) =>
-    source.replace(
-      "const execFileAsync = promisify(execFile);",
-      "const execFileAsync = globalThis.workbenchProcessFixture;",
-    ),
-  )) as WorkbenchModule;
-  for (const command of [
-    "cancel-scan",
-    "fail-scan",
-    "preserve-scan-results",
-    "complete-scan",
-    "start-prompt-only-scan",
-  ]) {
-    await executeWorkbench("fixture-python", [command, "--scan-id", "fixture"]);
-    assert.equal(
-      invocations.at(-1)!.options.timeout,
-      300_000,
-      `${command} must allow its saved-result publication to finish`,
+  process.env.CODEX_SECURITY_STATE_DIR = path.join(root, "state");
+  return root;
+}
+
+test("an unsupported workbench write is neither acknowledged nor retried", async (t) => {
+  const root = await fixture(t);
+  const { savedScanCommand } = await workbench(root);
+  await assert.rejects(
+    savedScanCommand("get-scan", { checkTarget: false }),
+    /checkTarget/,
+  );
+  await mkdir(path.join(root, "mcp"));
+  for (const flag of ["requiresCompatibility", "requiresPython"]) {
+    await writeFile(
+      path.join(root, "mcp/helpers.mjs"),
+      `
+      import { appendFileSync } from "node:fs";
+      appendFileSync("calls", "x");
+      console.log(JSON.stringify({${flag}: true}));
+    `,
+    );
+    await assert.rejects(
+      savedScanCommand("set-finding-triage", {}),
+      /does not support this operation/,
     );
   }
-  await executeWorkbench("fixture-python", [
+  assert.equal(await readFile(path.join(root, "calls"), "utf8"), "xx");
+});
+
+async function fixtureWorkbench(root: string) {
+  await mkdir(path.join(root, "mcp"));
+  await writeFile(
+    path.join(root, "mcp/helpers.mjs"),
+    `
+    import {readFileSync} from "node:fs";
+    import {parseArgs} from "node:util";
+    const {args}=JSON.parse(readFileSync(0,"utf8"));
+    const options={"scan-id":{type:"string"},"worker-id":{type:"string"},"result-manifest-path":{type:"string"},"no-new-streak":{type:"string"},"consecutive-errors":{type:"string"},"input-worker-id":{type:"string",multiple:true}};
+    console.log(JSON.stringify({node:process.execPath,configured:process.env.CODEX_MCP_NODE_PATH,values:parseArgs({args:args.slice(1),options}).values}));
+  `,
+  );
+  return workbench(root);
+}
+
+await test("workbench helpers use the active runtime with an empty PATH", async (t) => {
+  const root = await fixture(t);
+  const { runWorkbench: execute } = await fixtureWorkbench(root);
+  process.env.PATH = "";
+  for (const configured of [undefined, "", path.join(root, "selected node")]) {
+    setEnv("CODEX_MCP_NODE_PATH", configured);
+    const result = await execute(["database-info"]);
+    assert.equal(result.node, process.execPath);
+    assert.equal(result.configured, configured || process.execPath);
+    assert.equal(process.env.CODEX_MCP_NODE_PATH, configured);
+  }
+});
+
+await test("alternate plugins receive workbench scalar arguments literally", async (t) => {
+  const root = await fixture(t);
+  const { savedScanCommand } = await fixtureWorkbench(root);
+  const workerIds = [
+    "--help",
+    "-",
+    "",
+    "λ 日本語😀\n\0",
+    "-key=value",
+    "x".repeat(200_000),
+    "--help",
+  ];
+  const result = await savedScanCommand("record-deep-scan-iteration", {
+    scanId: randomUUID(),
+    workerId: randomUUID(),
+    resultManifestPath: "--result.json",
+    noNewStreak: 1,
+    consecutiveErrors: 0,
+    inputWorkerId: workerIds,
+  });
+  assert.equal(result.values["result-manifest-path"], "--result.json");
+  assert.deepEqual(result.values["input-worker-id"], workerIds);
+});
+
+const { runWorkbench: run } = await workbench();
+
+await test("argv preserves NUL, newlines and valid Unicode while replacing lone surrogates", async (t) => {
+  const root = await fixture(t);
+  const target = path.join(root, "target");
+  await mkdir(target);
+  const userContext = "--context\0café\n".repeat(20_000).trim();
+  const workspace = await run(
+    workbenchArgs("create-workspace", {
+      workspaceId: randomUUID(),
+      targetPath: target,
+      targetTitle: "--message\0café\n日本語😀high\ud800low\udfff",
+      userContext,
+    }),
+  );
+  assert.equal(
+    workspace.targetTitle,
+    "--message\0café\n日本語😀high\ufffdlow\ufffd",
+  );
+  assert.equal(workspace.userContext, userContext);
+
+  const replacement = path.join(root, "target-\ufffd");
+  await mkdir(replacement);
+  if (!["win32", "darwin"].includes(process.platform)) {
+    await mkdir(
+      Buffer.concat([
+        Buffer.from(path.join(root, "target-")),
+        Buffer.from([0xff]),
+      ]),
+    );
+  }
+  const inspected = await run([
     "inspect-target",
     "--target-path",
-    "/fixture",
+    path.join(root, "target-\udcff"),
   ]);
-  assert.equal(invocations.at(-1)!.options.timeout, 30_000);
-  failure = Object.assign(
-    new Error("Command failed: fixture-python\nfixture diagnostic"),
-    {
-      killed: true,
-      signal: "SIGTERM",
-      stderr: "fixture diagnostic",
-      stdout: "",
-    },
+  assert.equal(inspected.targetPath, replacement);
+});
+
+await test("artifact framing preserves binary stdin and concise contract errors", async (t) => {
+  const root = await fixture(t);
+  const args = ["--artifact-root", root + path.sep, "--artifact-path"];
+  const binary = Buffer.from([0xff, 0x00, 0x0a, 0x0d, 0xfe]);
+  // An abbreviated flag must take the same binary-safe path as its full spelling.
+  await run(
+    ["save-artifact", "--artifact-r", root + path.sep, "--artifact-p=raw.bin"],
+    binary,
   );
+  const saved = await run(["read-artifact", ...args, "raw.bin"]);
+  assert.deepEqual(Buffer.from(saved.content, "base64"), binary);
   await assert.rejects(
-    executeWorkbench("fixture-python", ["cancel-scan"]),
-    (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.match(error.message, /cancel-scan.*timed out.*300/);
-      assert.match(error.message, /fixture diagnostic/);
-      assert.equal(error.cause, failure);
+    run(["read-artifact", ...args, "missing.bin"]),
+    (error: Error) => {
+      assert.match(
+        error.message,
+        /Saved artifact(?: not found: missing\.bin|: expected a file inside the scan directory)/,
+      );
+      assert.doesNotMatch(error.message, /\n\s*at /);
       return true;
     },
   );
-} finally {
-  delete globalThis.workbenchProcessFixture;
-}
+});
 
-const { executeWorkbench } = await loadWorkbenchProcess();
-const root = await temporaryDirectory("workbench-framing-", true);
-try {
+await test("artifact roots allow relative spellings but reject links and traversal", async (t) => {
+  const root = await fixture(t);
+  const bytes = Buffer.from([0xff, 0x00, 0xfe]);
+  function run(command: string, directory: string, input?: Buffer) {
+    return spawnSync(
+      process.execPath,
+      [
+        workbenchPath,
+        command,
+        "--artifact-root",
+        directory,
+        "--artifact-path",
+        "raw.bin",
+      ],
+      { cwd: root, input },
+    );
+  }
+  for (const directory of [".", "artifacts/"]) {
+    await mkdir(path.join(root, directory), { recursive: true });
+    const saved = run("save-artifact", directory, bytes);
+    assert.equal(saved.status, 0, saved.stderr.toString());
+    assert.deepEqual(JSON.parse(saved.stdout.toString()), {
+      path: path.join(directory, "raw.bin"),
+    });
+    const read = run("read-artifact", directory);
+    assert.equal(read.status, 0, read.stderr.toString());
+    assert.deepEqual(JSON.parse(read.stdout.toString()), {
+      content: bytes.toString("base64"),
+    });
+  }
+  await symlink(root, path.join(root, "alias"), "junction");
+  for (const directory of ["alias/", "alias/artifacts", "alias/../artifacts"]) {
+    assert.notEqual(run("read-artifact", directory).status, 0);
+    assert.notEqual(
+      run("save-artifact", directory, Buffer.from("changed")).status,
+      0,
+    );
+  }
+  assert.deepEqual(await readFile(path.join(root, "raw.bin")), bytes);
+  assert.deepEqual(await readFile(path.join(root, "artifacts/raw.bin")), bytes);
+});
+
+await test("large saved context retains cancellation results and diagnostics", async (t) => {
+  const root = await fixture(t);
   const target = path.join(root, "target");
   await mkdir(target);
-  const title = "--message\0café\n日本語😀high\ud800low\udfff";
-  const input = Buffer.from(
-    "--raw context\0café\n".repeat(20_000).trim(),
-    "utf8",
+  await writeFile(path.join(target, "example.ts"), "const value = 1;\n");
+  const userContext = "--context\0café\n" + "x".repeat(1_500_000);
+  const { deepScan } = await run(
+    workbenchArgs("begin-deep-scan", {
+      targetPath: target,
+      scope: ".",
+      threadId: "owner",
+      scanRoot: path.join(root, "scans"),
+      userContextStdin: true,
+    }),
+    Buffer.from(userContext),
   );
-  for (const stdin of [true, false]) {
-    const result = await executeWorkbench(
-      process.env.PYTHON?.trim() || "python3",
-      [
-        "create-workspace",
-        "--workspace-id",
-        randomUUID(),
-        "--target-path",
-        target,
-        `--target-title=${title}`,
-        stdin
-          ? "--user-context-stdin"
-          : `--user-context=${input.toString("utf8")}`,
-      ],
-      path.join(root, "state"),
-      stdin ? input : undefined,
+  const identity = ["--scan-id", deepScan.scanId];
+  const read = async () =>
+    (await run(["get-scan", ...identity])).workspace.results;
+  const current = await read();
+  assert.equal(current.userContext, userContext);
+  assert.equal(current.progress.status, "running");
+  await run(["cancel-scan", ...identity]);
+  assert.equal((await read()).progress.status, "canceled");
+  await assert.rejects(
+    run(["cancel-scan", "--scan-id", randomUUID()]),
+    (error: Error) => {
+      assert.match(error.message, /Codex Security scan not found/);
+      const cause = error.cause as { code: number; stderr: string };
+      assert.equal(error.message, cause.stderr.trim());
+      assert.ok(cause.code > 0);
+      return true;
+    },
+  );
+});
+
+await test(
+  "relative workbench state follows plugin symlinks before parent components",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const root = await fixture(t);
+    await mkdir(path.join(root, "mcp"));
+    await mkdir(path.join(root, "other", "nested"), { recursive: true });
+    await symlink(
+      path.join(root, "other", "nested"),
+      path.join(root, "linked"),
     );
-    assert.equal(result.targetTitle, Buffer.from(title).toString("utf8"));
-    assert.equal(result.userContext, input.toString("utf8"));
-  }
-  const artifactRoot = path.join(root, "artifacts");
-  await mkdir(artifactRoot, { mode: 0o700 });
-  const binary = Buffer.from([0xff, 0x00, 0x0a, 0x0d, 0xfe]);
-  const artifactArgs = [
-    "--artifact-root",
-    artifactRoot,
-    "--artifact-path",
-    "raw.bin",
-  ];
-  await executeWorkbench(
-    process.env.PYTHON?.trim() || "python3",
-    ["save-artifact", ...artifactArgs],
-    undefined,
-    binary,
-  );
-  const saved = await executeWorkbench(
-    process.env.PYTHON?.trim() || "python3",
-    ["read-artifact", ...artifactArgs],
-  );
-  assert.deepEqual(Buffer.from(saved.content, "base64"), binary);
-  const replacementTarget = path.join(root, "target-\ufffd");
-  await mkdir(replacementTarget);
-  for (const rawBytePath of [false, true]) {
-    await test(
-      `workbench path framing with ${rawBytePath ? "a raw-byte collision" : "a Unicode target"}`,
-      { skip: rawBytePath && ["win32", "darwin"].includes(process.platform) },
-      async () => {
-        if (rawBytePath) {
-          await mkdir(
-            Buffer.concat([
-              Buffer.from(path.join(root, "target-")),
-              Buffer.from([0xff]),
-            ]),
-          );
-        }
-        const inspected = await executeWorkbench(
-          process.env.PYTHON?.trim() || "python3",
-          ["inspect-target", "--target-path", path.join(root, "target-\udcff")],
-        );
-        assert.equal(inspected.targetPath, replacementTarget);
+    await writeFile(
+      path.join(root, "mcp", "helpers.mjs"),
+      `
+    import {readFileSync} from "node:fs";
+    console.log(readFileSync(0,"utf8"));
+  `,
+    );
+    process.env.CODEX_SECURITY_STATE_DIR = "linked/../state";
+    const { runWorkbench: execute } = await workbench(root);
+    const result = await execute(["database-info"]);
+    assert.equal(result.stateDirectory, path.join(root, "other", "state"));
+    assert.equal(result.configuredState, root + "/linked/../state");
+    process.env.CODEX_SECURITY_SCAN_ROOT = "linked/../artifacts";
+    const { scanRoot } = await importSource("src/workbench-client.ts", {
+      define: {
+        __dirname: JSON.stringify(path.join(root, "mcp")),
+        "process.env.CODEX_SECURITY_PLUGIN_ROOT": JSON.stringify(root),
       },
-    );
-  }
-} finally {
-  await rm(root, { recursive: true, force: true });
-}
+    });
+    assert.equal(await scanRoot(), path.join(root, "other", "artifacts"));
+  },
+);

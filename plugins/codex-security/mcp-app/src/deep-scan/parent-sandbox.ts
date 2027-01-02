@@ -1,5 +1,4 @@
 import { asRecord as record, isNonEmptyString } from "../record.js";
-import { statSync } from "node:fs";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import {
   dirname,
@@ -8,19 +7,24 @@ import {
   parse,
   relative,
   resolve,
-  sep,
+  toNamespacedPath,
 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isWithin } from "../windows-path.js";
 import { isDeepStrictEqual } from "node:util";
 import { DeepScanNonRetryableError } from "./errors.js";
 
 export const CODEX_SANDBOX_STATE_META_CAPABILITY = "codex/sandbox-state-meta";
 
 export type DeepWorkerParentSandbox = {
-  /** Validated path and glob keys preserved in every worker profile. */
+  /** Denials apply to every worker, including those with private scratch. */
   readonly filesystemDenies: readonly string[];
-  /** Literal paths with glob characters retain native point-deny semantics. */
+  /** Preserve literal paths separately from glob patterns. */
   readonly literalFilesystemDenies?: readonly string[];
+  /** Windows needs the parent's named read root for the selected plugin. */
+  readonly pluginReadRoot?: string;
+  /** Preserve the selected source's named read root for Windows ACL setup. */
+  readonly sourceReadRoot?: string;
   readonly globScanMaxDepth?: number;
   /** Concrete parent rules used only to authorize a narrow scratch grant. */
   readonly filesystemWriteRules?: readonly ScratchPathRule[];
@@ -43,33 +47,30 @@ export type DeepWorkerScratchAccess = {
 /** Resolve the effective host policy, never a model-supplied scan argument. */
 export function resolveDeepWorkerParentSandbox(
   extra: unknown,
+  pluginRoot = process.platform === "win32"
+    ? process.env.CODEX_SECURITY_PLUGIN_ROOT
+    : undefined,
+  sourceRoot = process.platform === "win32"
+    ? process.env.CODEX_SECURITY_REPOSITORY
+    : undefined,
 ): DeepWorkerParentSandbox {
   const state = trustedSandboxState(extra);
-  const sandboxCwd = localSandboxCwd(state.sandboxCwd);
-
   const profile = record(state.permissionProfile);
-  if (!profile || profile.type !== "managed") {
-    throw unsupportedParentSandbox(
+  if (!profile || profile.type !== "managed")
+    rejectSandbox(
       "the parent must provide a managed filesystem permission profile",
     );
-  }
 
   const filesystem = record(profile.file_system);
-  if (!filesystem) {
-    throw unsupportedParentSandbox(
-      "the parent filesystem permission is missing or invalid",
-    );
-  }
+  if (!filesystem)
+    rejectSandbox("the parent filesystem permission is missing or invalid");
 
   if (filesystem.type === "unrestricted") {
     return { filesystemDenies: [], filesystemRootWritable: true };
   }
 
-  if (filesystem.type !== "restricted" || !Array.isArray(filesystem.entries)) {
-    throw unsupportedParentSandbox(
-      "the parent filesystem permission cannot be verified",
-    );
-  }
+  if (filesystem.type !== "restricted" || !Array.isArray(filesystem.entries))
+    rejectSandbox("the parent filesystem permission cannot be verified");
 
   const globScanMaxDepth = resolveGlobScanMaxDepth(filesystem);
 
@@ -79,134 +80,97 @@ export function resolveDeepWorkerParentSandbox(
   const filesystemWriteRules: ScratchPathRule[] = [];
   const filesystemDenies: string[] = [];
   const literalFilesystemDenies: string[] = [];
+  let pluginReadRoot: string | undefined;
+  let sourceReadRoot: string | undefined;
   for (const value of filesystem.entries) {
     const entry = record(value);
-    if (!entry || !isKnownFilesystemAccess(entry.access)) {
-      throw unsupportedParentSandbox(
+    if (!entry || !filesystemAccess.has(entry.access))
+      rejectSandbox(
         "a parent filesystem permission has an invalid access mode",
       );
-    }
 
     const path = record(entry.path);
-    if (!path) {
-      throw unsupportedParentSandbox(
-        "a parent filesystem permission has an invalid path",
-      );
-    }
+    if (!path)
+      rejectSandbox("a parent filesystem permission has an invalid path");
 
     const isDeny = entry.access === "deny" || entry.access === "none";
-    if (isDeny) {
-      validateDenyMissingPathBehavior(entry);
-    }
+    if (isDeny) validateDenyMissingPathBehavior(entry);
 
     if (path.type === "special" || path.type === "generated_default_special") {
       const special = record(path.value);
-      if (!special || !isValidSpecialPath(special)) {
-        throw unsupportedParentSandbox(
+      if (!special || !isValidSpecialPath(special))
+        rejectSandbox(
           "an unknown parent filesystem permission cannot be preserved",
         );
-      }
-      if (isDeny) {
-        throw unsupportedParentSandbox(
+      if (isDeny)
+        rejectSandbox(
           "parent filesystem denials on special paths cannot be preserved",
         );
-      }
       if (special.kind === "root") {
         hasRootRead = true;
-        if (entry.access === "write" && sandboxCwd !== undefined) {
-          filesystemRootWritePath = parse(sandboxCwd).root;
+        const cwd = localSandboxCwd(state.sandboxCwd);
+        if (entry.access === "write" && cwd) {
+          filesystemRootWritePath = parse(cwd).root;
           filesystemWriteRules.push({
             path: filesystemRootWritePath,
             access: "write",
           });
         }
       } else if (special.kind === "slash_tmp") {
-        if (process.platform !== "win32") {
-          try {
-            if (statSync("/tmp").isDirectory()) {
-              filesystemWriteRules.push({
-                path: "/tmp",
-                access: entry.access as "read" | "write",
-              });
-            }
-          } catch {
-            // Native :slash_tmp grants nothing when /tmp is unavailable.
-          }
-        }
+        if (process.platform !== "win32")
+          filesystemWriteRules.push({
+            path: "/tmp",
+            access: entry.access === "write" ? "write" : "read",
+          });
       } else if (special.kind !== "minimal" && entry.access === "read") {
-        // Current hosts materialize project roots. Metadata does not bind
-        // TMPDIR, so neither symbol can safely narrow a concrete write here.
+        // Symbolic project roots and TMPDIR are not bound to the worker environment.
         unresolvedReadRule = true;
       }
     } else if (path.type === "path" || path.type === "generated_default_path") {
-      if (!isNonEmptyString(path.path)) {
-        throw unsupportedParentSandbox(
-          "a parent filesystem permission has an invalid path",
-        );
-      }
+      if (!isNonEmptyString(path.path))
+        rejectSandbox("a parent filesystem permission has an invalid path");
       if (isDeny) {
-        if (!isAbsolute(path.path)) {
-          throw unsupportedParentSandbox(
-            "a parent filesystem denial path cannot be preserved",
-          );
-        }
-        (hasGlobMetacharacters(path.path)
-          ? literalFilesystemDenies
-          : filesystemDenies
-        ).push(path.path);
-      } else if (isAbsolute(path.path)) {
-        filesystemWriteRules.push({
-          path: path.path,
-          access: entry.access as "read" | "write",
-        });
-      } else if (entry.access === "read") {
-        unresolvedReadRule = true;
+        if (!isAbsolute(path.path))
+          rejectSandbox("a parent filesystem denial path cannot be preserved");
+        literalFilesystemDenies.push(path.path);
+      } else if (!isAbsolute(path.path)) {
+        if (entry.access === "read") unresolvedReadRule = true;
+      } else if (entry.access === "write") {
+        filesystemWriteRules.push({ path: path.path, access: "write" });
+      } else {
+        filesystemWriteRules.push({ path: path.path, access: "read" });
+        if (pluginRoot !== undefined && sameRoot(path.path, pluginRoot))
+          pluginReadRoot = path.path;
+        if (sourceRoot !== undefined && sameRoot(path.path, sourceRoot))
+          sourceReadRoot = path.path;
       }
     } else if (path.type === "glob_pattern") {
-      if (!isNonEmptyString(path.pattern)) {
-        throw unsupportedParentSandbox(
-          "a parent filesystem permission has an invalid glob",
-        );
-      }
-      if (!isDeny) {
-        throw unsupportedParentSandbox(
-          "parent filesystem glob grants cannot be preserved",
-        );
-      }
+      if (!isNonEmptyString(path.pattern))
+        rejectSandbox("a parent filesystem permission has an invalid glob");
+      if (!isDeny)
+        rejectSandbox("parent filesystem glob grants cannot be preserved");
       if (!isAbsolute(path.pattern)) {
-        if (path.pattern.startsWith("codex-project-roots://")) {
-          throw unsupportedParentSandbox(
+        if (path.pattern.startsWith("codex-project-roots://"))
+          rejectSandbox(
             "the host supplied symbolic project-roots denial metadata that cannot be preserved",
           );
-        }
-        throw unsupportedParentSandbox(
-          "a parent filesystem denial glob cannot be preserved",
-        );
+        rejectSandbox("a parent filesystem denial glob cannot be preserved");
       }
       filesystemDenies.push(path.pattern);
     } else {
-      throw unsupportedParentSandbox(
+      rejectSandbox(
         "an unknown parent filesystem permission cannot be preserved",
       );
     }
   }
 
-  if (literalFilesystemDenies.some((path) => filesystemDenies.includes(path))) {
-    throw unsupportedParentSandbox(
-      "literal path and glob denials with the same key cannot be preserved",
-    );
-  }
-
-  if (!hasRootRead) {
-    throw unsupportedParentSandbox(
+  if (!hasRootRead)
+    rejectSandbox(
       "the parent restricts readable paths beyond the supported read-only worker sandbox",
     );
-  }
 
   return {
     filesystemDenies,
-    ...(literalFilesystemDenies.length ? { literalFilesystemDenies } : {}),
-    ...(globScanMaxDepth !== undefined ? { globScanMaxDepth } : {}),
     ...(!unresolvedReadRule && filesystemRootWritePath !== undefined
       ? { filesystemRootWritePath }
       : {}),
@@ -214,6 +178,10 @@ export function resolveDeepWorkerParentSandbox(
     filesystemWriteRules.some((rule) => rule.access === "write")
       ? { filesystemWriteRules }
       : {}),
+    ...(pluginReadRoot === undefined ? {} : { pluginReadRoot }),
+    ...(sourceReadRoot === undefined ? {} : { sourceReadRoot }),
+    ...(literalFilesystemDenies.length ? { literalFilesystemDenies } : {}),
+    ...(globScanMaxDepth !== undefined ? { globScanMaxDepth } : {}),
   };
 }
 
@@ -238,9 +206,10 @@ export async function resolveDeepWorkerScratchAccess(
   ]);
   if (
     !scratch ||
+    !sameRoot(scratchPath, scratch) ||
     !target ||
-    containsPath(scratch, target) ||
-    containsPath(target, scratch)
+    isWithin(scratch, target) ||
+    isWithin(target, scratch)
   )
     return;
 
@@ -269,32 +238,30 @@ export async function resolveDeepWorkerScratchAccess(
     let selected: ScratchPathRule | undefined;
     for (const value of rules) {
       const rule = { path: value[spelling], access: value.access };
-      if (!containsPath(rule.path, path)) continue;
+      if (!isWithin(rule.path, path)) continue;
       if (
         !selected ||
-        rule.path.length > selected.path.length ||
-        (rule.path === selected.path && rule.access === "write")
+        (sameRoot(rule.path, selected.path)
+          ? rule.access === "write"
+          : isWithin(selected.path, rule.path))
       )
         selected = rule;
     }
     return selected?.access;
   };
   if (
+    sandbox.filesystemDenies.includes(scratch) ||
     effectiveAccess(scratch) !== "write" ||
     effectiveAccess(resolve(scratchPath), "originalPath") === "read"
   )
     return;
 
-  const pointDenies = [
-    ...sandbox.filesystemDenies.filter((path) => !hasGlobMetacharacters(path)),
-    ...(sandbox.literalFilesystemDenies ?? []),
-  ];
-  for (const denied of pointDenies) {
+  for (const denied of sandbox.literalFilesystemDenies ?? []) {
     const canonical = await canonicalPath(denied);
     if (
       !canonical ||
-      containsPath(canonical, scratch) ||
-      containsPath(resolve(denied), resolve(scratchPath))
+      isWithin(canonical, scratch) ||
+      isWithin(resolve(denied), resolve(scratchPath))
     )
       return;
   }
@@ -307,26 +274,19 @@ export async function resolveDeepWorkerScratchAccess(
     ...rules
       .filter(
         (rule) =>
-          rule.access === "write" && containsPath(rule.originalPath, original),
+          rule.access === "write" && isWithin(rule.originalPath, original),
       )
       .map((rule) => join(rule.path, relative(rule.originalPath, original))),
   ];
-  const readOnlyPaths = rules
-    .filter(
-      (rule) =>
-        rule.access === "read" &&
-        rule.path !== scratch &&
-        containsPath(scratch, rule.path) &&
-        effectiveAccess(rule.path) === "read",
-    )
-    .map((rule) => rule.path);
+  const readOnlyPaths = new Set<string>();
   for (const rule of rules) {
     if (
       rule.access === "read" &&
-      effectiveAccess(rule.originalPath, "originalPath") === "read"
+      (effectiveAccess(rule.path) === "read" ||
+        effectiveAccess(rule.originalPath, "originalPath") === "read")
     ) {
       for (const path of carveoutPaths(rule.originalPath, rule.path)) {
-        if (containsPath(scratch, path)) readOnlyPaths.push(path);
+        if (isWithin(scratch, path)) readOnlyPaths.add(path);
       }
     }
   }
@@ -349,9 +309,7 @@ export async function resolveDeepWorkerScratchAccess(
       const metadataPaths = [".git", ".agents", ".codex"].map((name) =>
         join(rule.originalPath, name),
       );
-      const gitdir = await gitDirectoryFromPointer(
-        join(rule.originalPath, ".git"),
-      );
+      const gitdir = await gitDirectoryFromPointer(join(rule.path, ".git"));
       if (gitdir) metadataPaths.push(gitdir);
       for (const original of metadataPaths) {
         const canonical = await canonicalPath(original);
@@ -359,38 +317,31 @@ export async function resolveDeepWorkerScratchAccess(
         const explicitlyWritable = rules.some(
           (entry) =>
             entry.access === "write" &&
-            containsPath(original, entry.originalPath) &&
-            containsPath(entry.path, scratch),
+            isWithin(original, entry.originalPath) &&
+            isWithin(entry.path, scratch),
         );
         if (
           !explicitlyWritable &&
-          (containsPath(canonical, scratch) ||
-            containsPath(original, resolve(scratchPath)))
+          (isWithin(canonical, scratch) ||
+            isWithin(original, resolve(scratchPath)))
         )
           return;
         if (
           effectiveAccess(canonical) !== "write" ||
           !rules.some(
             (entry) =>
-              entry.access === "write" && entry.originalPath === original,
+              entry.access === "write" &&
+              sameRoot(entry.originalPath, original),
           )
         ) {
           for (const path of carveoutPaths(original, canonical)) {
-            if (containsPath(scratch, path)) readOnlyPaths.push(path);
+            if (isWithin(scratch, path)) readOnlyPaths.add(path);
           }
         }
       }
     }
   }
-  return { writePath: scratch, readOnlyPaths: [...new Set(readOnlyPaths)] };
-}
-
-function containsPath(parent: string, child: string): boolean {
-  const suffix = relative(parent, child);
-  return (
-    suffix === "" ||
-    (!isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(`..${sep}`))
-  );
+  return { writePath: scratch, readOnlyPaths: [...readOnlyPaths] };
 }
 
 /** Match native Codex's existing Git worktree/submodule metadata carveout. */
@@ -438,6 +389,17 @@ async function canonicalPath(path: string): Promise<string | undefined> {
   }
 }
 
+/** Optional host context can bind a root grant; unbound context grants no writes. */
+function localSandboxCwd(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  try {
+    const path = value.startsWith("file:") ? fileURLToPath(value) : value;
+    return isAbsolute(path) ? path : undefined;
+  } catch {
+    return;
+  }
+}
+
 function trustedSandboxState(extra: unknown): Record<string, unknown> {
   const request = record(extra);
   const direct = record(request?._meta)?.[CODEX_SANDBOX_STATE_META_CAPABILITY];
@@ -450,86 +412,61 @@ function trustedSandboxState(extra: unknown): Record<string, unknown> {
     direct !== undefined &&
     forwarded !== undefined &&
     !isDeepStrictEqual(direct, forwarded)
-  ) {
-    throw unsupportedParentSandbox(
-      "the parent supplied conflicting sandbox metadata",
-    );
-  }
+  )
+    rejectSandbox("the parent supplied conflicting sandbox metadata");
 
   const state = record(direct ?? forwarded);
-  if (!state) {
-    throw unsupportedParentSandbox(
-      "the host did not provide trusted parent sandbox metadata",
-    );
-  }
+  if (!state)
+    rejectSandbox("the host did not provide trusted parent sandbox metadata");
   return state;
 }
 
-/** Optional host context can bind a root grant; unbound context grants no writes. */
-function localSandboxCwd(value: unknown): string | undefined {
-  if (typeof value !== "string") return;
-  try {
-    const path = value.startsWith("file:") ? fileURLToPath(value) : value;
-    return isAbsolute(path) ? path : undefined;
-  } catch {
-    return;
-  }
+function sameRoot(grant: string, root: string): boolean {
+  return relative(toNamespacedPath(grant), toNamespacedPath(root)) === "";
+}
+
+// Filesystem aliases treat null as absent. Direct and forwarded metadata above do not.
+function filesystemOption(
+  snakeCase: unknown,
+  camelCase: unknown,
+  conflict: string,
+) {
+  if (
+    snakeCase != null &&
+    camelCase != null &&
+    !isDeepStrictEqual(snakeCase, camelCase)
+  )
+    rejectSandbox(conflict);
+  return snakeCase ?? camelCase;
 }
 
 function resolveGlobScanMaxDepth(
   filesystem: Record<string, unknown>,
 ): number | undefined {
-  const snakeCase = filesystem.glob_scan_max_depth;
-  const camelCase = filesystem.globScanMaxDepth;
-  if (
-    snakeCase != null &&
-    camelCase != null &&
-    !isDeepStrictEqual(snakeCase, camelCase)
-  ) {
-    throw unsupportedParentSandbox(
-      "the parent filesystem glob depth is conflicting",
-    );
-  }
-
-  const value = snakeCase ?? camelCase;
+  const value = filesystemOption(
+    filesystem.glob_scan_max_depth,
+    filesystem.globScanMaxDepth,
+    "the parent filesystem glob depth is conflicting",
+  );
   if (value == null) return undefined;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
-    throw unsupportedParentSandbox(
-      "the parent filesystem glob depth is invalid",
-    );
-  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)
+    rejectSandbox("the parent filesystem glob depth is invalid");
   return value;
 }
 
 function validateDenyMissingPathBehavior(entry: Record<string, unknown>): void {
-  const snakeCase = entry.missing_path_behavior;
-  const camelCase = entry.missingPathBehavior;
-  if (
-    snakeCase != null &&
-    camelCase != null &&
-    !isDeepStrictEqual(snakeCase, camelCase)
-  ) {
-    throw unsupportedParentSandbox(
-      "a parent filesystem denial has conflicting missing_path_behavior",
-    );
-  }
-  if (snakeCase != null || camelCase != null) {
-    throw unsupportedParentSandbox(
+  const behavior = filesystemOption(
+    entry.missing_path_behavior,
+    entry.missingPathBehavior,
+    "a parent filesystem denial has conflicting missing_path_behavior",
+  );
+  if (behavior != null)
+    rejectSandbox(
       "a parent filesystem denial with missing_path_behavior cannot be preserved",
     );
-  }
 }
 
-function isKnownFilesystemAccess(
-  value: unknown,
-): value is "read" | "write" | "deny" | "none" {
-  return (
-    value === "read" ||
-    value === "write" ||
-    value === "deny" ||
-    value === "none"
-  );
-}
+const filesystemAccess = new Set<unknown>(["read", "write", "deny", "none"]);
 
 function isValidSpecialPath(value: Record<string, unknown>): boolean {
   if (value.kind === "project_roots") {
@@ -550,12 +487,8 @@ function isValidSpecialPath(value: Record<string, unknown>): boolean {
   return false;
 }
 
-function hasGlobMetacharacters(value: string): boolean {
-  return /[*?\[\]]/.test(value);
-}
-
-function unsupportedParentSandbox(reason: string): DeepScanNonRetryableError {
-  return new DeepScanNonRetryableError(
-    `Deep Scan cannot safely start a worker: ${reason}.`,
+function rejectSandbox(reason: string): never {
+  throw new DeepScanNonRetryableError(
+    `Deep Scan cannot safely start a read-only worker: ${reason}.`,
   );
 }

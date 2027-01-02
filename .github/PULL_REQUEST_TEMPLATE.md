@@ -2,11 +2,18 @@
 
 ## Summary
 
-<!-- Describe the technical problem and outcome without identifying customers or private systems. -->
+<!-- What problem does this solve, and what can users or maintainers do after this change? Use public, synthetic examples. -->
 
 ## Changes
 
-<!-- Summarize the specific changes that reviewers should understand. -->
+<!-- Identify implementation decisions or affected interfaces that need reviewer attention. -->
+
+## Documentation
+
+<!-- Link the guides and examples you updated, or explain why no update is needed.
+Human authors and reviewers should check the root README.md overview and quick
+start. Agents should flag needed root README edits by section. For changes to
+https://learn.chatgpt.com/docs/security, name the page or workflow and suggest the edit. -->
 
 ## Testing
 

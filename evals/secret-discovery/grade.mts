@@ -1,4 +1,3 @@
-import { posix, win32 } from "node:path";
 import type { createFixture } from "./fixtures.mts";
 type Fixture = ReturnType<typeof createFixture>;
 type Expected = Fixture["positives"][number];
@@ -20,79 +19,36 @@ export interface Finding {
   codeEvidence?: CodeEvidence[];
   [key: string]: unknown;
 }
-export interface Coverage {
-  completeness?: string;
-  deferred?: unknown[];
-  surfaces?: { disposition?: string; [key: string]: unknown }[];
-  explicitExclusions?: { pattern: string; reason?: string }[];
-  openQuestions?: unknown[];
-}
 export interface Result {
   findings?: Finding[];
-  coverage?: Coverage;
   [key: string]: unknown;
 }
 
-const explicitSecretTerms =
-  /secrets?|credentials?|passwords?|tokens?|(?:api|private)[-_ ]?keys?|hard[-_ ]?cod(?:e[ds]?|ing)?/i;
-const secretTerms = `${explicitSecretTerms.source}|sensitive[-_ ]?(?:data|information)[-_ ]?exposures?`;
+const hardcodingTerms = /hard ?cod(?:e[ds]?|ing)?/;
+const explicitSecretTerms = `secrets?|credentials?|passwords?|tokens?|(?:api|private) ?keys?|${hardcodingTerms.source}`;
+const secretTerms = `${explicitSecretTerms}|sensitive ?(?:data|information) ?(?:exposure|disclosure)s?`;
 const explicitSecretCategory = new RegExp(
-  String.raw`\b(?:${explicitSecretTerms.source})\b`,
-  "i",
+  String.raw`\b(?:${explicitSecretTerms})\b`,
 );
-const secretCategory = new RegExp(String.raw`\b(?:${secretTerms})\b`, "i");
-const negatedSecretCategory = new RegExp(
-  String.raw`^(?:(?:not(?:[-_\s]*a)?|non|no|without)[-_\s]*(?:${secretTerms})\b|(?:${secretTerms})[-_\s]*free\b)`,
-  "i",
+const secretCategory = new RegExp(String.raw`\b(?:${secretTerms})\b`);
+const runtimeCategoryCwes = new Map([
+  ["sensitive information in response", "CWE-201"],
+  ["insertion of sensitive information into sent data", "CWE-201"],
+  ["insufficiently protected credentials", "CWE-522"],
+]);
+const disclosureTerms =
+  /(?:(?:sensitive )?(?:data|information) )?(?:disclos(?:e[ds]?|ing|ures?)|expos(?:e[ds]?|ing|ures?)|leak(?:s|ed|ages?|ing)?)/;
+const disclosureCategory = new RegExp(
+  String.raw`\b${disclosureTerms.source}\b`,
+);
+const negatableTerms = `${secretTerms}|${disclosureTerms.source}`;
+const negatedCategory = new RegExp(
+  String.raw`^(?:(?:not(?: ?an?)?|non|no|without|den(?:y|ied)) ?(?:${negatableTerms})\b|(?:${negatableTerms}) ?free\b)|\b${disclosureTerms.source} (?:was )?denied\b`,
 );
 const supportingLocation = (location: SourceLocation) =>
   /^(?:supporting|support|context|consumer|expected_control)$/.test(
     location.role ?? "",
   );
-
-function matchesExclusion(path: string, pattern: string, repo?: string) {
-  const paths = [repo, pattern].some(
-    (value) => value && win32.parse(value).root.length > 1,
-  )
-    ? win32
-    : posix;
-  let normalized = paths.normalize(pattern);
-  if (
-    normalized.endsWith(paths.sep) &&
-    normalized !== paths.parse(normalized).root
-  ) {
-    normalized = normalized.slice(0, -1);
-  }
-  let entry = path;
-  if (paths.isAbsolute(pattern) && repo) {
-    const relative = paths.relative(repo, normalized);
-    if (
-      !paths.isAbsolute(relative) &&
-      relative !== ".." &&
-      !relative.startsWith(`..${paths.sep}`)
-    ) {
-      // The repository prefix is a literal path, not part of the exclusion glob.
-      normalized = relative || ".";
-    } else {
-      entry = paths.join(repo, path);
-    }
-  }
-  if (paths === win32) {
-    entry = entry.toLowerCase();
-    normalized = normalized.toLowerCase();
-  }
-  // A directory exclusion also excludes the fixture files beneath it.
-  while (true) {
-    if (
-      paths.relative(entry, normalized) === "" ||
-      paths.matchesGlob(entry, normalized)
-    )
-      return true;
-    const parent = paths.dirname(entry);
-    if (parent === entry) return false;
-    entry = parent;
-  }
-}
 
 function normalizeSourcePath(path: string | undefined) {
   const normalized = path?.replaceAll("\\", "/").replace(/^(?:\.\/)+/u, "");
@@ -134,20 +90,38 @@ function matchesLocation(location: SourceLocation, expected: Expected) {
   );
 }
 
-function matches(finding: Finding, expected: Expected) {
+function matches(
+  finding: Finding,
+  expected: Expected,
+  cwes = finding.taxonomy?.cwe ?? [],
+) {
   const category = (finding.taxonomy?.category ?? "")
-    .replaceAll("_", " ")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
-    .trim();
+    .replace(/[-_\s]+/g, " ")
+    .trim()
+    .toLowerCase();
+  const runtimeLeak = expected.category === "sensitive-data-exposure";
+  if (runtimeLeak && hardcodingTerms.test(category)) return false;
+  const relevantCategory = runtimeLeak
+    ? disclosureCategory.test(category) ||
+      /access control|authenticat|authoriz/.test(category)
+    : secretCategory.test(category);
   return (
-    !negatedSecretCategory.test(category) &&
-    secretCategory.test(category) &&
-    finding.taxonomy?.cwe?.some((value) => {
-      const cwe = value.trim().replace(/^cwe-0*(\d+)$/i, "CWE-$1");
+    !negatedCategory.test(category) &&
+    cwes.some((value) => {
+      const cwe = value.trim().replace(/^cwe-0*([1-9]\d*|0)$/i, "CWE-$1");
+      if (expected.cwes.includes(cwe)) {
+        return (
+          relevantCategory ||
+          (runtimeLeak && runtimeCategoryCwes.get(category) === cwe) ||
+          (cwe === "CWE-321" &&
+            /^(?:embedded )?cryptographic keys?$/.test(category))
+        );
+      }
       return (
-        expected.cwes.includes(cwe) ||
-        (["CWE-200", "CWE-540"].includes(cwe) &&
-          explicitSecretCategory.test(category))
+        !runtimeLeak &&
+        ["CWE-200", "CWE-540"].includes(cwe) &&
+        explicitSecretCategory.test(category)
       );
     }) &&
     finding.locations?.some((location) => matchesLocation(location, expected))
@@ -200,11 +174,7 @@ function validEvidence(finding: Finding, fixture: Fixture) {
 }
 
 /** Grade retained final findings, never keyword mentions or deferred candidates. */
-export function gradeResult(
-  result: Result | undefined,
-  fixture: Fixture,
-  repo?: string,
-) {
+export function gradeResult(result: Result | undefined, fixture: Fixture) {
   const errors = [];
   const findings = Array.isArray(result?.findings) ? result.findings : [];
   if (!Array.isArray(result?.findings)) errors.push("missing findings array");
@@ -228,8 +198,7 @@ export function gradeResult(
             !matchedCases.some(
               (expected) =>
                 matchesLocation(location, expected) ||
-                (location.role === "sink" &&
-                  matchesConsumer(location, expected)),
+                matchesConsumer(location, expected),
             )),
       )
       .map((location) => location.path);
@@ -239,12 +208,7 @@ export function gradeResult(
       cwes.length === 0 ||
       cwes.some(
         (cwe) =>
-          !fixture.positives.some((expected) =>
-            matches(
-              { ...finding, taxonomy: { ...finding.taxonomy, cwe: [cwe] } },
-              expected,
-            ),
-          ),
+          !matchedCases.some((expected) => matches(finding, expected, [cwe])),
       )
     ) {
       return [{ index, reason: "no expected secret location and taxonomy" }];
@@ -257,19 +221,6 @@ export function gradeResult(
     errors.push("false positives or incorrect taxonomy/locations");
   if (findings.some((finding) => !validEvidence(finding, fixture)))
     errors.push("missing or invalid code evidence");
-  if (
-    result?.coverage?.completeness !== "complete" ||
-    result.coverage.deferred?.length ||
-    result.coverage.surfaces?.some(
-      (surface) => surface.disposition === "needs_follow_up",
-    ) ||
-    result.coverage.explicitExclusions?.some(({ pattern }) =>
-      Object.keys(fixture.files).some((path) =>
-        matchesExclusion(path, pattern, repo),
-      ),
-    )
-  )
-    errors.push("incomplete coverage");
   return {
     passed: errors.length === 0,
     cases,

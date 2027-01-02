@@ -1,34 +1,29 @@
 # Artifact Storage
 
-Apply this policy to plugin-managed scans and standalone artifact-producing skills. An explicitly SDK-owned workflow keeps its SDK-provided directories and existing artifact-writing and completion behavior; follow its existing instructions instead of this policy. Workers with bound artifact tools keep those narrow tools and may use their assigned scratch workspace only within the parent's effective filesystem permissions. Their canonical artifacts and original target remain read-only to ordinary execution. Record reproduction commands, relevant proof inputs, and observed results in the existing semantic validation evidence; do not reference disposable scratch files as retained artifacts.
+Apply this policy to plugin-managed scans and standalone artifact-producing skills. An explicitly SDK-owned workflow keeps its SDK-provided directories and existing artifact-writing and completion behavior; follow its existing instructions instead of this policy. Bound Deep workers submit results only through their assigned artifact tools. Keep the target and canonical results read-only to commands.
 
-An assigned worker scratch workspace requires a matching concrete filesystem grant or an unambiguous `/tmp` grant from the host. A read-only parent stays read-only. If the host exposes only an unresolved `TMPDIR` grant, the worker retains source-backed validation and records any runtime proof gap; the plugin does not infer the parent's temporary directory from its own environment. This does not change network access.
-
-Before assigning scratch, native preflight checks that the worker can create, read, and remove a small temporary file there under its verified permission profile. A blocked candidate is skipped in favor of another authorized location; if none work, the worker remains read-only. Transport and configuration failures retain their existing error behavior.
+Discovery workers may use their assigned scratch directory for offline validation. The host checks access under the worker profile before every launch. If the parent grants no usable directory, execution stays read-only. Scratch is reused on retries and resumes and follows scan or temporary-directory cleanup. Retain commands, inputs and results in validation evidence so the finding can be verified without scratch.
 
 ## Scan ownership
 
-For a full scan, obtain the authoritative `scanId` before creating artifacts. Standard uses `start_codex_security_standard_scan`; a headless Diff without a scan uses `start_codex_security_prompt_only_scan` with its exact target, `mode: "diff"`, `scope: "."` and `diffTarget`. Deep uses its existing coordinator. Preserve an existing scan and handoff token. If the required MCP is unavailable or the selected baseline is unsupported, report the blocker; do not fall back to shell-authored canonical files. These rules take precedence over older terminal file-authoring fallbacks.
+For a full scan, choose a scan root whose resolved path is valid UTF-8. Obtain the authoritative `scanId` and directory using the selected scan runtime instructions before creating artifacts. Preserve the existing scan and handoff token. Report an unavailable required tool or unsupported baseline without creating a replacement scan or substituting another writer.
 
 Keep structured outputs on their existing tools: inventories, candidate discovery, validation, attack paths, semantic drafts, checkpoints and completion. Canonical results and recovery checkpoints are persistent even while a scan is running. Never use the supplemental file tool to replace them or generate `report.md`.
 
 ## Supplemental files
 
-Use the existing plugin MCP's `save_codex_security_artifact` and `read_codex_security_artifact` for standalone Markdown, optional finding write-ups, hardening documents/diagrams, validation evidence and retained helper output. The host derives a scan's root-level `threatmodel.md` from its canonical `threatModel`; submit that model through the existing semantic draft tool instead of authoring a second document. Do not write retained supplemental files with shell redirection, `apply_patch`, Python or other ordinary file-writing tools.
+Use the existing plugin MCP's `save_codex_security_artifact` and `read_codex_security_artifact` for standalone Markdown, optional finding write-ups, hardening documents/diagrams, validation evidence and retained helper output. The host derives a scan's root-level `threatmodel.md` from its canonical `threatModel`; submit that model through the existing semantic draft tool instead of authoring a second document. Do not write retained supplemental files with shell redirection, `apply_patch` or other ordinary file-writing tools.
 
 Identify the owner with exactly one of:
 
 - `scanId` and the current `handoffClaimToken` when required, for a running scan;
 - `targetPath`, for a standalone phase or a derived document requested after a scan completes. Use the authorized repository or input-document directory. This creates a target-bound artifact collection without starting a scan. Never invent a scan ID.
 
-Select `storage` explicitly:
+Choose `persistent` for documents and evidence that must survive the scan. Choose `temporary` for disposable staging and execution output. The temporary directory must resolve to a valid UTF-8 path outside the target repository. Keep temporary paths out of canonical findings and coverage.
 
-- `persistent`: retained documents/evidence under the authoritative scan directory or standalone collection. The default root is `$CODEX_SECURITY_STATE_DIR/scans`, or `$CODEX_HOME/state/plugins/codex-security/scans` when no state override is set; `CODEX_HOME` defaults to `~/.codex`. The existing `CODEX_SECURITY_SCAN_ROOT` override still takes precedence for plugin-created output. If the default workbench state is unwritable, retained artifacts follow its temporary fallback state's `scans` directory and can be removed by OS temporary-directory cleanup. Preserve an existing scan's saved path, including older temporary paths.
-- `temporary`: disposable staging and execution output in a context-specific OS temporary directory. Standalone temporary saves and reads do not create or require the persistent collection. It is not part of the completed result and must not be referenced from canonical findings or coverage. It can disappear independently of retained files.
+Relative storage overrides resolve from the plugin directory, matching the workbench, regardless of the MCP launch directory. For standalone artifacts, choose a scan root whose resolved path is valid UTF-8. On POSIX, `CODEX_SECURITY_SCAN_ROOT` preserves trailing whitespace. A value with leading padding is trimmed. Use an absolute path or a `./` prefix for a relative directory name that begins with whitespace.
 
-Relative storage overrides resolve from the plugin directory, matching the workbench, regardless of the MCP launch directory.
-
-Omit `path`, `content` and `sourcePath` to prepare the selected directory. Use the returned `directory`; never construct or guess the physical path. A save with a file requires `path` plus exactly one of `content` or `sourcePath`.
+To prepare the directory, omit `path`, `content` and `sourcePath`. Use the `directory` returned by the tool. To save a file, supply `path` and exactly one of `content` or `sourcePath`.
 
 Example for a running scan:
 
@@ -50,13 +45,11 @@ For standalone/legacy mutable ledgers, use the save tool to replace their comple
 
 ## Threat-model cache and completed results
 
-For a standalone repository threat model, use `targetPath: <repo_root>`, `storage: "persistent"`, `path: "threatmodel.md"`. Read a shared cached file only when the threat-model workflow allows cache reuse and its exact repository/version footer matches; if the new filename is absent, the legacy `threat_model.md` may be read under the same rules. For a running scan, retain the selected text as `{ "format": "markdown", "content": "<exact Markdown>" }` in its canonical `threatModel`, using an early `complete: false` semantic checkpoint with partial coverage. The host writes `<scan_dir>/threatmodel.md` from that content. Preserve the workflow's conditions that forbid reading or replacing the shared cache; saving or exporting a scan's model does not authorize a cache update.
+For a standalone repository threat model, use `targetPath: <repo_root>`, `storage: "persistent"`, `path: "threatmodel.md"`. Read a shared cached file only when the threat-model workflow allows cache reuse and its exact repository/version footer matches; if the new filename is absent, the legacy `threat_model.md` may be read under the same rules. For a running scan, retain the selected text as `{ "format": "markdown", "content": "<exact Markdown>" }` in its canonical `threatModel`, using an early `complete: false` semantic checkpoint with the reviewed surfaces and pending work. The host writes `<scan_dir>/threatmodel.md` from that content. Preserve the workflow's conditions that forbid reading or replacing the shared cache; saving or exporting a scan's model does not authorize a cache update.
 
 End each shared threat model with these two lines:
 
 - `Repository: <stable target identity from scan-contract.md>`
 - `Version: <revision for an immutable Git tree; snapshot digest otherwise>`
 
-Completed/sealed scan files cannot be edited through the save tool. For later write-ups or hardening requests, use the standalone target collection and link those returned files separately. Preserve the original result and its references. Temporary cleanup must not remove retained files or recovery checkpoints. The save tool publishes running-scan files under the same completion lock as finalization; surface a stopped/sealed-scan rejection and preserve existing output.
-
-Worker scratch is retained across resumed turns and retries so builds and harnesses can be reused. Scratch beside scan artifacts follows the scan directory lifecycle; scratch in the host temporary directory is disposable and follows host temporary-directory cleanup. Workers must save sufficient commands, inputs, and results in their existing validation evidence to make the finding understandable after scratch is removed.
+Completed/sealed scan files cannot be edited through the save tool. For a workbench Generate request, save or register the patch with `set_codex_security_finding_remediation` using `state: "generated"`. For later write-ups or hardening requests, use the standalone target collection and link those returned files separately. Preserve the original result and its references. Temporary cleanup must not remove retained files or recovery checkpoints. The save tool publishes running-scan files under the same completion lock as finalization; surface a stopped/sealed-scan rejection and preserve existing output.

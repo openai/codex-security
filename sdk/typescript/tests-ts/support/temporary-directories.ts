@@ -1,7 +1,8 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { setTimeout } from "node:timers/promises";
 import { join } from "node:path";
-import { rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import {
   createTemporaryDirectories,
   temporaryDirectory as createPluginTemporaryDirectory,
@@ -16,12 +17,32 @@ export async function removeTemporaryDirectory(path: string): Promise<void> {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EBUSY" || attempt === 10)
         throw error;
-      await Bun.sleep(100 * (attempt + 1));
+      await setTimeout(100 * (attempt + 1));
     }
   }
 }
 
 export { createTemporaryDirectories };
+
+async function prepareRepositoryDirectories(root: string) {
+  const repository = join(root, "repository");
+  await mkdir(repository);
+  return { root, repository };
+}
+
+async function prepareRuntimeDirectories(root: string) {
+  const { repository } = await prepareRepositoryDirectories(root);
+  const codexHome = join(root, "codex-home");
+  await mkdir(codexHome, { mode: 0o700 });
+  return { root, repository, codexHome };
+}
+
+export async function prepareScanDirectories(root: string) {
+  const directories = await prepareRuntimeDirectories(root);
+  const scanDir = join(directories.root, "scan");
+  await mkdir(scanDir, { mode: 0o700 });
+  return { ...directories, scanDir };
+}
 
 export function createApiTestFixtures(
   prefix = "codex-security-api-",
@@ -31,13 +52,30 @@ export function createApiTestFixtures(
     canonicalize,
     removeTemporaryDirectory,
   );
+  function temporaryDirectory(directoryPrefix = prefix): Promise<string> {
+    return temporaryDirectories.create(directoryPrefix);
+  }
+
   return {
     temporaryDirectories,
     cleanup: temporaryDirectories.cleanup,
-    temporaryDirectory(directoryPrefix = prefix): Promise<string> {
-      return temporaryDirectories.create(directoryPrefix);
-    },
+    temporaryDirectory,
+    repositoryDirectories: async () =>
+      prepareRepositoryDirectories(await temporaryDirectory()),
+    runtimeDirectories: async () =>
+      prepareRuntimeDirectories(await temporaryDirectory()),
+    scanDirectories: async () =>
+      prepareScanDirectories(await temporaryDirectory()),
   };
+}
+
+export function useTestDirectory(
+  afterEach: (cleanup: () => Promise<void>) => void,
+  ...options: Parameters<typeof createApiTestFixtures>
+) {
+  const { temporaryDirectory, cleanup } = createApiTestFixtures(...options);
+  afterEach(cleanup);
+  return temporaryDirectory;
 }
 
 export function temporaryDirectory(
@@ -45,6 +83,17 @@ export function temporaryDirectory(
   canonicalize = true,
 ): Promise<string> {
   return createPluginTemporaryDirectory(prefix, canonicalize);
+}
+
+export async function scopedTemporaryDirectory(
+  prefix: string,
+  canonicalize = true,
+) {
+  const path = await temporaryDirectory(prefix, canonicalize);
+  return {
+    path,
+    [Symbol.asyncDispose]: () => removeTemporaryDirectory(path),
+  };
 }
 
 export function createTemporaryDirectoriesSync(canonicalize = false) {

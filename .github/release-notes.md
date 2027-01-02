@@ -1,45 +1,37 @@
-<!-- release-version: 0.2.0 -->
+<!-- release-version: 0.17.0 -->
 
 <!-- release-section: highlights:start -->
 
 ## Highlights
 
-- Threat models are now saved with Standard, Deep, and Diff scan results and
-  generated security policies. Export a saved model without another model call
-  using `codex-security export --artifact threat-model` or the SDK's
-  `exportArtifact` helper.
-  ([#1133](https://github.com/openai/codex-security/pull/1133))
-- Scans now check for exposed credentials in source code, including unused code
-  and tests, and distinguish suspected exposures from placeholders. This check
-  runs offline, without trying discovered credentials against a service.
-  ([#1134](https://github.com/openai/codex-security/pull/1134))
-- Use `--model` and `--effort` when generating patches, validating findings,
-  verifying fixes, or matching and comparing saved scans. Deep Scan workers and
-  patches generated during a scan also respect your selected service tier.
-  ([#1143](https://github.com/openai/codex-security/pull/1143),
-  [#1238](https://github.com/openai/codex-security/pull/1238),
-  [#1274](https://github.com/openai/codex-security/pull/1274))
-- Patch, validation, and fix-verification commands now respect custom model
-  providers and their authentication settings. Amazon Bedrock users get clearer
-  authentication errors and cost estimates for Daybreak Blue and Red. Eligible
-  OpenAI API-key users can select a Cyber access program for each scan.
-  ([#1131](https://github.com/openai/codex-security/pull/1131),
-  [#1187](https://github.com/openai/codex-security/pull/1187),
-  [#1188](https://github.com/openai/codex-security/pull/1188),
-  [#1185](https://github.com/openai/codex-security/pull/1185))
-- Scans include previously overlooked C++ headers (`.hh` and `.hxx`),
-  server-rendered templates (EJS, ERB, and PHTML), and Vyper source files when
-  selecting code to review.
-  ([#1079](https://github.com/openai/codex-security/pull/1079),
-  [#1197](https://github.com/openai/codex-security/pull/1197),
-  [#1306](https://github.com/openai/codex-security/pull/1306))
-- On Unix, scans check that the sandbox works before starting paid model calls.
-  Completed results are kept if you cancel follow-up work. CSV exports can now be
-  reimported without rejecting multiple occurrences of a finding or losing
-  leading apostrophes.
-  ([#1084](https://github.com/openai/codex-security/pull/1084),
-  [#1057](https://github.com/openai/codex-security/pull/1057),
-  [#1247](https://github.com/openai/codex-security/pull/1247))
+`cs patch --mode multi-pass` now applies the best reviewed patch even if every candidate scores below 7/10. The CLI shows the score and the judge’s full feedback in the terminal and in draft pull or merge requests. The [multi-pass skill](https://github.com/openai/codex-security/blob/npm-v0.17.0/docs/multi-pass.md#propose-a-patch-in-the-plugin) returns the reviewed diff and leaves your checkout unchanged.
+
+- **Saved findings.** Run `cs findings show OCCURRENCE_ID` in a terminal to preview the validation method, outcome, evidence and limitations. Check the scan report for the full details.
+- **Dependency investigations.** Validation instructions now tell agents to follow multiline imports and distinguish runtime aliases from type-only imports. Resuming an investigation preserves pending service lookups and the project each file belongs to.
+- **Finding evidence.** Standard and Deep scans now ask reviewers to trace distinct inputs to the same operation, verify each claimed effect and flag unresolved parser behavior in the report. A grouped finding should explain how each input reaches the reported effect.
+- **Scan scope and recovery.** New local scans recognize exclusions when the same file has a different spelling on disk. Deep Scan respects Git ignore rules in selected directories and preserves worker errors during recovery. Stopped scans retain findings with non-Latin identifiers.
+- **Progress and cost.** Worker events count once as saved logs catch up. Component costs use recorded usage, and token totals too large to report accurately are omitted.
+
+<details>
+<summary>How version checks changed for NuGet, RubyGems and Packagist</summary>
+
+`cs validate` now uses each ecosystem’s version rules to check OSV advisory ranges and lists of affected releases.
+
+**Before and after.** In this example, the OSV advisory saved in `run.sqlite` covers every release of `NuGet:Example.Codec` before `6.0.0`. The command is unchanged.
+
+```sh
+echo '{"package":"NuGet:Example.Codec","version":"6.0.0-rc.1"}' |
+  cs validate session is-version-affected --state run.sqlite --json-stdin
+```
+
+| Version checked | `affected` in 0.16.0  | `affected` in 0.17.0 |
+| --------------- | --------------------- | -------------------- |
+| `6.0.0-rc.1`    | `null` (inconclusive) | `true`               |
+| `6.0.0`         | `null` (inconclusive) | `false`              |
+
+To assess exposure, verify which build ran and whether your application can reach the vulnerable code.
+
+</details>
 
 <!-- release-section: highlights:end -->
 
@@ -47,28 +39,10 @@
 
 ## Upgrade notes
 
-- If your integration reads threat models, check `SecurityPolicyDraft.threatModelPath`
-  for `null` before opening the file. Policy generation now writes `threatmodel.md`
-  instead of `THREAT_MODEL.md`; use the returned path. Saved models can contain
-  Markdown (`format: "markdown"`, `content`) or the previous structured format, so
-  readers must handle both. Existing models remain readable and exportable
-  without migration.
-  ([#1133](https://github.com/openai/codex-security/pull/1133))
-- Findings service clients must send `Content-Type: application/json` to
-  `POST /v1/bulk/findings` and `POST /v1/dedupe-groups`. Missing or other content
-  types return HTTP 400 `invalid_request`. A charset parameter is accepted.
-  ([#1277](https://github.com/openai/codex-security/pull/1277))
-- Codex Security no longer masks diagnostic text that looks like credentials.
-  CLI output and saved error, publication, and patch-risk summaries can contain
-  sensitive values. Review them before sharing.
-  ([#1179](https://github.com/openai/codex-security/pull/1179))
-- SDK types and CLI schemas now accept any nonempty string for reasoning effort.
-  Update integrations that assume a fixed list. The chosen value must still be
-  supported by Codex and your model provider.
-  ([#1237](https://github.com/openai/codex-security/pull/1237))
-- Older CSV exports may have ambiguous leading apostrophes that cannot be
-  recovered from the CSV alone. Export the original saved results as JSON if you
-  need those exact values.
-  ([#1247](https://github.com/openai/codex-security/pull/1247))
+**Breaking change for multi-pass automation.** In 0.16.0, the CLI withheld patches below 7/10. In 0.17.0, `accepted` can include a lower score. If your workflow depends on the old threshold, run [multi-pass patching](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/cli.md#choose-a-patch-mode) in a clean, disposable checkout with `--json` and omit `--create-pr`. Check each accepted patch’s `score` and `feedback` before keeping or publishing the edits. To review a diff before applying it, use the plugin skill or the [resumable workflow](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/hosted-remediation.md#resumable-patches).
+
+- **Validation in CI.** Package reports distinguish a `blocked` investigation from `pending` checks that never started. Treat both as unresolved. The blocked advisory shows the reason and, when available, the affected scope and evidence.
+- **Automated patches.** `cs patch --create-pr` stops before pushing if GitHub or GitLab returns incomplete review data or a full page of 100 results without a match for the source project and commit. Inspect the branch’s open pull or merge requests before publishing the saved commit manually.
+- **GitHub Enterprise Server.** If you use `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN` for [draft patch reviews](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/cli.md#create-or-resume-a-draft-pull-request), set `GH_HOST` to the push host and HTTPS port or use a host-qualified `GH_REPO`.
 
 <!-- release-section: upgrades:end -->

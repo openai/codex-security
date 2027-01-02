@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://promptfoo.dev/config-schema.json
+# Shared by the entry points in sastbench/, which retain their file:// base path.
+description: "Codex Security triage-finding SastBench v0.1 eval"
+tags:
+  suite: sastbench-v0.1
+
+prompts:
+  - file://./prompts/sastbench-triage-request.txt
+
+providers:
+  - $ref: ./providers/sastbench.yaml
+
+extensions:
+  - file://./assertions/sastbench-metrics.mts:beforeAll
+  - file://./assertions/sastbench-metrics.mts:afterEach
+
+defaultTest:
+  assert:
+    - type: contains-json
+      value: file://../schemas/triage-result-v0.schema.json
+      metric: schema_valid
+    - type: javascript
+      value: file://./assertions/sastbench-verdict.mts
+      metric: strict_case_correct
+
+tests: file://./scripts/sastbench-lib.mts:generateTests
