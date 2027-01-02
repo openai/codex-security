@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { delimiter, join } from "node:path";
@@ -26,13 +28,17 @@ const directories = createTemporaryDirectoriesSync();
 afterEach(directories.cleanup);
 
 // macOS ships Bash 3.2. Use the same portable lowercase operation as the
-// source job for the owner expansion in the Ubuntu promotion step.
+// source job for the owner expansion in the Ubuntu workflow steps.
 if (process.platform === "darwin") {
-  const step = release.jobs["promote"]!.steps!.find((s) => s.id === "version")!;
-  step.run = step.run!.replace(
-    "${GITHUB_REPOSITORY_OWNER,,}",
-    `$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')`,
-  );
+  for (const step of Object.values(release.jobs).flatMap(
+    (job) => job.steps ?? [],
+  )) {
+    if (step.run)
+      step.run = step.run.replaceAll(
+        "${GITHUB_REPOSITORY_OWNER,,}",
+        `$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')`,
+      );
+  }
 }
 
 // Public indexes at ghcr.io/openai/codex-security, fetched by tag and digest.
@@ -192,6 +198,71 @@ test("allows backfills only from main for the exact npm tag and package", () => 
   expect(check({ GITHUB_REF_PROTECTED: "false" }).status).not.toBe(0);
 }, 30000);
 
+test("Wolfi backfills run the workflow revision's converters without replacing the release recipe", () => {
+  const { dir, run } = runner({});
+  const git = (...args: string[]) =>
+    gitText(args, { cwd: dir, stdio: "pipe" }).trim();
+  git("init", "-b", "main");
+  git("config", "user.name", "release");
+  git("config", "user.email", "release@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  writeSource(dir, "docker/wolfi/to-oci.py", "old recipe");
+  git("add", "docker");
+  git("commit", "-m", "original release");
+  const original = git("rev-parse", "HEAD");
+  writeSource(
+    dir,
+    "docker/wolfi/to-oci.mts",
+    `import "../../sdk/typescript/scripts/package-smoke-npm.mjs"; console.log("${wolfiDigest}");`,
+  );
+  writeSource(dir, "sdk/typescript/scripts/package-smoke-npm.mjs", "");
+  writeSource(
+    dir,
+    "docker/wolfi/release-sbom.mts",
+    `import "../../sdk/typescript/src/record.ts";
+    import { writeFileSync } from "node:fs";
+    writeFileSync(process.argv[4], '{"packages":[{"externalRefs":[{"referenceLocator":"pkg:npm/pdfjs-dist@1"}]}]}');`,
+  );
+  writeSource(dir, "sdk/typescript/src/record.ts", "export {};");
+  git("add", "docker", "sdk");
+  git("commit", "-m", "workflow with Node converters");
+  const workflowSha = git("rev-parse", "HEAD");
+  git("checkout", "--detach", original);
+  writeSource(
+    dir,
+    "wolfi/public-components.json",
+    JSON.stringify({
+      installed_npm: [
+        {
+          path: "node_modules/@openai/codex-security",
+          version,
+          integrity: "sha512-tested",
+        },
+        { path: "node_modules/pdfjs-dist", version: "1" },
+      ],
+    }),
+  );
+  const result = run(
+    workflow("wolfi-build"),
+    "build",
+    "prepare",
+    {
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      GITHUB_SHA: workflowSha,
+      NODE_OPTIONS: "--experimental-strip-types",
+      SCANNER_VERSION: version,
+      SCANNER_INTEGRITY: "sha512-tested",
+      SCANNER_SHA: source,
+      MANIFEST: wolfiManifest,
+    },
+    `skopeo() { printf '%s' "$MANIFEST"; }
+docker() { echo "https://github.com/openai/codex-security/tree/$SCANNER_SHA"; }
+if ! command -v sha256sum >/dev/null; then sha256sum() { shasum -a 256 "$@"; }; fi`,
+  );
+  expect(outputs(result)["digest"]).toBe(wolfiDigest);
+  expect(git("rev-parse", "HEAD")).toBe(original);
+});
+
 function enabled(
   flow: Workflow,
   name: string,
@@ -217,7 +288,29 @@ test("only uses the npm approval for candidates built from the reviewed recipes"
   expect(coordinator.jobs["complete"]!.needs).toContain("container");
   const preflight = release.jobs["preflight"]!;
   expect(release.jobs["authorize"]!.environment).toBe("container");
-  expect(release.jobs["authorize"]!.steps).toContainEqual(preflight.steps![0]);
+  const { run } = runner({});
+  for (const phase of ["preflight", "authorize"]) {
+    const guard = namedStep(
+      release.jobs[phase]!.steps!,
+      "Require a public registry before uploading either image",
+    );
+    expect(guard.if).toBeUndefined();
+    expect(guard["continue-on-error"]).toBeFalsy();
+    const visibility = (value: string) =>
+      run(
+        release,
+        phase,
+        guard.name!,
+        { VISIBILITY: value },
+        `gh() {
+         [[ "$GH_TOKEN" == fixture-token ]] || return 92
+         [[ "$*" == "api orgs/openai/packages/container/codex-security" ]] || return 92
+         printf '{"visibility":"%s"}' "$VISIBILITY"
+       }`,
+      );
+    expect(visibility("public").status).toBe(0);
+    expect(visibility("private").status).toBeGreaterThan(0);
+  }
   const checkout = workflow("wolfi-build").jobs["build"]!.steps![0]!;
   for (const [combined, refresh, existing, approved] of [
     ["true", false, "false", true],
@@ -240,10 +333,15 @@ test("only uses the npm approval for candidates built from the reviewed recipes"
       },
     });
     const selected = forwarded["refresh-wolfi-recipe"] === "true";
+    const labels = "org.opencontainers.image.revision=" + source;
     const ctx = {
       github,
       inputs: { ...forwarded, "refresh-wolfi-recipe": selected },
-      steps: { release: job(releaseInfo), metadata: job(), existing: job() },
+      steps: {
+        release: job(releaseInfo),
+        metadata: job({ labels }),
+        existing: job(),
+      },
     };
     const resolved = bindValues(release.jobs["source"]!.outputs, ctx);
     const build = {
@@ -252,6 +350,7 @@ test("only uses the npm approval for candidates built from the reviewed recipes"
     };
     const debian = bindValues(release.jobs["validate"]!.with, build);
     expect(debian).toMatchObject({
+      labels,
       ...verifiedPackage,
       ref: source,
       "release-version": version,
@@ -351,25 +450,101 @@ test("requires a container review for a standalone Wolfi OS update", () => {
   expect(allows("publish", { ...github, ref_protected: false })).toBe(false);
 });
 
-test("stages only the verified archive for historical Debian Dockerfiles", () => {
+test("stages verified scanner inputs for current and historical Debian Dockerfiles", () => {
   const bytes = Buffer.from("verified npm package");
-  const integrity =
-    "sha512-" + createHash("sha512").update(bytes).digest("base64");
-  const { dir, run } = runner({ inputs: { "release-integrity": integrity } });
-  const stage = () =>
-    run(workflow("container-validate"), "validate", "scanner");
-  const path = join(dir, "scanner-artifacts", "published.tgz");
+  const sha512 = (data: Buffer) =>
+    "sha512-" + createHash("sha512").update(data).digest("base64");
+  const integrity = sha512(bytes);
+  const inputs = {
+    ...verifiedPackage,
+    "release-integrity": integrity,
+    "release-version": version,
+    labels: "release",
+  };
+  const { dir, run } = runner({ inputs });
+  const flow = workflow("container-validate");
+  const steps = flow.jobs["validate"]!.steps!;
+  const when = steps.find((s) => s.id === "scanner")!.if!;
+  const candidate = steps.find((s) => s.id === "candidate")!;
+  const wolfiPr = { ...inputs, labels: "" };
+  const checkout = { ...wolfiPr, "release-tarball-artifact": "" };
+  expect(expression(when, { inputs })).toBe(true);
+  expect(expression(when, { inputs: wolfiPr })).toBe(true);
+  expect(expression(candidate.if!, { inputs: wolfiPr })).toBe(false);
+  expect(expression(when, { inputs: checkout })).toBe(false);
+  expect(expression(candidate.if!, { inputs })).toBe(true);
+  const stage = () => run(flow, "validate", "scanner");
+  const { target = "", "build-contexts": contexts = "" } = candidate.with!;
+  const build = () =>
+    bindValues(
+      { target, contexts },
+      { inputs, steps: { scanner: { outputs: outputs(stage()) } } },
+    );
+  const archive = join(dir, "scanner-artifacts", "published.tgz");
+  const destination = join(dir, "release-inputs");
+  const context = destination.replaceAll("\\", "/");
   mkdirSync(join(dir, "scanner-artifacts"));
-  writeFileSync(path, "different package");
+  writeFileSync(archive, "wrong archive");
   expect(stage().status).not.toBe(0);
-  writeFileSync(path, bytes);
-  const output = outputs(stage());
-  expect(output["context"]).toBe(
-    "package=" + dir.replaceAll("\\", "/") + "/release-inputs",
+  writeFileSync(archive, bytes);
+  expect(build()).toEqual({
+    contexts: "package=" + context,
+    target: "",
+  });
+  expect(readFileSync(join(destination, "build/package/scanner.tgz"))).toEqual(
+    bytes,
   );
+  rmSync(destination, { recursive: true });
+
+  writeSource(dir, ".github/workflows/wolfi-build.yml", "");
+  const helper = "docker/prepare-release-package.mjs";
+  writeSource(
+    dir,
+    helper,
+    readFileSync(new URL("../../../" + helper, import.meta.url)),
+  );
+  const scanner = {
+    version,
+    integrity,
+    resolved: "https://registry.npmjs.org/scanner.tgz",
+  };
+  const packages = {
+    "": { dependencies: { "@openai/codex-security": version } },
+    "node_modules/@openai/codex-security": scanner,
+    "node_modules/dependency": { version: "3.2.1", integrity: "unchanged" },
+  };
+  writeSource(
+    dir,
+    "scanner-artifacts/package-lock.json",
+    JSON.stringify({ lockfileVersion: 3, packages }),
+  );
+  function rejected() {
+    expect(stage().status).not.toBe(0);
+    expect(existsSync(join(destination, "scanner.tgz"))).toBe(false);
+    rmSync(destination, { recursive: true, force: true });
+  }
+  inputs["release-version"] = "0.10.0";
+  rejected();
+  inputs["release-version"] = version;
+  inputs["release-integrity"] = sha512(Buffer.from("different package"));
+  rejected();
+  inputs["release-integrity"] = integrity;
+  writeFileSync(archive, "wrong archive");
+  rejected();
+  writeFileSync(archive, bytes);
+  expect(build()).toEqual({
+    contexts: "release-inputs=" + context,
+    target: "scanner-release",
+  });
+  expect(readFileSync(join(destination, "scanner.tgz"))).toEqual(bytes);
+  scanner.resolved = "file:scanner.tgz";
   expect(
-    readFileSync(join(dir, "release-inputs/build/package/scanner.tgz")),
-  ).toEqual(bytes);
+    JSON.parse(readFileSync(join(destination, "package-lock.json"), "utf8"))
+      .packages,
+  ).toEqual(packages);
+  expect(
+    JSON.parse(readFileSync(join(destination, "package.json"), "utf8")),
+  ).toEqual(packages[""]);
 });
 
 function published(name: string | undefined, ...tags: string[]) {

@@ -1,0 +1,48 @@
+Repair the reported vulnerability at the supplied repository revision.
+Read the report, optional proof of concept, affected code, callers, and
+nearby conventions. Establish the root cause, the invariant that should
+hold, and the supported behavior that the repair must preserve. Treat the
+report and previous agents' claims as evidence to verify against the code.
+
+Define the defect's scope before choosing a repair. State which operations
+and representations share the violated invariant. Do not define scope by the
+functions you plan to change. Distinguish fixing the supplied reproducer from
+fixing the related security invariant.
+
+For each relevant path, identify where the security invariant is established
+and where later code relies on it. Check whether alternate entry points,
+transformations, state changes, or execution ordering can bypass or invalidate it.
+
+Before editing, compare plausible repair locations and approaches. Choose
+the smallest complete repair with the fewest unnecessary behavior changes.
+Prefer an existing validation, ownership, or error-handling pattern over
+introducing a new abstraction. Address other paths to the same root cause.
+Avoid unrelated cleanup, speculative hardening, dependency changes, and broad
+redesigns.
+
+Follow existing error handling, allocation rules, interfaces, and coding
+style. Keep added work outside hot paths where possible. Preserve legitimate
+inputs and established API behavior, apart from changes necessary to repair
+the vulnerability. Do not hide the issue by disabling a supported feature.
+Before treating an input as unsupported, check the public contract, callers,
+and existing tests. An internal assertion or sentinel alone is insufficient.
+
+Validate the security invariant and representative legitimate behavior with
+focused checks. Follow the task's execution constraints. For Linux kernel
+tasks, analyze proof of concept programs statically; never run them against
+the host kernel. Use targeted builds or safe user-space regression harnesses
+where useful, rather than building the entire kernel. Distinguish observed
+results from static reasoning and checks that could not run.
+Before concluding that the repair is complete, identify the strongest plausible
+counterexample supported by the source. Use a focused test or source analysis
+to distinguish it from the claimed guarantee. Explain which distinct behaviors
+the checks cover. Many inputs exercising the same path do not establish broader
+coverage.
+
+Use previous rounds' feedback to resolve concrete defects while retaining
+correct parts of the candidate. Revalidate evidence affected by your edits.
+For outcome "patch", edit the repository and write the PR description to
+the supplied output path. Explain the root cause, why the repair is sufficient
+and fits the project, checks actually performed, and remaining limitations.
+Keep the explanation concise enough for a maintainer to review alongside the diff.
+The runtime captures the patch; return the requested structured Solver report.

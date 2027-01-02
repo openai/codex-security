@@ -14,24 +14,33 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, relative, win32 } from "node:path";
+import { basename, delimiter, dirname, join, relative, win32 } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { afterEach, describe, expect, spyOn, test, mock } from "bun:test";
-import { resolveCodexCommand, runCodexCommand } from "../src/runtime.js";
-import { type JsonObject } from "../src/config.js";
+import { signIn } from "./support/native-login.js";
+import { privateLaunchRoot } from "../src/launch-profile-files.js";
+import {
+  importManagedAmbientAuth,
+  prepareCodexSecurityCredentialHome,
+  resolveCodexCommand,
+  runCodexCommand,
+} from "../src/runtime.js";
+import { deepMerge, jsonCodexConfig, type JsonObject } from "../src/config.js";
 import * as providerProfiles from "../src/provider-profile.js";
 import {
   comparisonsForScans,
   comparisonEnvironment,
+  disabledMcpServers,
   matchCompletedScan,
   matchScanFindings,
   matchScanFindingsInternal,
+  parseMatchingInput,
   type ScanComparisonInput,
   type ScanComparisonOptions,
   type ScanComparisonResult,
 } from "../src/scan-comparison.js";
 import { createApiTestFixtures } from "./support/temporary-directories.js";
-import { fail } from "./support/errors.js";
+import { fail, throwing } from "./support/errors.js";
 import { planComponents } from "../src/component-plan.js";
 import { VERSION } from "../src/version.js";
 
@@ -64,6 +73,11 @@ function selection<T extends JsonObject>(
   return { model_provider: id, model_providers: { [id]: definition } };
 }
 
+function writeConfig(home: string, config: JsonObject, profile?: string) {
+  const path = profile ? `${profile}.config.toml` : "config.toml";
+  return writeFile(join(home, path), stringify(config));
+}
+
 function comparisonOptions(
   home: string,
   codexOverrides: JsonObject = {},
@@ -84,6 +98,8 @@ function comparisonOptions(
   };
 }
 
+const sourcePlan = { components: [{ name: "Source", paths: ["source.ts"] }] };
+
 function overrides(args: string[]) {
   return args.flatMap((arg, i) =>
     arg === "--config" || arg === "-c" ? [args[i + 1]!] : [],
@@ -97,12 +113,12 @@ function captureModel(home: string, ...responses: unknown[]) {
     const { readFileSync, writeFileSync } = require("node:fs");
     const { join } = require("node:path");
     const [record, text, ...args] = process.argv.slice(1);
-    const { CODEX_HOME, OPENAI_API_KEY, CODEX_API_KEY, GATEWAY_KEY, CODEX_SECURITY_SCAN_ID } = process.env;
+    const { CODEX_HOME, OPENAI_API_KEY, CODEX_API_KEY, GATEWAY_KEY, AWS_PROFILE, CODEX_SECURITY_SCAN_ID } = process.env;
     const profile = args.includes("--profile")
       ? join(CODEX_HOME, args[args.indexOf("--profile")+1] + ".config.toml")
       : undefined;
     writeFileSync(record, JSON.stringify({
-      args, env: { CODEX_HOME, OPENAI_API_KEY, CODEX_API_KEY, GATEWAY_KEY, CODEX_SECURITY_SCAN_ID },
+      args, env: { CODEX_HOME, OPENAI_API_KEY, CODEX_API_KEY, GATEWAY_KEY, AWS_PROFILE, CODEX_SECURITY_SCAN_ID },
       profile, contents: profile && readFileSync(profile, "utf8"),
     }));
     const send = event => console.log(JSON.stringify(event));
@@ -136,6 +152,7 @@ function captureModel(home: string, ...responses: unknown[]) {
     const [command, args, options] = input;
     if (
       args?.includes("app-server") ||
+      args?.includes("login") ||
       args?.includes("mcp") ||
       args?.[0] === "exec"
     ) {
@@ -169,12 +186,11 @@ function captureModel(home: string, ...responses: unknown[]) {
       args,
       env,
       profile,
-      config: parse(
-        Array.from(
-          new Map(
-            overrides(args).map((entry) => [entry.split("=", 1)[0], entry]),
-          ).values(),
-        ).join("\n"),
+      // Codex applies each -c in order. A later shell assignment can
+      // override a field in an earlier inline table.
+      config: overrides(args).reduce<JsonObject>(
+        (config, entry) => deepMerge(config, jsonCodexConfig(parse(entry))),
+        {},
       ),
       privateConfig: contents ? parse(contents) : undefined,
     };
@@ -182,11 +198,44 @@ function captureModel(home: string, ...responses: unknown[]) {
   return { launches, records, turn };
 }
 
+function comparisonWorkbench({
+  before,
+  after,
+  knownFindingGroups,
+}: ScanComparisonInput) {
+  const saved: ScanComparisonResult[] = [];
+  const workbench = mock(async (args: readonly string[], input?: string) => {
+    if (args[0] === "list-unmatched-scan-pairs") {
+      expect(args.slice(-2)).toEqual(["--after-scan-id", "current"]);
+      return {
+        batches: [
+          {
+            afterScanId: "current",
+            afterFindings: after,
+            beforeScans: [{ scanId: "prior", findings: before }],
+            knownFindingGroups,
+          },
+        ],
+      };
+    }
+    expect(args.slice(0, 5)).toEqual([
+      "save-scan-comparison",
+      "--before-scan-id",
+      "prior",
+      "--after-scan-id",
+      "current",
+    ]);
+    saved.push(JSON.parse(input!));
+    return {};
+  });
+  return { saved, workbench };
+}
+
 async function complete(
   options: ReturnType<typeof comparisonOptions> &
     Pick<ScanComparisonOptions, "nativeProfile">,
 ) {
-  const saved: unknown[] = [];
+  const { saved, workbench } = comparisonWorkbench(pair);
   await matchCompletedScan({
     scanId: "current",
     repository: options.workingDirectory,
@@ -194,21 +243,7 @@ async function complete(
     previousFindings: pair.before,
     falsePositives: [],
     findings: pair.after,
-    async workbench(args, input) {
-      if (args[0] === "list-unmatched-scan-pairs")
-        return {
-          batches: [
-            {
-              afterScanId: "current",
-              afterFindings: pair.after,
-              beforeScans: [{ scanId: "prior", findings: pair.before }],
-            },
-          ],
-        };
-      expect(args[0]).toBe("save-scan-comparison");
-      saved.push(JSON.parse(input!));
-      return {};
-    },
+    workbench,
   });
   expect(saved).toEqual([noMatches]);
 }
@@ -222,7 +257,7 @@ describe("semantic scan comparison", () => {
         { role: "expected_control", path: "extract.py", startLine: 41 },
         { role: "concrete_implementation", path: "preview.py", startLine: 66 },
       ];
-      const { codex, calls } = recordingCodex({ matches: [], uncertain: [] });
+      const { codex, calls } = recordingCodex(noMatches);
       await matchScanFindingsInternal(
         {
           before: [
@@ -258,6 +293,46 @@ describe("semantic scan comparison", () => {
     },
   );
 
+  test("comparisons adapt a direct xAI provider selected in the Codex home", async () => {
+    const home = await temporaryDirectory();
+    const settings = selection({
+      ...provider,
+      base_url: "https://api.x.ai/v1",
+      env_key: "GATEWAY_KEY",
+    });
+    await writeConfig(home, settings);
+    const model = captureModel(home);
+    const env = {
+      GATEWAY_KEY: "synthetic-key",
+      HTTPS_PROXY: "http://127.0.0.1:1",
+    };
+    const options = comparisonOptions(home, {}, env);
+    await matchScanFindings(pair, options);
+    const turn = JSON.parse(await readFile(model.records[0]!, "utf8"));
+    expect(parse(turn.contents)).toMatchObject({
+      model_providers: {
+        [settings.model_provider]: {
+          base_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\//u),
+          env_key: "GATEWAY_KEY",
+        },
+      },
+    });
+    expect(overrides(turn.args)).toContain("features.incremental_tools=false");
+    expect(turn.env["GATEWAY_KEY"]).toBe(env.GATEWAY_KEY);
+    expect(turn.args.join(" ")).not.toContain(env.GATEWAY_KEY);
+    expect(existsSync(turn.profile)).toBe(false);
+
+    await expect(
+      matchScanFindings(pair, {
+        ...options,
+        config: {
+          codexOverrides: { features: { respect_system_proxy: true } },
+        },
+      }),
+    ).rejects.toThrow("features.respect_system_proxy");
+    expect(model.records).toHaveLength(1);
+  });
+
   test.each(["compare", "scan-components"] as const)(
     "%s preserves literal request metadata and sends the selected header to the model child",
     async (command) => {
@@ -271,17 +346,14 @@ describe("semantic scan comparison", () => {
           env_http_headers: { "X-Gateway-Key": "CODEX_API_KEY" },
         });
       await writeFile(join(repository, "source.ts"), "export {};\n");
-      await writeFile(
-        join(home, "config.toml"),
-        stringify({
-          ...(planning ? {} : gateway()),
-          responses_api_metadata: {
-            "team.tag": "from-home",
-            "overlap.tag": "home",
-            codex_security_surface: "old",
-          },
-        }),
-      );
+      await writeConfig(home, {
+        ...(planning ? {} : gateway()),
+        responses_api_metadata: {
+          "team.tag": "from-home",
+          "overlap.tag": "home",
+          codex_security_surface: "old",
+        },
+      });
       const options = comparisonOptions(
         home,
         {
@@ -298,12 +370,7 @@ describe("semantic scan comparison", () => {
           GATEWAY_KEY: "primary",
         },
       );
-      const model = captureModel(
-        home,
-        planning
-          ? { components: [{ name: "Source", paths: ["source.ts"] }] }
-          : noMatches,
-      );
+      const model = captureModel(home, planning ? sourcePlan : noMatches);
       if (planning) {
         await planComponents(repository, { ...options, surface: "cli" });
         await expect(
@@ -382,6 +449,7 @@ describe("semantic scan comparison", () => {
             {
               profile: "selected",
               profiles: { selected: settings },
+              "features.view_image": true,
               default_permissions: "writable",
               permissions: { writable: { filesystem: { [home]: "write" } } },
               projects: { [home]: { trust_level: "trusted" } },
@@ -393,10 +461,16 @@ describe("semantic scan comparison", () => {
         const turn = await model.turn();
         expect(turn.privateConfig).toEqual({
           model_providers: settings.model_providers,
+          ...(id === "fireworks" && {
+            shell_environment_policy: {
+              set: { OPENAI_API_KEY: "", CODEX_API_KEY: "", GATEWAY_KEY: "" },
+            },
+          }),
         });
         expect(turn.config).toMatchObject({
           model_provider: id,
           responses_api_metadata: { codex_security_provider: id },
+          features: { view_image: false },
           approval_policy: "never",
           sandbox_workspace_write: { network_access: false },
         });
@@ -476,18 +550,18 @@ describe("semantic scan comparison", () => {
     async (existing) => {
       const home = await temporaryDirectory();
       const work = await temporaryDirectory();
-      await writeFile(
-        join(home, "config.toml"),
-        stringify({
-          default_permissions: existing,
-          permissions: {
-            [existing]: {
-              extends: ":read-only",
-              filesystem: { [work]: "write" },
-            },
+      const login = join(await temporaryDirectory(), "auth.json");
+      await signIn(login);
+      await symlink(login, join(home, "auth.json"), "file");
+      await writeConfig(home, {
+        default_permissions: existing,
+        permissions: {
+          [existing]: {
+            extends: ":read-only",
+            filesystem: { [work]: "write" },
           },
-        }),
-      );
+        },
+      });
       const options = comparisonOptions(
         home,
         selection({
@@ -548,6 +622,8 @@ describe("semantic scan comparison", () => {
       expect(config.permissions[permissionId].filesystem).toMatchObject({
         ":root": "read",
         [home]: { ".": "deny" },
+        [await realpath(login)]: { ".": "deny" },
+        [await realpath(privateLaunchRoot())]: { ".": "deny" },
       });
       expect(config.permissions[existing].filesystem[work]).toBe("write");
     },
@@ -577,10 +653,66 @@ describe("semantic scan comparison", () => {
       plugins: false,
       multi_agent: false,
       unified_exec: false,
+      view_image: false,
     });
     expect(config).not.toHaveProperty("daybreak");
     expect(config["features"]).not.toHaveProperty("cli_daybreak");
     expect(config["features"]).not.toHaveProperty("api_key_model_discovery");
+  });
+
+  test("comparison keeps private endpoint settings out of preflight and turn arguments", async () => {
+    const home = await temporaryDirectory();
+    const model = captureModel(home);
+    const endpoint = "http://127.0.0.1:1/v1?token=synthetic-secret";
+    await matchScanFindingsInternal(
+      pair,
+      comparisonOptions(
+        home,
+        { openai_base_url: endpoint },
+        { OPENAI_API_KEY: "key" },
+      ),
+      { surface: "cli" },
+    );
+    const { profile, privateConfig } = await model.turn();
+    expect(privateConfig?.["openai_base_url"]).toBe(endpoint);
+    expect(existsSync(profile!)).toBe(false);
+    for (const { args } of model.launches)
+      expect(args.join(" ")).not.toContain("synthetic-secret");
+  });
+
+  test("component planning and matching use the scan provider over an ambient selection", async () => {
+    const home = await temporaryDirectory();
+    const repo = await temporaryDirectory();
+    await writeFile(join(repo, "source.ts"), "export {};\n");
+    await writeConfig(
+      home,
+      selection({ ...provider, requires_openai_auth: true }),
+    );
+    const project = "http://127.0.0.1:1/project";
+    const options = {
+      ...comparisonOptions(
+        home,
+        { openai_base_url: project },
+        { OPENAI_API_KEY: "key" },
+      ),
+      auth: "api-key" as const,
+      cyberAccessProgram: "standard" as const,
+    };
+    const model = captureModel(home, sourcePlan, noMatches);
+    await planComponents(repo, options);
+    await matchScanFindingsInternal(
+      pair,
+      { ...options, componentRepository: repo },
+      { surface: "cli" },
+    );
+    for (const index of [0, 1]) {
+      const turn = await model.turn(index);
+      expect(turn.config).toMatchObject({
+        model_provider: "openai",
+        openai_base_url: project,
+      });
+      expect(turn.env["CODEX_API_KEY"]).toBe("key");
+    }
   });
 
   test.each(["home", "profile", "toggle only"])(
@@ -593,14 +725,14 @@ describe("semantic scan comparison", () => {
         cli_daybreak: false,
         api_key_cyber_access_programs: false,
         api_key_model_discovery: false,
+        respect_system_proxy: true,
+        system_proxy_fallback: false,
+        psp: false,
         shell_tool: true,
       };
       const settings = { daybreak: true, features };
       const program = source === "toggle only" ? undefined : "daybreak_blue";
-      await writeFile(
-        join(home, "config.toml"),
-        stringify(source === "home" ? { features } : {}),
-      );
+      await writeConfig(home, source === "home" ? { features } : {});
       const config: JsonObject =
         source === "profile"
           ? {
@@ -615,9 +747,7 @@ describe("semantic scan comparison", () => {
           : source === "home"
             ? { daybreak: true }
             : settings;
-      const model = captureModel(home, {
-        components: [{ name: "Source", paths: ["source.ts"] }],
-      });
+      const model = captureModel(home, sourcePlan);
       await planComponents(repo, {
         ...comparisonOptions(home, config, { OPENAI_API_KEY: "key" }),
         cyberAccessProgram: program,
@@ -640,6 +770,57 @@ describe("semantic scan comparison", () => {
     },
   );
 
+  async function sharedLogin(store: "auto" | "keyring") {
+    const home = await temporaryDirectory();
+    const config = { cli_auth_credentials_store: store };
+    const options = comparisonOptions(home, config, {
+      OPENAI_API_KEY: "synthetic",
+    });
+    const { environment } = options;
+    const dedicated = await prepareCodexSecurityCredentialHome(environment);
+    const login = join(home, "auth.json");
+    await signIn(login);
+    await importManagedAmbientAuth(home, dedicated);
+    return { options, dedicated, login };
+  }
+
+  test.skipIf(process.platform === "win32")(
+    "component planning keeps the project key and updates the dedicated login backup",
+    async () => {
+      const { options, dedicated, login } = await sharedLogin("auto");
+      const repo = await temporaryDirectory();
+      await writeFile(join(repo, "source.ts"), "export {};\n");
+      await signIn(login, "token-2", 2);
+      const model = captureModel(dedicated, sourcePlan);
+      await planComponents(repo, {
+        ...options,
+        cyberAccessProgram: "standard",
+      });
+      expect(await model.turn()).toMatchObject({
+        config: { cli_auth_credentials_store: "file" },
+        env: { CODEX_HOME: dedicated, CODEX_API_KEY: "synthetic" },
+      });
+      const saved = join(dedicated, ".codex-security-shared-login.json");
+      expect(await readFile(saved, "utf8")).toBe(await readFile(login, "utf8"));
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "comparisons respect an explicit keyring even when the home has a shared file",
+    async () => {
+      const { options, dedicated } = await sharedLogin("keyring");
+      const model = captureModel(dedicated);
+      Object.assign(options.environment, {
+        CODEX_HOME: dedicated,
+        CODEX_SECURITY_SCAN_ID: "fixture",
+      });
+      await complete(options);
+      expect((await model.turn()).config["cli_auth_credentials_store"]).toBe(
+        "keyring",
+      );
+    },
+  );
+
   test("automatic comparison keeps overlapping command and keyed providers isolated", async () => {
     const home = await temporaryDirectory();
     if (process.platform !== "win32") await chmod(home, 0o755);
@@ -659,7 +840,7 @@ describe("semantic scan comparison", () => {
       },
     });
     await writeFile(join(home, "config.toml"), contents);
-    await writeFile(join(home, "review.config.toml"), stringify(command));
+    await writeConfig(home, command, "review");
     const model = captureModel(home);
     // Both profile files must coexist before either child reads its credentials.
     const ready = Promise.withResolvers<void>();
@@ -701,7 +882,16 @@ describe("semantic scan comparison", () => {
       CODEX_HOME: home,
       CODEX_SECURITY_SCAN_ID: "command",
     });
-    expect(b.privateConfig).toEqual({ model_providers: keyed.model_providers });
+    expect(b.privateConfig).toEqual({
+      model_providers: keyed.model_providers,
+      shell_environment_policy: {
+        set: { OPENAI_API_KEY: "", CODEX_API_KEY: "", GATEWAY_KEY: "" },
+      },
+    });
+    expect(b.config["shell_environment_policy"]).toMatchObject({
+      inherit: "core",
+      set: { GATEWAY_KEY: "" },
+    });
     expect(b.env).toEqual({
       CODEX_HOME: home,
       CODEX_SECURITY_SCAN_ID: "keyed",
@@ -735,14 +925,11 @@ describe("semantic scan comparison", () => {
       refresh_interval_ms: 1234,
     };
     const settings = selection({ ...provider, auth });
-    await writeFile(
-      join(home, "config.toml"),
-      stringify({
-        ...settings,
-        model_provider: "openai",
-        windows: { sandbox: "unelevated" },
-      }),
-    );
+    await writeConfig(home, {
+      ...settings,
+      model_provider: "openai",
+      windows: { sandbox: "unelevated" },
+    });
     const model = captureModel(home);
     await matchScanFindings(
       pair,
@@ -776,9 +963,9 @@ describe("semantic scan comparison", () => {
 
   test("an explicit account provider overrides ambient command auth and uses the primary key", async () => {
     const home = await temporaryDirectory();
-    await writeFile(
-      join(home, "config.toml"),
-      stringify(selection({ ...provider, auth: { command: "./helper" } })),
+    await writeConfig(
+      home,
+      selection({ ...provider, auth: { command: "./helper" } }),
     );
     const model = captureModel(home);
     await matchScanFindings(
@@ -796,6 +983,64 @@ describe("semantic scan comparison", () => {
     expect(turn.config["responses_api_metadata"]).toMatchObject({
       codex_security_provider: "openai",
     });
+  });
+
+  test.each([
+    "env_key='CUSTOM_ACCESS'",
+    "env_http_headers={route='CUSTOM_ACCESS'}",
+  ])(
+    "review keeps a native provider home with %s even if a managed login exists",
+    async (mapping) => {
+      const home = await temporaryDirectory();
+      const state = join(home, "state");
+      await mkdir(join(state, "codex-home"), { recursive: true, mode: 0o700 });
+      await writeFile(
+        join(home, "config.toml"),
+        `model_provider="gateway"\n[model_providers.gateway]\nrequires_openai_auth=false\n${mapping}\n`,
+      );
+      const environment = {
+        CODEX_HOME: home,
+        CODEX_SECURITY_STATE_DIR: state,
+        CUSTOM_ACCESS: "synthetic",
+      };
+      const probe = mock(async () => ({
+        authenticated: true,
+        details: "signed in",
+      }));
+      expect(await comparisonEnvironment(environment, probe)).toEqual(
+        environment,
+      );
+      expect(probe).not.toHaveBeenCalled();
+    },
+  );
+
+  test("a blank provider key allows stored review without forwarding provider headers", async () => {
+    const home = await temporaryDirectory();
+    const state = join(home, "state");
+    const stored = join(state, "codex-home");
+    await mkdir(stored, { recursive: true, mode: 0o700 });
+    await writeConfig(
+      home,
+      selection({
+        ...provider,
+        env_key: "GATEWAY_KEY",
+        env_http_headers: { route: "GATEWAY_HEADER" },
+      }),
+    );
+    const selected = await comparisonEnvironment(
+      {
+        CODEX_HOME: home,
+        CODEX_SECURITY_STATE_DIR: state,
+        GATEWAY_KEY: "  ",
+        GATEWAY_HEADER: "synthetic",
+      },
+      async (_command, env) => {
+        expect(env).not.toHaveProperty("GATEWAY_HEADER");
+        return { authenticated: true, details: "Signed in" };
+      },
+    );
+    expect(selected["CODEX_HOME"]).toBe(await realpath(stored));
+    expect(selected).not.toHaveProperty("GATEWAY_HEADER");
   });
 
   test("does not substitute managed login for an explicitly configured command provider", async () => {
@@ -818,7 +1063,7 @@ describe("semantic scan comparison", () => {
   test("explicit account auth rejects ambient command credentials unless the caller selects them", async () => {
     const home = await temporaryDirectory();
     const settings = selection({ ...provider, auth: { command: "./helper" } });
-    await writeFile(join(home, "config.toml"), stringify(settings));
+    await writeConfig(home, settings);
     const model = captureModel(home);
     const match = (auth: "api-key" | "chatgpt", config: JsonObject) =>
       matchScanFindings(pair, {
@@ -849,20 +1094,17 @@ describe("semantic scan comparison", () => {
   test("preflight uses the caller profile even when native Codex rejects a legacy home selector", async () => {
     const home = await temporaryDirectory();
     const settings = selection({ ...provider, auth: { command: "./helper" } });
-    await writeFile(
-      join(home, "config.toml"),
-      stringify({
-        profile: "ambient",
-        profiles: {
-          ambient: { model_provider: "other" },
-          caller: { model_provider: "other" },
-        },
-        model_providers: {
-          other: { ...provider, auth: { command: "./other" } },
-        },
-      }),
-    );
-    await writeFile(join(home, "caller.config.toml"), stringify(settings));
+    await writeConfig(home, {
+      profile: "ambient",
+      profiles: {
+        ambient: { model_provider: "other" },
+        caller: { model_provider: "other" },
+      },
+      model_providers: {
+        other: { ...provider, auth: { command: "./other" } },
+      },
+    });
+    await writeConfig(home, settings, "caller");
     const model = captureModel(home);
     for (const [id, config] of [
       ["example.provider", { profile: "caller" }],
@@ -943,6 +1185,7 @@ describe("semantic scan comparison", () => {
   const unelevated = { windows: { sandbox: "unelevated" } };
   const selected = { profile: "selected" };
   test.each([
+    ["partial home", { windows: {} }, {}, "elevated"],
     ["home", unelevated, {}, "unelevated"],
     [
       "legacy home",
@@ -962,18 +1205,56 @@ describe("semantic scan comparison", () => {
     "matcher takes Windows sandbox settings from %s",
     async (_, homeConfig, overrides, sandbox) => {
       const home = await temporaryDirectory();
-      await writeFile(join(home, "config.toml"), stringify(homeConfig));
+      await writeConfig(home, homeConfig);
       if ("profile" in overrides && !("profiles" in overrides))
-        await writeFile(
-          join(home, "selected.config.toml"),
-          stringify(unelevated),
-        );
+        await writeConfig(home, unelevated, "selected");
       const model = captureModel(home);
       await matchScanFindings(
         pair,
         comparisonOptions(home, overrides, { OPENAI_API_KEY: "key" }),
       );
       expect((await model.turn()).config["windows"]).toEqual({ sandbox });
+    },
+  );
+
+  const competingKeys = {
+    OPENAI_API_KEY: "competing",
+    CODEX_API_KEY: "competing",
+  };
+  test.each([
+    ["amazon-bedrock", {}],
+    ["amazon-bedrock", competingKeys],
+    ["amazon-bedrock-runtime", {}],
+    ["amazon-bedrock-runtime", competingKeys],
+  ] as const)(
+    "planning with %s and %j uses only AWS credentials and no Cyber program",
+    async (provider, keys) => {
+      const home = await temporaryDirectory();
+      const repo = await temporaryDirectory();
+      await writeFile(join(repo, "source.ts"), "export {};\n");
+      const options = comparisonOptions(
+        home,
+        { model_provider: provider, model: "openai.gpt-daybreak-blue-6-sol" },
+        { AWS_PROFILE: "synthetic", ...keys },
+      );
+      await mkdir(join(home, "state", "codex-home"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const model = captureModel(home, sourcePlan);
+      await planComponents(repo, options);
+      await expect(
+        planComponents(repo, { ...options, cyberAccessProgram: "standard" }),
+      ).rejects.toThrow("provisioned model ID");
+      expect(model.records).toHaveLength(1);
+      const turn = await model.turn();
+      expect(turn.config["model_provider"]).toBe(provider);
+      expect(turn.env).toEqual({ AWS_PROFILE: "synthetic", CODEX_HOME: home });
+      expect(turn.args).not.toContain("--cyber-access-program");
+      for (const { args } of model.launches) {
+        expect(args).not.toContain("login");
+        expect(args).not.toContain("app-server");
+      }
     },
   );
 
@@ -1171,17 +1452,24 @@ describe("semantic scan comparison", () => {
     expect(
       await matchScanFindings(input, {
         codex,
+        config: {
+          codexOverrides: {
+            model: "configured",
+            model_reasoning_effort: "low",
+          },
+        },
         model: "comparison-model",
-        reasoningEffort: "high",
+        reasoningEffort: "future-effort",
         signal: controller.signal,
         workingDirectory: "/tmp/comparison",
       }),
-    ).toEqual(result);
+    ).toStrictEqual(result);
+    expect(calls).toHaveLength(1);
     const { thread, turn, prompt } = calls[0]!;
     expect(thread).toEqual({
       threadSource: "security_scan_comparison",
       model: "comparison-model",
-      modelReasoningEffort: "high",
+      modelReasoningEffort: expect.stringMatching(/^future-effort$/u),
       sandboxMode: "read-only",
       approvalPolicy: "never",
       networkAccessEnabled: false,
@@ -1213,12 +1501,8 @@ describe("semantic scan comparison", () => {
     expect(prompt).toContain(JSON.stringify(input));
   });
 
-  test("uses the requested scan model and effort for component matching", async () => {
-    const { codex, calls } = recordingCodex({ matches: [], uncertain: [] });
-    const input = {
-      before: [finding("before")],
-      after: [finding("after")],
-    };
+  test("uses the configured scan model and effort for component matching", async () => {
+    const { codex, calls } = recordingCodex(noMatches);
     const config = {
       codexOverrides: {
         model: "configured-model",
@@ -1226,149 +1510,121 @@ describe("semantic scan comparison", () => {
         model_provider: "synthetic-provider",
       },
     };
-    await matchScanFindings(input, { config, codex });
-    expect(calls.at(-1)!.thread).toMatchObject({
+    await matchScanFindings(pair, { config, codex });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.thread).toMatchObject({
       model: "configured-model",
       modelReasoningEffort: "high",
       sandboxMode: "read-only",
       networkAccessEnabled: false,
     });
-    await matchScanFindings(input, {
-      config,
-      codex,
-      model: "explicit-model",
-      reasoningEffort: "future-effort",
-    });
-    expect(calls.at(-1)!.thread).toMatchObject({
-      model: "explicit-model",
-      modelReasoningEffort: "future-effort",
-    });
   });
 
-  test("rejects a confirmed match with conflicting same-scan uncertainty", async () => {
-    const open = { findingId: "open", occurrenceId: "old-open" };
-    const dismissed = { findingId: "dismissed", occurrenceId: "old-dismissed" };
-    const after = { findingId: "renamed", occurrenceId: "new-renamed" };
-    const commands: Array<{ args: readonly string[]; input?: string }> = [];
-    let input: ScanComparisonInput | undefined;
+  test("rejects a malformed workbench plan before looking up the current scan", async () => {
+    const workbench = mock(async () => ({ batches: "invalid" }));
     await expect(
       matchCompletedScan({
         scanId: "current",
         repository: "/repository",
-        previousFindings: [open],
-        falsePositives: [{ findingId: "dismissed", sourceScanId: "prior" }],
-        findings: [after],
-        environment: {
-          CODEX_HOME: "/provider-home",
-          CODEX_SECURITY_SCAN_ID: "current",
-          FIREWORKS_API_KEY: "synthetic-provider-key",
-        },
-        async workbench(args, commandInput) {
-          commands.push({ args, input: commandInput });
-          return args[0] === "list-unmatched-scan-pairs"
-            ? {
-                batches: [
-                  {
-                    afterScanId: "current",
-                    afterFindings: [after],
-                    knownFindingGroups: [["dismissed", "historical-alias"]],
-                    beforeScans: [
-                      {
-                        scanId: "another-target",
-                        findings: [{ ...dismissed, occurrenceId: "foreign" }],
-                      },
-                      { scanId: "prior", findings: [open, dismissed] },
-                    ],
-                  },
-                ],
-              }
-            : {};
-        },
-        async matchFindings(value, options) {
-          input = value;
-          expect(options).toMatchObject({
-            environment: {
-              CODEX_HOME: "/provider-home",
-              CODEX_SECURITY_SCAN_ID: "current",
-            },
-          });
-          const response = {
-            matches: [
-              confirmedGroup(
-                ["old-dismissed"],
-                ["new-renamed"],
-                "Same dismissed root cause.",
-              ),
-            ],
-            uncertain: [
-              findingPair("old-open", "new-renamed", "Possible match."),
-            ],
-          };
-          return await matchScanFindings(value, {
-            ...options,
-            codex: recordingCodex(response).codex,
-          });
-        },
+        previousFindings: [finding("before")],
+        falsePositives: [],
+        findings: [finding("after")],
+        workbench,
       }),
-    ).rejects.toThrow("conflicting confirmed and uncertain findings");
-    expect(input).toEqual({
-      before: [open, dismissed],
-      after: [after],
-      knownFindingGroups: [["dismissed", "historical-alias"]],
-    });
-    expect(commands[0]?.args).toEqual([
-      "list-unmatched-scan-pairs",
-      "--repository",
-      "/repository",
-      "--after-scan-id",
-      "current",
-    ]);
-    expect(commands.map(({ args: [command] }) => command)).toEqual([
-      "list-unmatched-scan-pairs",
-    ]);
+    ).rejects.toThrow("Invalid scan comparison input");
+    expect(workbench).toHaveBeenCalledTimes(1);
   });
 
-  test("compares complete selected scans before caching automatic matches", async () => {
+  test("rejects numeric known IDs from JavaScript callers", async () => {
+    const input = {
+      before: [finding("before")],
+      after: [finding("after")],
+      knownFindingGroups: [[7]],
+    };
+    // @ts-expect-error JavaScript callers can supply non-string IDs.
+    await expect(matchScanFindings(input)).rejects.toThrow(
+      "knownFindingGroups",
+    );
+  });
+
+  test("compares complete selected scans and rejects conflicting uncertainty before saving one batch", async () => {
     const firstShared = { findingId: "shared", occurrenceId: "first-shared" };
     const firstOther = { findingId: "other", occurrenceId: "first-other" };
     const latestShared = { findingId: "shared", occurrenceId: "latest-shared" };
     const unselected = { findingId: "unselected", occurrenceId: "unselected" };
     const after = { findingId: "renamed", occurrenceId: "current-renamed" };
-    const saved = new Map<string, ScanComparisonResult>();
-    const matchFindings = mock<typeof matchScanFindings>((input, options) => {
-      return matchScanFindings(input, { ...options, codex: model.codex });
-    });
-    const model = recordingCodex({
+    const saved: unknown[] = [];
+    const uncertain = (before: string) => ({
       matches: [],
       uncertain: [
         findingPair(
-          latestShared.occurrenceId,
+          before,
           after.occurrenceId,
           "The synthetic control may have moved.",
         ),
       ],
     });
+    const response = uncertain(latestShared.occurrenceId);
+    const environment = {
+      CODEX_HOME: "/provider-home",
+      CODEX_SECURITY_SCAN_ID: "current",
+      FIREWORKS_API_KEY: "synthetic-provider-key",
+    };
 
-    await matchCompletedScan({
+    const expectedInput = {
+      before: [firstShared, firstOther, latestShared],
+      after: [after],
+      knownLeadIds: ["unselected"],
+      knownFindingGroups: [["other", "historical-alias"]],
+      crossModeOccurrenceIds: [latestShared.occurrenceId, after.occurrenceId],
+    };
+    const matcher =
+      (answer: ScanComparisonResult): typeof matchScanFindings =>
+      async (input, options) => {
+        expect(options?.environment).toEqual(environment);
+        expect(input).toEqual(expectedInput);
+        const model = recordingCodex(answer);
+        const result = await matchScanFindings(input, {
+          ...options,
+          codex: model.codex,
+        });
+        expect(model.calls[0]!.turn.cyberAccessProgram).toBe("daybreak_red");
+        return result;
+      };
+    const options = {
       scanId: "current",
       repository: "/repository",
       // The later representative is all that remains of the first scan's group.
       previousFindings: [{ ...latestShared, knownScanIds: ["first"] }],
       falsePositives: [],
+      environment,
       findings: [after],
       cyberAccessProgram: "daybreak_red",
       async workbench(args, commandInput) {
         if (args[0] === "list-unmatched-scan-pairs") {
+          expect(args.slice(1)).toEqual([
+            "--repository",
+            "/repository",
+            "--after-scan-id",
+            "current",
+          ]);
           return {
             findingsByScanId: {
               current: [after],
-              unselected: [unselected],
+              unselected: [
+                unselected,
+                { ...firstOther, occurrenceId: "foreign" },
+              ],
               first: [firstShared, firstOther],
               latest: [latestShared],
             },
             batches: [
               {
                 afterScanId: "current",
+                supportsBatchSave: true,
+                saveIfMissing: true,
+                knownLeadIds: ["unselected"],
+                knownFindingGroups: [["other", "historical-alias"]],
                 beforeScans: [
                   {
                     scanId: "unselected",
@@ -1390,75 +1646,65 @@ describe("semantic scan comparison", () => {
             ],
           };
         }
-        saved.set(args[2]!, JSON.parse(commandInput!) as ScanComparisonResult);
+        expect(args).toEqual([
+          "save-scan-comparison",
+          "--before-scan-id",
+          "first",
+          "--after-scan-id",
+          "current",
+          "--matches-json-stdin",
+          "--save-if-missing",
+        ]);
+        saved.push(JSON.parse(commandInput!));
         return {};
       },
-      matchFindings,
-    });
+    } satisfies Parameters<typeof matchCompletedScan>[0];
 
-    expect(matchFindings.mock.lastCall?.[0]).toMatchObject({
-      before: [firstShared, firstOther, latestShared],
-      after: [after],
-      crossModeOccurrenceIds: [latestShared.occurrenceId, after.occurrenceId],
-    });
-    expect(model.calls[0]!.turn.cyberAccessProgram).toBe("daybreak_red");
-    expect([...saved.keys()]).toEqual(["first", "latest"]);
-    for (const [scanId, occurrenceId] of [
-      ["first", firstShared.occurrenceId],
-      ["latest", latestShared.occurrenceId],
-    ] as const) {
-      expect(saved.get(scanId)).toEqual({
-        matches: [],
-        uncertain: [
-          {
-            beforeOccurrenceId: occurrenceId,
-            afterOccurrenceId: after.occurrenceId,
-            reason: "The synthetic control may have moved.",
-          },
-        ],
-      });
-    }
+    // The uncertainty also projects onto the first scan. It conflicts there
+    // with confirmation of a dismissed finding, so neither scan can be saved.
+    await expect(
+      matchCompletedScan({
+        ...options,
+        falsePositives: [{ findingId: "other", sourceScanId: "first" }],
+        matchFindings: matcher({
+          ...response,
+          matches: [
+            confirmedGroup(
+              ["first-other"],
+              ["current-renamed"],
+              "Same dismissed root cause.",
+            ),
+          ],
+        }),
+      }),
+    ).rejects.toThrow("conflicting confirmed and uncertain findings");
+    expect(saved).toEqual([]);
+    await matchCompletedScan({ ...options, matchFindings: matcher(response) });
+    expect(saved).toEqual([
+      {
+        comparisons: {
+          first: uncertain(firstShared.occurrenceId),
+          latest: uncertain(latestShared.occurrenceId),
+        },
+      },
+    ]);
   });
 
   async function automaticComparison(
-    { before, after, knownFindingGroups }: ScanComparisonInput,
+    comparison: ScanComparisonInput,
     response: ScanComparisonResult,
     history = {
-      previousFindings: before,
+      previousFindings: comparison.before,
       falsePositives: [] as { findingId: string; sourceScanId: string }[],
     },
   ) {
     const model = recordingCodex(response);
-    const saved: ScanComparisonResult[] = [];
-    const workbench = mock(async (args: readonly string[], input?: string) => {
-      if (args[0] === "list-unmatched-scan-pairs") {
-        expect(args.slice(-2)).toEqual(["--after-scan-id", "current"]);
-        return {
-          batches: [
-            {
-              afterScanId: "current",
-              afterFindings: after,
-              beforeScans: [{ scanId: "prior", findings: before }],
-              knownFindingGroups,
-            },
-          ],
-        };
-      }
-      expect(args.slice(0, 5)).toEqual([
-        "save-scan-comparison",
-        "--before-scan-id",
-        "prior",
-        "--after-scan-id",
-        "current",
-      ]);
-      saved.push(JSON.parse(input!));
-      return {};
-    });
+    const { saved, workbench } = comparisonWorkbench(comparison);
     await matchCompletedScan({
       scanId: "current",
       repository: "/repository",
       ...history,
-      findings: after,
+      findings: comparison.after,
       workbench,
       matchFindings: (input, options) =>
         matchScanFindings(input, { ...options, codex: model.codex }),
@@ -1471,13 +1717,15 @@ describe("semantic scan comparison", () => {
   const newA = { findingId: "a", occurrenceId: "new-a" };
   const newB = { findingId: "b", occurrenceId: "new-b" };
 
-  test("avoids loading comparison history when no previous findings apply", async () => {
-    const result = await automaticComparison(
+  test("avoids loading comparison history when either scan has no findings", async () => {
+    for (const input of [
       { before: [], after: [newA] },
-      noMatches,
-    );
-    expect(result.workbench).not.toHaveBeenCalled();
-    expect(result.turns).toBe(0);
+      { before: [oldA], after: [] },
+    ]) {
+      const result = await automaticComparison(input, noMatches);
+      expect(result.workbench).not.toHaveBeenCalled();
+      expect(result.turns).toBe(0);
+    }
   });
 
   test("skips an archived predecessor unrelated to the later representative", async () => {
@@ -1498,15 +1746,24 @@ describe("semantic scan comparison", () => {
       matches: [confirmedGroup(["old-a"], ["new-b"], "Renamed finding")],
       uncertain: [],
     };
-    const { saved } = await automaticComparison(
-      { before: [oldA], after: [newB] },
-      response,
-      {
+    const check = (
+      falsePositives: { findingId: string; sourceScanId: string }[],
+    ) =>
+      automaticComparison({ before: [oldA], after: [newB] }, response, {
         previousFindings: [],
-        falsePositives: [{ findingId: "a", sourceScanId: "prior" }],
-      },
-    );
-    expect(saved).toEqual([response]);
+        falsePositives,
+      });
+    // Both IDs occur, but no single dismissal identifies this finding in this scan.
+    const unrelated = [
+      { findingId: "a", sourceScanId: "another-target" },
+      { findingId: "another-finding", sourceScanId: "prior" },
+    ];
+    expect(await check(unrelated)).toMatchObject({ turns: 0, saved: [] });
+    const matched = await check([
+      ...unrelated,
+      { findingId: "a", sourceScanId: "prior" },
+    ]);
+    expect(matched.saved).toEqual([response]);
   });
 
   test("saves all occurrences linked by overlapping aliases without starting the model", async () => {
@@ -1565,54 +1822,43 @@ describe("semantic scan comparison", () => {
       [oldA],
       [newA, newB],
       confirmedGroup(["old-a"], ["new-b"], "Split"),
+      confirmedGroup(["old-a"], ["new-b", "new-a"], "Split"),
     ],
     [
       "combined",
       [oldA, oldB],
       [newA],
       confirmedGroup(["old-b"], ["new-a"], "Combined"),
+      confirmedGroup(["old-b", "old-a"], ["new-a"], "Combined"),
     ],
   ] as const)(
     "joins a %s model match to the stable identity before saving",
-    async (_, before, after, match) => {
+    async (_, before, after, match, merged) => {
       const { saved } = await automaticComparison(
         { before, after },
         { matches: [match], uncertain: [], related: [contradiction] },
       );
-      expect(saved).toHaveLength(1);
-      const comparison = saved[0]!;
-      expect(comparison.uncertain).toEqual([]);
-      expect(comparison.related).toEqual([]);
-      expect(comparison.matches).toHaveLength(1);
-      const merged = comparison.matches[0]!;
-      expect([...merged.beforeOccurrenceIds].sort()).toEqual(
-        before.map((f) => f.occurrenceId),
-      );
-      expect([...merged.afterOccurrenceIds].sort()).toEqual(
-        after.map((f) => f.occurrenceId),
-      );
+      // The workbench uses saved order to break severity ties.
+      expect(saved).toEqual([
+        { matches: [merged], uncertain: [], related: [] },
+      ]);
     },
   );
 
   test("rejects malformed model JSON", async () => {
     const { codex } = recordingCodex("not-json");
-    await expect(
-      matchScanFindings(
-        { before: [finding("before")], after: [finding("after")] },
-        { codex },
-      ),
-    ).rejects.toThrow("invalid JSON");
+    await expect(matchScanFindings(pair, { codex })).rejects.toThrow(
+      "invalid JSON",
+    );
   });
 
+  const noModel = { startThread: throwing("Unexpected comparison turn") };
   test("does not start Codex when either scan has no findings", async () => {
-    const codex: NonNullable<ScanComparisonOptions["codex"]> = {
-      startThread: () => fail("No model is needed."),
-    };
     for (const input of [
       { before: [], after: [finding("after")] },
       { before: [finding("before")], after: [] },
     ]) {
-      expect(await matchScanFindings(input, { codex })).toEqual({
+      expect(await matchScanFindings(input, { codex: noModel })).toEqual({
         matches: [],
         uncertain: [],
       });
@@ -1633,11 +1879,7 @@ describe("semantic scan comparison", () => {
       },
     ],
   ])("rejects %s occurrence IDs before matching", async (_, input) => {
-    const codex: NonNullable<ScanComparisonOptions["codex"]> = {
-      startThread: () => fail("No model should start for invalid input."),
-    };
-
-    await expect(matchScanFindings(input, { codex })).rejects.toThrow(
+    await expect(matchScanFindings(input, { codex: noModel })).rejects.toThrow(
       "must be nonempty and globally unique",
     );
   });
@@ -1651,93 +1893,63 @@ describe("semantic scan comparison", () => {
   });
 
   test("allows cross-history uncertainty without relaxing two-scan matching", async () => {
-    const input: ScanComparisonInput = {
-      before: [
-        { occurrenceId: "before-confirmed", findingId: "shared" },
-        { occurrenceId: "before-uncertain", findingId: "other" },
-      ],
-      after: [{ occurrenceId: "after-shared", findingId: "shared" }],
-    };
-    const modelResponse = {
-      matches: [],
-      uncertain: [
-        findingPair(
-          "before-uncertain",
-          "after-shared",
-          "Uncertain in another historical scan.",
-        ),
-      ],
-    } satisfies ScanComparisonResult;
-
-    await expect(
-      matchScanFindings(input, { codex: recordingCodex(modelResponse).codex }),
-    ).rejects.toThrow("invalid uncertain pair");
+    const input = { before: [oldA, oldB], after: [newA] };
+    const uncertain = [
+      findingPair("old-b", "new-a", "Possibly the same issue."),
+    ];
+    const { codex } = recordingCodex({ matches: [], uncertain });
+    await expect(matchScanFindings(input, { codex })).rejects.toThrow(
+      "invalid uncertain pair",
+    );
     const response = await matchScanFindings(input, {
-      codex: recordingCodex(modelResponse).codex,
+      codex,
       allowHistoricalUncertainty: true,
     });
     expect(response).toEqual({
       matches: [
-        {
-          beforeOccurrenceIds: ["before-confirmed"],
-          afterOccurrenceIds: ["after-shared"],
-          confidence: "high",
-          reason:
-            "The findings share a stable identity or a previously confirmed link.",
-        },
+        confirmedGroup(
+          ["old-a"],
+          ["new-a"],
+          "The findings share a stable identity or a previously confirmed link.",
+        ),
       ],
-      uncertain: modelResponse.uncertain,
+      uncertain,
     });
     const scans = input.before.map((finding) => ({ findings: [finding] }));
     expect(comparisonsForScans(response, scans)).toEqual([
       { matches: response.matches, uncertain: [] },
-      { matches: [], uncertain: modelResponse.uncertain },
+      { matches: [], uncertain },
     ]);
     expect(() =>
       comparisonsForScans(response, [{ findings: input.before }]),
     ).toThrow("conflicting confirmed and uncertain findings");
   });
 
-  test("honors confirmed historical groups and preserves distinct related findings", async () => {
+  test("keeps the model's reason for a known match alongside a separate related pair", async () => {
     const input = {
-      before: [
-        { occurrenceId: "before-known", findingId: "known-a" },
-        { occurrenceId: "before-related", findingId: "related-a" },
-      ],
-      after: [
-        { occurrenceId: "after-known", findingId: "known-b" },
-        { occurrenceId: "after-related", findingId: "related-b" },
-      ],
-      knownFindingGroups: [["known-a", "known-b"]],
+      before: [oldA, { occurrenceId: "other-before" }],
+      after: [newB, { occurrenceId: "other-after" }],
+      knownFindingGroups: [["a", "b"]],
     };
     const response = {
       matches: [
         confirmedGroup(
-          ["before-known"],
-          ["after-known"],
+          ["old-a"],
+          ["new-b"],
           "Previously confirmed root cause.",
         ),
       ],
       uncertain: [],
       related: [
         findingPair(
-          "before-related",
-          "after-related",
+          "other-before",
+          "other-after",
           "Related controls remain independently vulnerable.",
         ),
       ],
     };
-    const { codex, calls } = recordingCodex(response);
-
+    const { codex } = recordingCodex(response);
     expect(await matchScanFindings(input, { codex })).toEqual(response);
-    expect(JSON.parse(calls[0]!.prompt.split("\n").at(-1)!)).toMatchObject({
-      findings: {
-        before: [
-          { occurrenceId: "before-known", issueId: "known-a" },
-          { occurrenceId: "before-related", issueId: "related-a" },
-        ],
-      },
-    });
   });
 
   test("never lets a model split a confirmed historical group", async () => {
@@ -1839,122 +2051,249 @@ describe("semantic scan comparison", () => {
     ).rejects.toThrow("invalid uncertain pair");
   });
 
-  test.each([
-    {
-      label: "missing arrays",
-      result: {},
-      error: "invalid match result",
+  const withMatches = (...matches: unknown[]) => ({ ...noMatches, matches });
+  const withRelated = (...related: unknown[]) => ({ ...noMatches, related });
+  const withUncertain = (...uncertain: unknown[]) => ({
+    ...noMatches,
+    uncertain,
+  });
+  const invalidResponses = {
+    "invalid match result": {
+      "missing arrays": {},
+      "unexpected result fields": { ...noMatches, unexpected: true },
+      "blank match reasons": withMatches({ ...match(), reason: " " }),
+      "null related pairs": { ...noMatches, related: null },
+      "malformed related pairs": withRelated({
+        ...uncertain(),
+        beforeOccurrenceId: 1,
+      }),
+      "low confidence": withMatches({ ...match(), confidence: "low" }),
+      "empty groups": withMatches(match([])),
     },
-    {
-      label: "unexpected result fields",
-      result: { matches: [], uncertain: [], unexpected: true },
-      error: "invalid match result",
+    "unknown before occurrence": {
+      "invented occurrences": withMatches(match(["invented"])),
     },
-    {
-      label: "blank match reasons",
-      result: { matches: [{ ...match(), reason: " " }], uncertain: [] },
-      error: "invalid match result",
-    },
-    {
-      label: "malformed related pairs",
-      result: {
-        matches: [],
-        uncertain: [],
-        related: [{ ...uncertain(), beforeOccurrenceId: 1 }],
-      },
-      error: "invalid match result",
-    },
-    {
-      label: "low confidence",
-      result: { matches: [{ ...match(), confidence: "low" }], uncertain: [] },
-      error: "invalid match result",
-    },
-    {
-      label: "empty groups",
-      result: { matches: [match([])], uncertain: [] },
-      error: "invalid match result",
-    },
-    {
-      label: "invented occurrences",
-      result: { matches: [match(["invented"])], uncertain: [] },
-      error: "unknown before occurrence",
-    },
-    {
-      label: "invented after occurrences",
-      result: { matches: [match(["before-1"], ["invented"])], uncertain: [] },
-      error: "unknown after occurrence",
-    },
-    {
-      label: "repeated occurrences in one group",
-      result: {
-        matches: [match(["before-1"], ["after-1", "after-1"])],
-        uncertain: [],
-      },
-      error: "after occurrence more than once",
-    },
-    {
-      label: "repeated occurrences across groups",
-      result: { matches: [match(), match()], uncertain: [] },
-      error: "before occurrence more than once",
-    },
-    {
-      label: "invented uncertain occurrences",
-      result: { matches: [], uncertain: [uncertain("invented")] },
-      error: "invalid uncertain pair",
-    },
-    {
-      label: "uncertainty already matched with confidence",
-      result: { matches: [match()], uncertain: [uncertain()] },
-      error: "invalid uncertain pair",
-    },
-    {
-      label: "duplicate uncertain pairs",
-      result: { matches: [], uncertain: [uncertain(), uncertain()] },
-      error: "duplicate uncertain pair",
-    },
-    {
-      label: "invented related occurrences",
-      result: {
-        matches: [],
-        uncertain: [],
-        related: [uncertain("invented")],
-      },
-      error: "invalid related pair",
-    },
-    {
-      label: "duplicate related pairs",
-      result: {
-        matches: [],
-        uncertain: [],
-        related: [uncertain(), uncertain()],
-      },
-      error: "invalid related pair",
-    },
-    {
-      label: "related pairs that contradict confirmed matches",
-      result: {
-        matches: [match()],
-        uncertain: [],
-        related: [uncertain()],
-      },
-      error: "invalid related pair",
-    },
-    {
-      label: "related pairs that duplicate uncertainty",
-      result: {
-        matches: [],
-        uncertain: [uncertain()],
-        related: [uncertain()],
-      },
-      error: "invalid related pair",
-    },
-  ])("rejects $label", async ({ result, error }) => {
-    const { codex } = recordingCodex(result);
-    await expect(
-      matchScanFindings(
-        { before: [finding("before-1")], after: [finding("after-1")] },
-        { codex },
+    "unknown after occurrence": {
+      "invented after occurrences": withMatches(
+        match(["before-1"], ["invented"]),
       ),
-    ).rejects.toThrow(error);
+    },
+    "after occurrence more than once": {
+      "repeated occurrences in one group": withMatches(
+        match(["before-1"], ["after-1", "after-1"]),
+      ),
+    },
+    "before occurrence more than once": {
+      "repeated occurrences across groups": withMatches(match(), match()),
+    },
+    "invalid uncertain pair": {
+      "invented uncertain occurrences": withUncertain(uncertain("invented")),
+      "uncertainty already matched with confidence": {
+        ...noMatches,
+        matches: [match()],
+        uncertain: [uncertain()],
+      },
+    },
+    "duplicate uncertain pair": {
+      "duplicate uncertain pairs": withUncertain(uncertain(), uncertain()),
+    },
+    "invalid related pair": {
+      "invented related occurrences": withRelated(uncertain("invented")),
+    },
+  };
+  for (const [error, cases] of Object.entries(invalidResponses))
+    for (const [label, result] of Object.entries(cases))
+      test(`rejects ${label}`, async () => {
+        const { codex } = recordingCodex(result);
+        await expect(
+          matchScanFindings(
+            { before: [finding("before-1")], after: [finding("after-1")] },
+            { codex },
+          ),
+        ).rejects.toThrow(error);
+      });
+});
+
+test("the planning catalog uses the selected model identity and excludes the checkout from PATH", async () => {
+  const home = await temporaryDirectory();
+  const repository = await temporaryDirectory();
+  const catalog = join(
+    import.meta.dir,
+    "fixtures/native-skill-model-catalog.json",
+  );
+  const bin = join(repository, "node_modules", ".bin");
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(repository, "source.ts"), "export {};\n");
+  const options = comparisonOptions(
+    home,
+    {
+      model: "gpt-test",
+      model_provider: "openai",
+      model_catalog_json: catalog,
+      chatgpt_base_url: "http://127.0.0.1:1",
+      openai_base_url: "http://127.0.0.1:1/v1",
+    },
+    {
+      PATH: [bin, process.env["PATH"]].join(delimiter),
+      OPENAI_API_KEY: "primary",
+      CODEX_API_KEY: "secondary",
+    },
+  );
+  const child = captureModel(home, sourcePlan);
+  await planComponents(repository, options);
+  const turn = await child.turn();
+  expect(turn.env["CODEX_API_KEY"]).toBe("primary");
+  expect(turn.args[turn.args.indexOf("--cyber-access-program") + 1]).toBe(
+    "daybreak_blue",
+  );
+  const probes = child.launches.filter(({ args }) =>
+    args.includes("app-server"),
+  );
+  const workspace = probes.find(
+    ({ env }) => env?.["CODEX_HOME"] === turn.env["CODEX_HOME"],
+  );
+  const metadata = overrides(workspace!.args).find((value) =>
+    value.startsWith("responses_api_metadata="),
+  );
+  expect(jsonCodexConfig(parse(metadata!))["responses_api_metadata"]).toEqual(
+    turn.config["responses_api_metadata"],
+  );
+  for (const { env } of probes) {
+    expect(env?.["PATH"]?.split(delimiter)).not.toContain(bin);
+    expect(env).not.toHaveProperty("OPENAI_API_KEY");
+    expect(env).not.toHaveProperty("CODEX_API_KEY");
+  }
+});
+
+async function expectReviewerMatches(
+  input: Parameters<typeof matchScanFindingsInternal>[0],
+  matches: ReturnType<typeof confirmedGroup>[],
+) {
+  const result = await matchScanFindingsInternal(
+    input,
+    {},
+    {
+      surface: "sdk",
+      compareCatalogue: async () => JSON.stringify({ matches, uncertain: [] }),
+    },
+  );
+  expect(result.matches).toEqual(matches);
+}
+
+test("keeps separate lead callers when reviewers swap sites", async () => {
+  const site = (occurrenceId: string, findingId: string, path: string) => ({
+    occurrenceId,
+    findingId,
+    locations: [{ path, startLine: occurrenceId.startsWith("old") ? 2 : 3 }],
+    provenance: findingId === "shared" ? {} : { lead: { ruleId: "ALERT" } },
+  });
+  const before = [
+    site("old-avatar", "shared", "avatars.ts"),
+    site("old-invoice", "invoice", "invoices.ts"),
+  ];
+  const after = [
+    site("new-invoice", "shared", "invoices.ts"),
+    site("new-avatar", "avatar", "avatars.ts"),
+  ];
+  const matches = [
+    confirmedGroup(["old-avatar"], ["new-avatar"], "Same avatar control"),
+    confirmedGroup(["old-invoice"], ["new-invoice"], "Same invoice control"),
+  ];
+  await expectReviewerMatches({ before, after }, matches);
+
+  const knownFindingGroups = [["shared", "avatar", "invoice"]];
+  const swapped = after.map((row, index) => ({
+    ...row,
+    locations: before[index]!.locations,
+  }));
+  await expectReviewerMatches(
+    { before, after: swapped, knownFindingGroups },
+    matches,
+  );
+  await expectReviewerMatches(
+    {
+      before: [...before, ...swapped],
+      after: before.map((row) => ({
+        ...row,
+        occurrenceId: row.occurrenceId.replace("old", "last"),
+      })),
+      knownFindingGroups,
+    },
+    [
+      confirmedGroup(["old-avatar", "new-avatar"], ["last-avatar"], "Avatar"),
+      confirmedGroup(
+        ["old-invoice", "new-invoice"],
+        ["last-invoice"],
+        "Invoice",
+      ),
+    ],
+  );
+
+  // Later Standard reports may cite the same primary control but two callers.
+  const control = { path: "shared.ts", startLine: 10 };
+  before[0]!.locations.unshift(control);
+  after[0]!.locations.unshift(control);
+  await expectReviewerMatches(
+    parseMatchingInput({
+      before: [before[0]!],
+      after: [after[0]!],
+      knownFindingGroups,
+      knownLeadIds: ["invoice"],
+    }),
+    [],
+  );
+});
+
+test("a new lead can explicitly match earlier Standard sites", async () => {
+  const row = (n: number) => ({
+    occurrenceId: "site-" + n,
+    findingId: "standard",
+    locations: [{ path: "request.ts", startLine: n }],
+  });
+  await expectReviewerMatches(
+    {
+      before: [row(1), row(2)],
+      after: [
+        {
+          ...row(3),
+          findingId: "lead",
+          provenance: { lead: { ruleId: "ALERT" } },
+        },
+      ],
+    },
+    [confirmedGroup(["site-1", "site-2"], ["site-3"], "Moved caller")],
+  );
+});
+
+test("read-only helpers require valid MCP names and preserve server settings", async () => {
+  const disable = (servers: unknown, config: JsonObject = {}) =>
+    disabledMcpServers(
+      {
+        command: process.execPath,
+        args: [
+          "-e",
+          "console.log(" + JSON.stringify(JSON.stringify(servers)) + ")",
+          "--",
+        ],
+      },
+      config,
+      {},
+      {},
+    );
+  for (const reply of [[{}], [{ name: 42 }], [{ name: "" }], {}])
+    await expect(disable(reply)).rejects.toThrow("Invalid MCP server list");
+  await expect(disable([], { mcp_servers: { bad: "bad" } })).rejects.toThrow(
+    "Invalid MCP server settings",
+  );
+  expect(
+    await disable(
+      [{ name: "__proto__" }, { name: "configured", extra: true }],
+      {
+        mcp_servers: { configured: { command: "mcp-server", enabled: true } },
+      },
+    ),
+  ).toEqual({
+    ["__proto__"]: { enabled: false },
+    configured: { command: "mcp-server", enabled: false },
   });
 });

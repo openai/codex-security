@@ -1,4 +1,4 @@
-import { fixturePython as python } from "./support/python.ts";
+import { viaCli, workbenchPath } from "./support/commands.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
@@ -18,8 +18,9 @@ import {
   applicationRoot as mcpAppRoot,
   buildTemporaryServer,
 } from "./build-server.ts";
-import { importModule } from "./import-module.ts";
+import { importDeepScanHost } from "./import-deep-scan-host.ts";
 import { readJson } from "./support/json.ts";
+import { withDatabase } from "./support/workbench-database.ts";
 import { readOnlyParentSandboxState } from "./sandbox-state.ts";
 import { finding as sourceFinding } from "./scan-draft-fixture.ts";
 import type { RunArtifactWorkbench } from "../src/artifact-context.ts";
@@ -29,47 +30,33 @@ import type {
 } from "../src/deep-scan/types.ts";
 import type { ScanDraftInput } from "../src/artifact-scan-draft.ts";
 
-type HostModule = typeof import("../src/deep-scan/store.ts") &
-  typeof import("../src/deep-scan/coordinator.ts") &
-  typeof import("../src/artifact-context.ts") &
-  typeof import("../src/artifact-scan-draft.ts");
 type Client = Awaited<ReturnType<typeof startMcpClient>>;
 type ToolResult = Awaited<ReturnType<Client["request"]>>;
 type PublicationFixture = Awaited<ReturnType<typeof createFixture>>;
 
 const execFileAsync = promisify(execFile);
-const testsRoot = import.meta.dirname;
 const { pluginRoot, serverPath } = await buildTemporaryServer();
-const workbenchPath = path.join(pluginRoot, "scripts", "workbench_db.py");
 const owner = "publication-test-owner";
 const reviewState: ScanDraftInput["reviewState"] = {
   surfaces: [],
   explicitExclusions: [],
   deferred: [],
 };
-const host = (await importModule({
-  stdin: {
-    contents: [
-      'export { WorkbenchDeepScanStore } from "./src/deep-scan/store.ts";',
-      'export { DeepScanCoordinator } from "./src/deep-scan/coordinator.ts";',
-      'export { createScanArtifactContext } from "./src/artifact-context.ts";',
-      'export { recordCodexSecurityScanDraftViaWorkbench, recordCodexSecurityWorkerScanDraft } from "./src/artifact-scan-draft.ts";',
-    ].join("\n"),
-    resolveDir: mcpAppRoot,
-  },
-})) as HostModule;
 const {
   WorkbenchDeepScanStore,
   DeepScanCoordinator,
   createScanArtifactContext,
   recordCodexSecurityScanDraftViaWorkbench,
   recordCodexSecurityWorkerScanDraft,
-} = host;
+} = await importDeepScanHost();
 
 test("three Standard scans publish two distinct findings with their original evidence", async (t) => {
-  const { run, store, completeScan, runWorkbench } = await createFixture(t, {
-    cap: 3,
-  });
+  const { run, store, completeScan, runWorkbench, call } = await createFixture(
+    t,
+    {
+      cap: 3,
+    },
+  );
   const { run: claimed } = await store.claimCoordinator({
     scanId: run.scanId,
     threadId: owner,
@@ -77,12 +64,26 @@ test("three Standard scans publish two distinct findings with their original evi
   const context = await createScanArtifactContext(run.scanId, runWorkbench, {
     requireRunning: true,
   });
+  const feed = async (afterCursor = 0) => {
+    const result = await call(
+      "list_codex_security_finding_updates",
+      { scanId: run.scanId, afterCursor },
+      { "openai/threadId": "independent-reader" },
+    );
+    assertSuccess(result);
+    return result.structuredContent as {
+      nextCursor: number;
+      updates: { findingId: string; kind: string }[];
+    };
+  };
+  const pages: Awaited<ReturnType<typeof feed>>[] = [];
   const coordinator = new DeepScanCoordinator({
     run: claimed,
     store,
     pluginRoot,
     executor: {
       async run(request) {
+        pages.push(await feed());
         const label = path.basename(path.dirname(request.workingDirectory));
         const sink =
           label === "discovery-0002"
@@ -131,11 +132,25 @@ test("three Standard scans publish two distinct findings with their original evi
     },
   });
   coordinator.start();
-  const terminal = await coordinator.wait(undefined, 30_000);
-  assert.equal(terminal?.status, "succeeded");
+  const terminal = await coordinator.settled();
+  assert.equal(terminal.status, "succeeded", terminal.error);
   assert.equal(terminal.dispatchedCount, 3);
   assertSuccess(await completeScan());
   const { findings } = await readJson(run.scanDir, "findings.json");
+  const ids = findings.map((f: { findingId: string }) => f.findingId);
+  const reviewed = pages.map((p) =>
+    p.updates.filter((u) => u.kind === "reviewed").map((u) => u.findingId),
+  );
+  assert.deepEqual(reviewed, [[], ids.slice(0, 1), ids]);
+  const terminalPage = await feed(pages[2].nextCursor);
+  assert.deepEqual(
+    terminalPage.updates
+      .filter((u) => u.kind === "finalized")
+      .map((u) => u.findingId)
+      .sort(),
+    [...ids].sort(),
+  );
+  assert.deepEqual((await feed(terminalPage.nextCursor)).updates, []);
   type Saved = {
     title: string;
     provenance: {
@@ -211,7 +226,7 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
   const f = await createFixture(t, { cap: 4, streak: 4 });
   const { run, store, runWorkbench } = f;
   // Older runs use the other supported workflow identifier.
-  await f.sql(
+  f.sql(
     "UPDATE deep_scan_runs SET workflow_version = 'deep-security-scan/v1' WHERE scan_id = ?",
   );
   assertSuccess(await f.recordDraft(partial(run, "earlier-progress")));
@@ -226,8 +241,8 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
   ]);
   const persisted = await store.get(run.scanId, owner);
   assert.deepEqual(
-    persisted
-      .persistedWorkers!.filter((worker) => worker.kind === "dedup")
+    persisted.workers
+      .filter((worker) => worker.kind === "dedup")
       .map((worker) => worker.resultManifestPath),
     [reducers[1], reducers[2], reducers[3], reducers[0]],
   );
@@ -295,8 +310,8 @@ test("recovery selects the exact numeric reducer despite misleading names, UUIDs
   assert.deepEqual(await snapshot(run), sealed);
   assert.deepEqual(await sources(), bytes);
   const final = await store.get(run.scanId, owner);
-  assert.deepEqual(final.persistedWorkers, persisted.persistedWorkers);
-  assert.deepEqual(final.persistedDedupInputs, persisted.persistedDedupInputs);
+  assert.deepEqual(final.workers, persisted.workers);
+  assert.deepEqual(final.dedupInputs, persisted.dedupInputs);
   await assertClean(run);
 });
 
@@ -415,13 +430,13 @@ for (const claimed of [false, true]) {
       },
     });
     coordinator.start();
-    const terminal = await coordinator.wait(undefined, 30_000);
+    const terminal = await coordinator.settled();
     assert.equal(
-      terminal?.status,
+      terminal.status,
       "succeeded",
-      terminal?.error ?? "Coordinator did not succeed",
+      terminal.error ?? "Coordinator did not succeed",
     );
-    assert.equal(terminal?.terminalReason, "capped");
+    assert.equal(terminal.terminalReason, "capped");
 
     const report = path.join(run.scanDir, "report.html");
     await mkdir(report);
@@ -552,8 +567,13 @@ async function createFixture(t: TestContext, { cap = 1, streak = 1 } = {}) {
   let now = instant;
   const runWorkbench: RunArtifactWorkbench = async (args, input) => {
     const child = execFileAsync(
-      python,
-      [path.join(testsRoot, "clock_workbench.py"), workbenchPath, ...args],
+      process.execPath,
+      [
+        "--import",
+        new URL("./support/workbench-hooks.mjs", import.meta.url).href,
+        workbenchPath,
+        ...args,
+      ],
       {
         cwd: pluginRoot,
         env: { ...environment, TEST_WORKBENCH_NOW: now },
@@ -565,33 +585,13 @@ async function createFixture(t: TestContext, { cap = 1, streak = 1 } = {}) {
     child.child.stdin.end(input);
     return JSON.parse((await child).stdout) as Record<string, unknown>;
   };
-  const store = new WorkbenchDeepScanStore(runWorkbench);
+  const store = new WorkbenchDeepScanStore(viaCli(runWorkbench));
   const run = await store.begin({
     targetPath,
     scope: ".",
     threadId: owner,
     scanRoot: environment.CODEX_SECURITY_SCAN_ROOT,
   });
-  async function sql(statement: string) {
-    const database = path.join(
-      environment.CODEX_SECURITY_STATE_DIR,
-      "workbench.sqlite3",
-    );
-    await execFileAsync(
-      python,
-      [
-        "-c",
-        `import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as c:
-    c.execute(sys.argv[2], (sys.argv[3],))
-`,
-        database,
-        statement,
-        run.scanId,
-      ],
-      { env: environment },
-    );
-  }
   async function call(
     name: string,
     args: Record<string, unknown> | ScanDraftInput,
@@ -618,7 +618,11 @@ with sqlite3.connect(sys.argv[1]) as c:
     store,
     runWorkbench,
     instant,
-    sql,
+    sql(statement: string) {
+      withDatabase(environment.CODEX_SECURITY_STATE_DIR, (db) =>
+        db.prepare(statement).run(run.scanId),
+      );
+    },
     environment,
     setTime(offset: number) {
       now = new Date(Date.parse(instant) + offset * 1_000).toISOString();
@@ -888,14 +892,14 @@ for (const [change, error] of [
         await f.publish();
       } else if (change === "coordinator") {
         f.setTime(120);
-        const replacement = new WorkbenchDeepScanStore(f.runWorkbench);
+        const replacement = new WorkbenchDeepScanStore(viaCli(f.runWorkbench));
         const { run } = await replacement.claimCoordinator({
           scanId: f.run.scanId,
           threadId: owner,
         });
         assert.equal(run.coordinatorGeneration, 3);
       } else {
-        await f.sql(
+        f.sql(
           "UPDATE scans SET handoff_claim_token = '00000000-0000-4000-8000-000000000099', continuation_thread_id = 'new-owner' WHERE id = ?",
         );
       }

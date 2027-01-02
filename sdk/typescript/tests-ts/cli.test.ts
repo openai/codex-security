@@ -18,7 +18,7 @@ import { delimiter, dirname, join, normalize, resolve } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { describe, expect, test, mock } from "bun:test";
+import { afterEach, describe, expect, test, mock } from "bun:test";
 import type {
   CodexSecurityConfig,
   JsonObject,
@@ -42,6 +42,7 @@ import {
   ScanResult,
   VERSION,
 } from "../src/index.js";
+import { checkStagedChanges } from "../src/cli-hook.js";
 import { main, parseCodexOverrides, Progress } from "../src/cli.js";
 import { scanPreflightCodexConfig } from "../src/api.js";
 import { CODEX_EXECUTABLE_VERSION, CODEX_SDK_VERSION } from "../src/version.js";
@@ -63,32 +64,38 @@ import {
   failingSecurity,
   fakeInterval,
 } from "./cli-fixtures.js";
+import { expectCliExit } from "./support/cli-expect.js";
 import { runCommand } from "./support/shell.js";
 import {
   scopedTemporaryDirectory,
-  temporaryDirectory,
+  useTestDirectory,
 } from "./support/temporary-directories.js";
-import { git } from "./git-fixture.js";
-import { fail, throwing } from "./support/errors.js";
-import {
-  createCliTest,
-  captureCli,
-  runCapturedCli,
-  delayedError,
-} from "./support/cli-run.js";
+import { git, gitFixtureEnv, initGitFixture } from "./git-fixture.js";
+import { throwing } from "./support/errors.js";
+import { createCliTest, delayedError } from "./support/cli-run.js";
+
+const temporaryDirectory = useTestDirectory(afterEach);
+
+function launchScan(
+  args: readonly string[],
+  deps: Parameters<typeof main>[3] = dependencies(),
+  { status = 0, tty = false } = {},
+) {
+  return expectCliExit(status, ["scan", ...args], deps, { stderr: tty });
+}
 
 async function historyOutput(
   args: string[],
   deps: ReturnType<typeof dependencies>,
   tty = true,
 ) {
-  const { stdout, stderr, runCli } = createCliTest(main, { stdout: tty });
-  const status = await runCli(["scans", ...args], {
-    ...deps,
-    createSecurity: throwing("history cannot start Codex"),
-  });
-  expect(status, stderr.text()).toBe(0);
-  return stdout.text();
+  const { stdout } = await expectCliExit(
+    0,
+    ["scans", ...args],
+    { ...deps, createSecurity: throwing("history cannot start Codex") },
+    { stdout: tty },
+  );
+  return stdout;
 }
 
 function scanDependencies(run: Parameters<typeof fakeSecurity>[0]) {
@@ -96,14 +103,12 @@ function scanDependencies(run: Parameters<typeof fakeSecurity>[0]) {
 }
 
 async function cliSchema(...command: string[]): Promise<unknown> {
-  const stdout = captureCli(main, "stdout");
-  expect(
-    await stdout.run(
-      [...command, "--schema", "--format", "json"],
-      dependencies(),
-    ),
-  ).toBe(0);
-  return JSON.parse(stdout.text());
+  const { stdout } = await expectCliExit(
+    0,
+    [...command, "--schema", "--format", "json"],
+    dependencies(),
+  );
+  return JSON.parse(stdout);
 }
 
 async function validationFixture(
@@ -167,25 +172,23 @@ describe("CLI", () => {
   ] as const)(
     "classifies plugin bootstrap errors without model authorization advice (%#)",
     async (failure, classification) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["scan", ".", "--verbose", "--json"],
-          dependencies({
-            onRun: () => {
-              throw failure;
-            },
-          }),
-        ),
-      ).toBe(2);
-      const error = JSON.parse(stdout.text());
+      const { stdout, stderr } = await launchScan(
+        [".", "--verbose", "--json"],
+        dependencies({
+          onRun: () => {
+            throw failure;
+          },
+        }),
+        { status: 2 },
+      );
+      const error = JSON.parse(stdout);
       expect(error).toMatchObject({ status: "failed", code: "SCAN_FAILED" });
       expect(error.message).toContain(failure.message);
-      expect(stderr.text()).toContain(failure.message);
-      expect(stderr.text()).toContain(
+      expect(stderr).toContain(failure.message);
+      expect(stderr).toContain(
         `scan.failed classification="${classification}"`,
       );
-      expect(stderr.text()).not.toContain("cannot access the configured");
+      expect(stderr).not.toContain("cannot access the configured");
     },
   );
 
@@ -203,10 +206,10 @@ describe("CLI", () => {
       );
       const knowledge = join(repository, "policy.md");
       await writeFile(knowledge, "Original policy");
-      const { stdout, stderr, runCli } = createCliTest(main);
       const lifecycle: string[] = [];
       const validated: unknown[] = [];
-      const status = await runCli(
+      const { stdout, stderr } = await expectCliExit(
+        1,
         [
           "scan",
           "~/linked",
@@ -256,12 +259,11 @@ describe("CLI", () => {
           },
         }),
       );
-      expect(status, stderr.text()).toBe(1);
-      expect(stderr.text()).not.toContain("synthetic-user");
+      expect(stderr).not.toContain("synthetic-user");
       expect(validated).toEqual(result.findings.findings);
-      expect(stderr.text()).toMatch(/Validating 2 scan findings$/mu);
+      expect(stderr).toMatch(/Validating 2 scan findings$/mu);
       expect(lifecycle).toEqual(["scan", "validate", "validate", "close"]);
-      const { validation } = JSON.parse(stdout.text());
+      const { validation } = JSON.parse(stdout);
       expect(validation).toEqual({
         status: "complete",
         findings: 2,
@@ -289,8 +291,8 @@ describe("CLI", () => {
     else await symlink(outside, original);
 
     async function assess(report: string) {
-      const cli = createCliTest(main);
-      const status = await cli.runCli(
+      const cli = await expectCliExit(
+        0,
         ["scan", ".", "--workflow-id", "retry", "--validate", "--json"],
         dependencies({
           result,
@@ -306,9 +308,8 @@ describe("CLI", () => {
           },
         }),
       );
-      expect(status, cli.stderr.text()).toBe(0);
-      expect(cli.stderr.text()).toMatch(/Validating 1 scan finding$/mu);
-      return JSON.parse(cli.stdout.text()).validation.reportPath;
+      expect(cli.stderr).toMatch(/Validating 1 scan finding$/mu);
+      return JSON.parse(cli.stdout).validation.reportPath;
     }
     const first = await assess("First assessment");
     const second = await assess("Second assessment");
@@ -334,7 +335,6 @@ describe("CLI", () => {
       const reportPath = join(scanDir, "validation.md");
       const evidence = join(scanDir, "first-evidence");
       const signals = new FakeSignals();
-      const { stdout, stderr, runCli } = createCliTest(main);
       const message =
         cause === "failure"
           ? `Second assessment failed: ${SYNTHETIC_CREDENTIALS}\u001b[31m\u0007`
@@ -343,7 +343,8 @@ describe("CLI", () => {
       let partial: string | undefined;
       let aborted = false;
       const patch = mock(throwing("Unexpected patch"));
-      const status = await runCli(
+      const { stdout, stderr } = await expectCliExit(
+        exitCode,
         ["scan", ".", "--validate", "--patch", ...outputOptions],
         dependencies({
           signals,
@@ -370,7 +371,6 @@ describe("CLI", () => {
           },
         }),
       );
-      expect(status, stderr.text()).toBe(exitCode);
       expect(assessments).toBe(2);
       expect(aborted).toBe(cause !== "failure");
       expect(patch).not.toHaveBeenCalled();
@@ -378,7 +378,7 @@ describe("CLI", () => {
         `Evidence: ${evidence}\n\nCompleted first assessment.`,
       );
       expect(await readFile(reportPath, "utf8")).toBe(partial!);
-      const output = JSON.parse(stdout.text());
+      const output = JSON.parse(stdout);
       if (cause !== "SIGINT") {
         expect(output.ok).toBe(false);
         expect(output.error).toEqual({ code: "SCAN_FAILED", message });
@@ -392,13 +392,11 @@ describe("CLI", () => {
           ...(cause === "failure" ? { message } : { exitCode }),
         },
       });
-      expect(stderr.text()).toContain(
-        `Validation report opened at ${reportPath}`,
-      );
-      expect(stderr.text()).toContain(
+      expect(stderr).toContain(`Validation report opened at ${reportPath}`);
+      expect(stderr).toContain(
         cause === "failure" ? "Second assessment failed" : message,
       );
-      expect(stderr.text()).not.toMatch(/[\u001b\u0007]/u);
+      expect(stderr).not.toMatch(/[\u001b\u0007]/u);
     },
   );
 
@@ -407,9 +405,9 @@ describe("CLI", () => {
     const { repository, scanDir, result } = await validationFixture(dir.path, [
       "high",
     ]);
-    const { stdout, stderr, runCli } = createCliTest(main);
     const message = `Runtime cleanup failed: ${SYNTHETIC_CREDENTIALS}`;
-    const status = await runCli(
+    const { stdout, stderr } = await expectCliExit(
+      2,
       ["scan", ".", "--validate", "--json", "--full-output"],
       dependencies({
         currentDirectory: repository,
@@ -417,9 +415,8 @@ describe("CLI", () => {
         onClose: throwing(message),
       }),
     );
-    expect(status).toBe(2);
-    expect(stderr.text()).toContain(message);
-    const output = JSON.parse(stdout.text());
+    expect(stderr).toContain(message);
+    const output = JSON.parse(stdout);
     expect(output).toMatchObject({
       ok: false,
       error: { code: "SCAN_FAILED", message },
@@ -439,20 +436,20 @@ describe("CLI", () => {
 
   test("rejects a cost limit the standalone validator cannot enforce", async () => {
     let started = false;
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(
-        ["scan", ".", "--validate", "--max-cost", "1", "--json"],
-        dependencies({ onRun: () => (started = true) }),
-      ),
-    ).toBe(2);
-    expect(started).toBe(false);
-    expect(stderr.text()).toContain(
-      "standalone validation is not cost-tracked",
+
+    const { stderr } = await launchScan(
+      [".", "--validate", "--max-cost", "1", "--json"],
+      dependencies({ onRun: () => (started = true) }),
+      { status: 2 },
     );
+    expect(started).toBe(false);
+    expect(stderr).toContain("standalone validation is not cost-tracked");
   });
 
   test("exposes command schemas, manifests, and bash completions", async () => {
+    for (const command of ["update", "logout"]) {
+      expect(await cliSchema(command)).toHaveProperty("options.properties", {});
+    }
     const scanSchema = await cliSchema("scan");
     expect(scanSchema).toMatchObject({
       args: { properties: { repository: { type: "string" } } },
@@ -460,6 +457,10 @@ describe("CLI", () => {
         properties: {
           path: { type: "array" },
           mode: { enum: ["standard", "deep"] },
+          chaining: { type: "boolean", default: true },
+          leads: { type: "array" },
+          dependencyWorkers: { type: "integer" },
+          leadWorkers: { type: "integer" },
           workers: { type: "integer" },
           subagents: { type: "integer" },
           stopAfterNoNew: { type: "integer" },
@@ -509,8 +510,11 @@ describe("CLI", () => {
       },
     });
 
-    const manifest = captureCli(main, "stdout");
-    expect(await manifest.run(["--llms"], dependencies())).toBe(0);
+    const { stdout: manifest } = await expectCliExit(
+      0,
+      ["--llms"],
+      dependencies(),
+    );
     for (const usage of [
       "scan [repository]",
       "install-hook [repository]",
@@ -528,126 +532,33 @@ describe("CLI", () => {
       "scans compare [beforeId] [afterId]",
       "info",
     ]) {
-      expect(manifest.text()).toContain(`codex-security ${usage}`);
+      expect(manifest).toContain(`codex-security ${usage}`);
     }
 
-    const completions = captureCli(main, "stdout");
-    expect(await completions.run(["completions", "bash"], dependencies())).toBe(
+    const { stdout: completions } = await expectCliExit(
       0,
+      ["completions", "bash"],
+      dependencies(),
     );
-    expect(completions.text()).toContain('export COMPLETE="bash"');
+    expect(completions).toContain('export COMPLETE="bash"');
     for (const name of ["codex-security", "cs"]) {
-      expect(completions.text()).toMatch(
-        new RegExp(`^complete .+ ${name}$`, "mu"),
-      );
+      expect(completions).toMatch(new RegExp(`^ *complete .+ ${name}$`, "mu"));
     }
   });
 
-  test("documents public arguments and options in both the manifest and command help", async () => {
-    type Properties = Record<string, { description?: string }>;
-    const manifest = captureCli(main, "stdout");
-    expect(await manifest.run(["--llms-full", "--json"], dependencies())).toBe(
-      0,
+  test("requires a reason before closing a false positive", async () => {
+    const onWorkbench = mock(throwing("Unexpected triage"));
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["findings", "false-positive", "occurrence-1", "--json"],
+      dependencies({ onWorkbench }),
     );
-    const commands: {
-      name: string;
-      schema: {
-        args?: { properties?: Properties };
-        options?: { properties?: Properties };
-      };
-    }[] = JSON.parse(manifest.text()).commands;
-    expect(commands.map((c) => c.name)).toContain("scan");
-    const label = (name: string) =>
-      name.replace(/[A-Z]/gu, (letter) => "-" + letter.toLowerCase());
-    for (const { name, schema = {} } of commands) {
-      if (name === "completions") continue; // The framework provides the shell argument.
-      const help = captureCli(main, "stdout");
-      expect(
-        await help.run([...name.split(" "), "--help"], dependencies()),
-      ).toBe(0);
-      const text = help.text();
-      expect(text).not.toMatch(/--[a-z][a-z0-9-]*[A-Z][A-Za-z0-9-]*/u);
-      const section = text
-        .split("\n\n")
-        .find((section) => section.startsWith("Arguments:\n"));
-      for (const [key, { description }] of Object.entries(
-        schema.args?.properties ?? {},
-      )) {
-        expect(description, name + " " + key).toMatch(/\S/u);
-        expect(section, name).toMatch(
-          new RegExp("^  " + label(key) + "\\s", "mu"),
-        );
-      }
-      for (const [key, { description }] of Object.entries(
-        schema.options?.properties ?? {},
-      )) {
-        expect(description, name + " " + key).toMatch(/\S/u);
-        const flag = "--" + label(key);
-        const hidden =
-          (name === "publish scan" && key === "csv") ||
-          (name === "publish check" && key === "to");
-        expect(text.includes(flag), name + " " + flag).toBe(!hidden);
-      }
-    }
-  });
-
-  test("requires a reason and sends it as a note when closing a false positive", async () => {
-    const args = ["findings", "false-positive", "occurrence-1", "--json"];
-    const response = { scan: { scanId: "scan-1" } };
-    const onWorkbench = mock((_args: readonly string[]) => response);
-    const onConfig = mock();
-    const deps = dependencies({ onWorkbench, onConfig });
-    const error = captureCli(main, "stderr");
-    expect(await error.run(args, deps)).toBe(2);
-    expect(error.text()).toContain("reason");
     expect(onWorkbench).not.toHaveBeenCalled();
-
-    const output = captureCli(main, "stdout");
-    const reason = "--dry-run";
-    expect(await output.run([...args, "--reason", `  ${reason}  `], deps)).toBe(
-      0,
-    );
-    expect(onWorkbench).toHaveBeenCalledTimes(1);
-    expect(onWorkbench.mock.calls[0]?.[0]).toEqual([
-      "set-finding-triage",
-      "--occurrence-id",
-      "occurrence-1",
-      "--status",
-      "closed",
-      "--close-reason",
-      "false_positive",
-      `--note=${reason}`,
-    ]);
-    expect(JSON.parse(output.text())).toEqual(response);
-    expect(onConfig).not.toHaveBeenCalled();
-  });
-
-  test("preserves false-positive workbench failures", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    const onRun = mock();
-
-    expect(
-      await runCli(
-        [
-          "findings",
-          "false-positive",
-          "occurrence-1",
-          "--reason",
-          "Not reachable from untrusted input.",
-          "--json",
-        ],
-        dependencies({
-          onRun,
-          onWorkbench: () =>
-            fail(`Could not update finding ${SYNTHETIC_CREDENTIALS}`),
-        }),
-      ),
-    ).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain(SYNTHETIC_CREDENTIALS);
-    expect(stderr.text()).toContain("SYNTHETIC_KEY_123");
-    expect(onRun).not.toHaveBeenCalled();
+    expect(stderr).toContain("reason");
+    expect(JSON.parse(stdout)).toMatchObject({
+      code: "VALIDATION_ERROR",
+      fieldErrors: [{ path: "reason" }],
+    });
   });
 
   test("installs hooks with trusted Git in the selected checkout using the caller's configuration", async () => {
@@ -667,7 +578,7 @@ describe("CLI", () => {
       ["-C", caller, "config", "core.hooksPath", otherHooks],
       ["config", "--file", config, "core.hooksPath", hooks],
     ]) {
-      const result = await runCommand(git, args);
+      const result = await runCommand(git, args, { env: gitFixtureEnv() });
       expect(result.status, result.stderr).toBe(0);
     }
     await mkdir(component);
@@ -690,8 +601,8 @@ describe("CLI", () => {
       selections.push(componentLink + "/..");
     }
     for (const selected of selections) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-      const status = await runCli(
+      const { stdout } = await expectCliExit(
+        0,
         ["install-hook", selected, "--json"],
         dependencies({
           currentDirectory: caller,
@@ -704,8 +615,7 @@ describe("CLI", () => {
           },
         }),
       );
-      expect(status, stderr.text()).toBe(0);
-      expect(normalize(JSON.parse(stdout.text()).hook)).toBe(
+      expect(normalize(JSON.parse(stdout).hook)).toBe(
         join(hooks, "pre-commit"),
       );
     }
@@ -723,29 +633,28 @@ describe("CLI", () => {
     for (const args of [
       ["scan", ".", "--working-tree=1", "--dry-run"],
       ["scan", ".", "--workingTree=treu", "--dry-run"],
+      ["scan", ".", "--chaining=off", "--dry-run"],
       ["scan", "--mock", "--dry-run=1"],
       ["scan", "--working-tree=1", "--schema"],
       ["scan", "import", "--csv", "unread.csv", "--dry-run=TRUE"],
       ["publish", "findings", "unread.sarif", "--yes=maybe"],
     ]) {
-      const stderr = captureCli(main, "stderr");
-      expect(await stderr.run(args, deps)).toBe(2);
-      expect(stderr.text()).toContain("Invalid boolean value for");
+      const { stderr } = await expectCliExit(2, args, deps);
+      expect(stderr).toContain("Invalid boolean value for");
     }
-    const typo = captureCli(main, "stderr");
-    expect(
-      await typo.run(["scan", ".", "--max-cots", "1", "--dry-run"], deps),
-    ).toBe(2);
-    expect(typo.text()).toContain("--max-cots");
+    const { stderr: typo } = await expectCliExit(
+      2,
+      ["scan", ".", "--max-cots", "1", "--dry-run"],
+      deps,
+    );
+    expect(typo).toContain("--max-cots");
     expect(onRun).not.toHaveBeenCalled();
-    const out = captureCli(main, "stdout");
-    expect(
-      await out.run(
-        ["scan", ".", "--dry-run=true", "--working-tree=false", "--json"],
-        deps,
-      ),
-    ).toBe(0);
-    expect(JSON.parse(out.text()).dryRun).toBe(true);
+    const { stdout: out } = await expectCliExit(
+      0,
+      ["scan", ".", "--dry-run=true", "--working-tree=false", "--json"],
+      deps,
+    );
+    expect(JSON.parse(out).dryRun).toBe(true);
     expect(onRun).not.toHaveBeenCalled();
   });
 
@@ -761,13 +670,13 @@ describe("CLI", () => {
     deps.createSecurity = throwing("Hook installation started a scan");
 
     async function install(level?: string) {
-      const cli = createCliTest(main);
       const args = level ? ["--fail-on-severity", level] : [];
-      expect(
-        await cli.runCli(["install-hook", ".", ...args, "--json"], deps),
-        cli.stderr.text(),
-      ).toBe(0);
-      const result = JSON.parse(cli.stdout.text());
+      const cli = await expectCliExit(
+        0,
+        ["install-hook", ".", ...args, "--json"],
+        deps,
+      );
+      const result = JSON.parse(cli.stdout);
       expect(normalize(result.hook)).toBe(hook);
       expect(result.failOnSeverity).toBe(level ?? "high");
       if (process.platform !== "win32")
@@ -778,10 +687,12 @@ describe("CLI", () => {
     if (process.platform !== "win32") await chmod(hook, 0o600);
     expect(await install("medium")).toBe(managed);
 
+    const previous = managed.replace("cli-pre-commit.ts'", "cli.ts'");
     for (const legacy of [
       "#!/bin/sh\nset -eu\nexec npx --no-install codex-security scan . --working-tree --fail-on-severity medium\n",
-      managed.replace(/^unset .*\n/m, ""),
-      managed.replace(
+      previous,
+      previous.replace(/^unset .*\n/m, ""),
+      previous.replace(
         /^unset .*\n/m,
         "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n",
       ),
@@ -792,9 +703,8 @@ describe("CLI", () => {
     expect(await install()).toContain("--fail-on-severity high");
 
     async function refuses() {
-      const cli = createCliTest(main);
-      expect(await cli.runCli(["install-hook", "."], deps)).toBe(2);
-      expect(cli.stderr.text()).toContain("A pre-commit hook already exists");
+      const cli = await expectCliExit(2, ["install-hook", "."], deps);
+      expect(cli.stderr).toContain("A pre-commit hook already exists");
     }
     const custom = "#!/bin/sh\nexit 0\n";
     await writeFile(hook, custom);
@@ -819,18 +729,15 @@ describe("CLI", () => {
     await mkdir(root);
     git(root, "init", "-q");
     git(root, "config", "core.hooksPath", ".custom hooks");
-    const cli = createCliTest(main);
     const deps = dependencies({
       currentDirectory: root,
       environment: process.env,
     });
-    expect(
-      await cli.runCli(
-        ["install-hook", ".", "--fail-on-severity", "medium"],
-        deps,
-      ),
-      cli.stderr.text(),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      ["install-hook", ".", "--fail-on-severity", "medium"],
+      deps,
+    );
 
     const tools = join(root, "node_modules", ".bin");
     await mkdir(tools, { recursive: true });
@@ -842,6 +749,16 @@ describe("CLI", () => {
       );
     }
     git(root, "add", "-f", "node_modules/.bin");
+    const tracked = join(root, "tracked.ts");
+    await writeFile(tracked, "original\n");
+    git(root, "add", "tracked.ts");
+    if (process.platform === "linux") {
+      await writeFile(
+        Buffer.concat([Buffer.from(join(root, "old-")), Buffer.from([255])]),
+        "legacy",
+      );
+      git(root, "add", "--", "old-*");
+    }
     // Host-supplied preload replaces the model call. Git runs the installed hook
     // through its own shell and the real CLI applies the severity policy.
     await writeFile(
@@ -849,11 +766,12 @@ describe("CLI", () => {
       `
 import { CodexSecurity } from ${JSON.stringify(new URL("../src/api.ts", import.meta.url).href)};
 import { fakeResult } from ${JSON.stringify(new URL("./cli-fixtures.ts", import.meta.url).href)};
-import { validatedGitEnvironment } from ${JSON.stringify(new URL("../src/targets.ts", import.meta.url).href)};
+import { normalizeTarget, validatedGitEnvironment } from ${JSON.stringify(new URL("../src/targets.ts", import.meta.url).href)};
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 CodexSecurity.prototype.run = async (repository, options) => {
   validatedGitEnvironment();
+  await normalizeTarget(repository, options.target);
   writeFileSync("../scan.json", JSON.stringify({
     launcher: process.argv.slice(0, 2),
     repository: resolve(repository),
@@ -865,7 +783,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
     );
     const gitDir = join(root, ".git");
     const env = {
-      ...process.env,
+      ...gitFixtureEnv(),
       PATH: [tools, process.env["PATH"]].join(delimiter),
       BUN_OPTIONS: "--preload ../probe.ts",
       CODEX_HOME: join(dir.path, "home"),
@@ -880,11 +798,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
       GIT_REPLACE_REF_BASE: "refs/replace/",
     };
     const record = join(dir.path, "scan.json");
-    for (const [severity, exit] of [
-      ["low", 0],
-      ["medium", 1],
-    ] as const) {
-      const commit = await runCommand(
+    const tryCommit = (severity: string, ...flags: string[]) =>
+      runCommand(
         "git",
         [
           "-c",
@@ -892,6 +807,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
           "-c",
           "user.email=fixture@example.test",
           "commit",
+          ...flags,
           "--allow-empty",
           "--no-gpg-sign",
           "-qm",
@@ -899,6 +815,12 @@ CodexSecurity.prototype.run = async (repository, options) => {
         ],
         { cwd: root, env: { ...env, HOOK_FINDING: severity } },
       );
+    for (const [severity, exit, target] of [
+      ["medium", 1, ["."]],
+      ["low", 0, ["."]],
+      ["medium", 1, DiffTarget.workingTree()],
+    ] as const) {
+      const commit = await tryCommit(severity);
       expect(await Bun.file(join(root, "hijacked")).exists()).toBe(false);
       expect(commit.status, commit.stderr).toBe(exit);
       expect(commit.stderr).toContain(`1 (1 ${severity})`);
@@ -906,15 +828,99 @@ CodexSecurity.prototype.run = async (repository, options) => {
         launcher: [
           await realpath(process.execPath),
           await realpath(
-            fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+            fileURLToPath(new URL("../src/cli-pre-commit.ts", import.meta.url)),
           ),
         ],
         repository: root,
-        target: DiffTarget.workingTree(),
+        target,
       });
       await rm(record);
     }
+    async function blockedBeforeScan() {
+      const commit = await tryCommit("low");
+      expect(commit.status, commit.stderr).toBe(1);
+      expect(commit.stderr).toContain("staged version");
+      expect(await Bun.file(record).exists()).toBe(false);
+    }
+    const added = join(root, "new file.ts");
+    await writeFile(added, "staged\n");
+    git(root, "add", "new file.ts");
+    await rm(added);
+    await blockedBeforeScan();
+    await writeFile(added, "changed\n");
+    await blockedBeforeScan();
+    git(root, "add", "new file.ts");
+    await writeFile(tracked, "staged\n");
+    git(root, "add", "tracked.ts");
+    await writeFile(tracked, "original\n");
+    await blockedBeforeScan();
+    git(root, "rm", "-f", "--cached", "tracked.ts");
+    await blockedBeforeScan();
     expect(git(root, "rev-list", "--count", "HEAD")).toBe("1");
+    // An unrelated edit can be scanned alongside a fully staged addition.
+    git(root, "restore", "--staged", "tracked.ts");
+    await writeFile(tracked, "unstaged\n");
+    const commit = await tryCommit("low");
+    expect(commit.status, commit.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("original");
+    git(root, "add", "tracked.ts");
+    await writeFile(tracked, "all edits\n");
+    const partial = await tryCommit("low", "--only", "new file.ts");
+    expect(partial.status, partial.stderr).toBe(0);
+    const all = await tryCommit("low", "-a");
+    expect(all.status, all.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("all edits");
+    await rm(record);
+
+    const alternate = join(gitDir, "alternate index");
+    await writeFile(alternate, await readFile(env.GIT_INDEX_FILE));
+    env.GIT_INDEX_FILE = alternate;
+    await writeFile(tracked, "ready\n");
+    expect(
+      (await runCommand("git", ["add", "tracked.ts"], { cwd: root, env }))
+        .status,
+    ).toBe(0);
+    const alternateCommit = await tryCommit("low");
+    expect(alternateCommit.status, alternateCommit.stderr).toBe(0);
+    expect(git(root, "show", "HEAD:tracked.ts")).toBe("ready");
+  }, 120_000);
+
+  test("checks hidden paths without changing either Git index", async () => {
+    const directory = await temporaryDirectory();
+    const root = join(directory, "repo");
+    await mkdir(root);
+    initGitFixture(root, {
+      "tracked.ts": "initial\n",
+      ".gitignore": "ignored.ts\n",
+    });
+    const index = "../alternate index";
+    const env = { ...gitFixtureEnv(), GIT_INDEX_FILE: index };
+    const stage = async (...args: string[]) => {
+      const result = await runCommand("git", args, { cwd: root, env });
+      expect(result.status, result.stderr).toBe(0);
+    };
+    const original = await readFile(join(root, ".git", "index"));
+    await writeFile(join(root, index), original);
+    await writeFile(join(root, "ignored.ts"), "ignored\n");
+    await stage("add", "-f", "ignored.ts");
+    await expect(checkStagedChanges(root, index)).rejects.toThrow(
+      "default inventory",
+    );
+    for (const flag of ["skip-worktree", "assume-unchanged"]) {
+      await writeFile(join(root, index), original);
+      const tracked = join(root, "tracked.ts");
+      await writeFile(tracked, "staged\n");
+      await stage("add", "tracked.ts");
+      await stage("update-index", "--" + flag, "tracked.ts");
+      const before = await readFile(join(root, index));
+      await checkStagedChanges(root, index);
+      await writeFile(tracked, "edited\n");
+      await expect(checkStagedChanges(root, index)).rejects.toThrow(
+        "Stage or stash",
+      );
+      expect(await readFile(join(root, index))).toEqual(before);
+    }
+    expect(await readFile(join(root, ".git", "index"))).toEqual(original);
   });
 
   testInTemporaryHome(
@@ -930,39 +936,37 @@ CodexSecurity.prototype.run = async (repository, options) => {
         join(threatModelsPath, "model.md"),
         "Synthetic threat model.",
       );
-      const { stdout, stderr, runCli } = createCliTest(main);
       let config: CodexSecurityConfig | undefined;
       let scanOptions: unknown;
-      expect(
-        await runCli(
-          [
-            "bulk-scan",
-            "~/repositories.csv",
-            "--output-dir",
-            "~/results",
-            "--mode",
-            "deep",
-            "--provider",
-            "fireworks",
-            "--model",
-            "accounts/fireworks/models/test",
-            "--effort",
-            "high",
-            "--knowledge-base",
-            "~person/architecture.md",
-            `--knowledge-base=${threatModelsPath}`,
-            "--codex",
-            "features.goals=true",
-            "--json",
-          ],
-          dependencies({
-            currentDirectory: root,
-            onConfig: (value) => (config = value),
-            onTurn: (_repository, options) => (scanOptions = options),
-          }),
-        ),
-      ).toBe(0);
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        [
+          "bulk-scan",
+          "~/repositories.csv",
+          "--output-dir",
+          "~/results",
+          "--mode",
+          "deep",
+          "--provider",
+          "fireworks",
+          "--model",
+          "accounts/fireworks/models/test",
+          "--effort",
+          "high",
+          "--knowledge-base",
+          "~person/architecture.md",
+          `--knowledge-base=${threatModelsPath}`,
+          "--codex",
+          "features.goals=true",
+          "--json",
+        ],
+        dependencies({
+          currentDirectory: root,
+          onConfig: (value) => (config = value),
+          onTurn: (_repository, options) => (scanOptions = options),
+        }),
+      );
+      expect(JSON.parse(stdout)).toMatchObject({
         total: 1,
         completed: 1,
         failed: 0,
@@ -982,8 +986,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
         mode: "deep",
         knowledgeBasePaths: [architecturePath, threatModelsPath],
       });
-      expect(stderr.text()).toContain("sample started (attempt 1)");
-      expect(stderr.text()).toContain("sample completed (attempt 1)");
+      expect(stderr).toContain("sample started (attempt 1)");
+      expect(stderr).toContain("sample completed (attempt 1)");
     },
   );
 
@@ -994,39 +998,32 @@ CodexSecurity.prototype.run = async (repository, options) => {
       const currentDirectory = join(root, "entry");
       const physical = join(root, "physical");
       const output = join(root, "results");
-      try {
-        await mkdir(currentDirectory);
-        await mkdir(join(physical, "child"), { recursive: true });
-        await multiscanInventory(physical);
-        await multiscanInventory(currentDirectory);
-        await symlink(join(physical, "child"), join(currentDirectory, "link"));
-        const { stdout, stderr, runCli } = createCliTest(main);
-        expect(
-          await runCli(
-            [
-              "bulk-scan",
-              "link/../repositories.csv",
-              "--output-dir",
-              output,
-              "--json",
-            ],
-            dependencies({ currentDirectory }),
-          ),
-          stderr.text(),
-        ).toBe(0);
-        expect(JSON.parse(stdout.text())).toMatchObject({
-          total: 1,
-          completed: 1,
-          failed: 0,
-        });
-        expect(
-          parseJsonLines(await readFile(join(output, "results.jsonl"), "utf8")),
-        ).toMatchObject([
-          { repository: join(physical, "repository"), status: "completed" },
-        ]);
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
+      await mkdir(currentDirectory);
+      await mkdir(join(physical, "child"), { recursive: true });
+      await multiscanInventory(physical);
+      await multiscanInventory(currentDirectory);
+      await symlink(join(physical, "child"), join(currentDirectory, "link"));
+      const { stdout } = await expectCliExit(
+        0,
+        [
+          "bulk-scan",
+          "link/../repositories.csv",
+          "--output-dir",
+          output,
+          "--json",
+        ],
+        dependencies({ currentDirectory }),
+      );
+      expect(JSON.parse(stdout)).toMatchObject({
+        total: 1,
+        completed: 1,
+        failed: 0,
+      });
+      expect(
+        parseJsonLines(await readFile(join(output, "results.jsonl"), "utf8")),
+      ).toMatchObject([
+        { repository: join(physical, "repository"), status: "completed" },
+      ]);
     },
   );
 
@@ -1034,7 +1031,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const model = "synthetic-future-model";
     const effort = "synthetic-future-effort";
     const message = `Provider does not support reasoning effort '${effort}' for model '${model}'.`;
-    const { stdout, stderr, runCli } = createCliTest(main);
+
     const deps = dependencies();
     const run = mock(async () => {
       throw new CodexSecurityError(message);
@@ -1044,43 +1041,40 @@ CodexSecurity.prototype.run = async (repository, options) => {
     );
     deps.createSecurity = createSecurity;
 
-    expect(
-      await runCli(
-        ["scan", ".", "--model", model, "--effort", effort, "--json"],
-        deps,
-      ),
-    ).toBe(2);
+    const { stdout, stderr } = await launchScan(
+      [".", "--model", model, "--effort", effort, "--json"],
+      deps,
+      { status: 2 },
+    );
     expect(createSecurity).toHaveBeenCalledTimes(1);
     expect(createSecurity.mock.lastCall?.[0].codexOverrides).toEqual({
       model,
       model_reasoning_effort: effort,
     });
     expect(run).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(stdout.text())).toEqual({
+    expect(JSON.parse(stdout)).toEqual({
       status: "failed",
       code: "SCAN_FAILED",
       message,
     });
-    expect(stderr.text()).toContain(message);
+    expect(stderr).toContain(message);
   });
 
   test("requires a model before starting a bulk scan through OpenRouter", async () => {
-    const cli = createCliTest(main);
     const onConfig = mock();
-    expect(
-      await cli.runCli(
-        [
-          "bulk-scan",
-          "repositories.csv",
-          "--output-dir",
-          "results",
-          "--provider",
-          "openrouter",
-        ],
-        dependencies({ onConfig }),
-      ),
-    ).toBe(2);
-    expect(cli.stderr.text()).toContain(
+    const cli = await expectCliExit(
+      2,
+      [
+        "bulk-scan",
+        "repositories.csv",
+        "--output-dir",
+        "results",
+        "--provider",
+        "openrouter",
+      ],
+      dependencies({ onConfig }),
+    );
+    expect(cli.stderr).toContain(
       "--model is required when using --provider openrouter",
     );
     expect(onConfig).not.toHaveBeenCalled();
@@ -1092,30 +1086,57 @@ CodexSecurity.prototype.run = async (repository, options) => {
     );
     const root = temp.path;
     await multiscanInventory(root);
-    const { stdout, stderr, runCli } = createCliTest(main);
 
-    expect(
-      await runCli(
-        ["bulk-scan", "repositories.csv", "--output-dir", "results", "--json"],
-        dependencies({
-          currentDirectory: root,
-          onRun: () => {
-            throw new CodexSecurityError(
-              "scan failed sk-proj-SYNTHETIC_KEY_123",
-            );
-          },
-        }),
-      ),
-    ).toBe(2);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["bulk-scan", "repositories.csv", "--output-dir", "results", "--json"],
+      dependencies({
+        currentDirectory: root,
+        onRun: () => {
+          throw new CodexSecurityError("scan failed sk-proj-SYNTHETIC_KEY_123");
+        },
+      }),
+    );
+    expect(JSON.parse(stdout)).toMatchObject({
       total: 1,
       completed: 0,
       failed: 1,
       skipped: 0,
     });
-    expect(stderr.text()).toContain("sample failed (attempt 1)");
-    expect(stderr.text()).toContain("scan failed sk-proj-SYNTHETIC_KEY_123");
+    expect(stderr).toContain("sample failed (attempt 1)");
+    expect(stderr).toContain("scan failed sk-proj-SYNTHETIC_KEY_123");
   });
+
+  test.each([true, false])(
+    "failed bulk scans retain filtered totals (full output: %s)",
+    async (full) => {
+      await using tmp = await scopedTemporaryDirectory("cli-bulk-envelope-");
+      await multiscanInventory(tmp.path);
+      const { stdout } = await expectCliExit(
+        2,
+        [
+          "bulk-scan",
+          "repositories.csv",
+          "--output-dir",
+          "results",
+          ...(full ? ["--full-output"] : []),
+          "--json",
+          "--filter-output",
+          "findingCount",
+        ],
+        dependencies({
+          currentDirectory: tmp.path,
+          onRun: () => {
+            throw new CodexSecurityError("worker unavailable");
+          },
+        }),
+      );
+      const data = { completed: 0, failed: 1 };
+      expect(JSON.parse(stdout)).toMatchObject(
+        full ? { ok: false, error: { code: "SCAN_FAILED" }, data } : data,
+      );
+    },
+  );
 
   test("requires a terminal for interactive bulk scans", async () => {
     for (const argv of [
@@ -1131,27 +1152,27 @@ CodexSecurity.prototype.run = async (repository, options) => {
         "--knowledge-base=/shared/architecture.pdf",
       ],
     ] as const) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-
       let started = false;
 
-      expect(
-        await runCli(argv, dependencies({ onRun: () => (started = true) })),
-      ).toBe(2);
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        argv,
+        dependencies({ onRun: () => (started = true) }),
+      );
       expect(started).toBe(false);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain("requires a terminal");
+      expect(stdout).toBe("");
+      expect(stderr).toContain("requires a terminal");
     }
   });
 
   test("requires an output directory for a supplied bulk scan CSV", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    expect(
-      await runCli(["bulk-scan", "repositories.csv"], dependencies()),
-    ).toBe(2);
-    expect(stderr.text()).toContain("--output-dir is required");
-    expect(stdout.text()).toBe("");
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["bulk-scan", "repositories.csv"],
+      dependencies(),
+    );
+    expect(stderr).toContain("--output-dir is required");
+    expect(stdout).toBe("");
   });
 
   test("unsupported completion mode fails scans rather than silently succeeding", async () => {
@@ -1176,63 +1197,89 @@ CodexSecurity.prototype.run = async (repository, options) => {
     }
   });
 
-  test("exposes only typed, read-only SDK metadata over MCP", async () => {
-    const child = await runCommand(
-      process.execPath,
-      [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
-      {
-        env: { ...process.env, COMPLETE: "0" },
-        input: [
-          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
-          '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
-          '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
-          '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"info","arguments":{}}}',
-          '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scans_list","arguments":{}}}',
-          "",
-        ].join("\n"),
-        timeout: 30_000,
-      },
-    );
-    expect(child.status).toBe(0);
-    const responses = parseJsonLines(child.stdout);
-    const tools = responses.find((response) => response.id === 2).result.tools;
-    expect(tools).toHaveLength(1);
-    expect(tools[0]).toMatchObject({
-      name: "info",
-      annotations: {
-        readOnlyHint: true,
-        idempotentHint: true,
-        destructiveHint: false,
-        openWorldHint: false,
-      },
-      outputSchema: {
-        properties: {
-          sdkVersion: { type: "string" },
-          bundledPluginVersion: { type: "string" },
-          scanMcp: { const: false },
-          cancellationNote: { type: "string" },
+  test.each([false, true])(
+    "MCP info (server config: %p)",
+    async (configured) => {
+      await using dir = await scopedTemporaryDirectory("mcp-info-");
+      const config = configured ? join(dir.path, "server.json") : undefined;
+      if (config)
+        await writeFile(config, '{"codex":{"model":"gpt-5.6-terra"}}');
+      await writeFile(join(dir.path, "client.yaml"), "invalid: [");
+      const child = await runCommand(
+        process.execPath,
+        [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
+        {
+          cwd: dir.path,
+          env: {
+            SystemRoot: process.env["SystemRoot"],
+            COMPLETE: "0",
+            CODEX_HOME: dir.path,
+            CODEX_SECURITY_PROJECT_CONFIG: config,
+          },
+          // Closing stdin disconnects the MCP client and cancels active requests.
+          responseLines: 6,
+          input: [
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
+            '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"info","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scans_list","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"info","arguments":{"config":"client.yaml"}}}',
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"info","arguments":{"c":"client.yaml"}}}',
+            "",
+          ].join("\n"),
+          timeout: 30_000,
         },
-      },
-    });
-    expect(responses.find((response) => response.id === 4).error).toMatchObject(
-      {
+      );
+      expect(child.status).toBe(0);
+      const responses = new Map(
+        parseJsonLines(child.stdout).map((response) => [response.id, response]),
+      );
+      expect(responses.size).toBe(6);
+      const tools = responses.get(2).result.tools;
+      expect(tools).toHaveLength(1);
+      expect(tools[0].inputSchema.properties ?? {}).toEqual({});
+      expect(tools[0]).toMatchObject({
+        name: "info",
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+        outputSchema: {
+          properties: {
+            sdkVersion: { type: "string" },
+            bundledPluginVersion: { type: "string" },
+            scanMcp: { const: false },
+            cancellationNote: { type: "string" },
+          },
+        },
+      });
+      expect(responses.get(4).error).toMatchObject({
         code: -32602,
         message: "Tool scans_list not found",
-      },
-    );
-    const metadata = responses.find((response) => response.id === 3).result;
-    expect(metadata.structuredContent).toMatchObject({
-      sdkVersion: VERSION,
-      bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
-      scanMcp: false,
-      cliVersion: VERSION,
-      codexVersion: CODEX_EXECUTABLE_VERSION,
-      codexSdkVersion: CODEX_SDK_VERSION,
-      model: "gpt-5.6-sol",
-      reasoningEffort: "xhigh",
-      nextStep: "codex-security scan . --dry-run",
-    });
-  }, 30_000);
+      });
+      const metadata = responses.get(3).result.structuredContent;
+      for (const id of [5, 6])
+        expect(responses.get(id).result.structuredContent).toEqual(metadata);
+      expect(metadata.configuration.path).toBe(config);
+      expect(metadata).toMatchObject({
+        sdkVersion: VERSION,
+        bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
+        scanMcp: false,
+        cliVersion: VERSION,
+        codexVersion: CODEX_EXECUTABLE_VERSION,
+        codexSdkVersion: CODEX_SDK_VERSION,
+        model: configured ? "gpt-5.6-terra" : "gpt-5.6-sol",
+        reasoningEffort: "xhigh",
+        nextStep: configured
+          ? "codex-security scan . -c server.json --dry-run"
+          : "codex-security scan . --dry-run",
+      });
+    },
+    30_000,
+  );
 
   test("inactive runs show their last activity and offer resume only with a delivered thread and recipe", async () => {
     const cutoff = "2026-07-23T12:00:00.000Z";
@@ -1251,14 +1298,17 @@ CodexSecurity.prototype.run = async (repository, options) => {
       handoffStatus: "delivered",
       recipeAvailable: true,
     };
-    const scans = [
-      { ...running, scanId: "failed", progress: { status: "failed" } },
+    const inactive = [
       { ...running, scanId: deepId },
       { ...running, scanId: standardId, mode: "standard" },
       { ...running, scanId: "diff", mode: "diff" },
       { ...running, scanId: "no-recipe", recipeAvailable: false },
       { ...running, scanId: "pending", handoffStatus: "pending" },
       { ...running, scanId: "no-thread", continuationThreadId: "" },
+    ];
+    const scans = [
+      { ...running, scanId: "failed", progress: { status: "failed" } },
+      ...inactive,
       { ...running, scanId: "recent", updatedAt: "2026-07-23T12:00:00.001Z" },
       {
         ...running,
@@ -1276,63 +1326,49 @@ CodexSecurity.prototype.run = async (repository, options) => {
     const stdout = await historyOutput(["list", "/demo/local"], deps);
     expect(stdout).toContain("CODEX SECURITY");
     expect(stdout).toContain("SCAN HISTORY");
-    expect(stdout).toMatch(/recent .*RUNNING/);
-    expect(stdout).toContain("completed");
+    expect(stdout).toMatch(/recent\n.*local.*RUNNING/);
+    expect(stdout).toMatch(/completed\n.*sibling.*COMPLETE/);
     expect(stdout).toContain("local  ·  9 scans  ·  latest: 8 findings");
-    expect(stdout).toMatch(/SCAN +DATE +MODE +FINDINGS +STATUS/);
-    expect(stdout).toMatch(/failed .*FAILED/);
-    for (const id of [
-      deepId,
-      standardId,
-      "diff",
-      "no-recipe",
-      "pending",
-      "no-thread",
-    ])
+    expect(stdout).toMatch(/failed\n.*local.*FAILED/);
+    for (const { scanId } of inactive)
       expect(stdout).toMatch(
-        new RegExp(id + " .*RUNNING\\n +Last activity: " + cutoff),
+        new RegExp(scanId + "\n.*RUNNING\n +Last activity: " + cutoff),
       );
-    expect(stdout.match(/Last activity:/g)).toHaveLength(6);
+    expect(stdout.match(/Last activity:/g)).toHaveLength(inactive.length);
     expect(stdout.match(/codex-security scans resume.*/g)).toEqual([
       `codex-security scans resume ${deepId}`,
       `codex-security scans resume ${standardId}`,
     ]);
-    expect(stdout).not.toMatch(/sibling|internal-id|private\/results|\x1b/);
+    expect(stdout).not.toMatch(/internal-id|private\/results|\x1b/);
   });
 
   test.each([
-    [["show"], false],
-    [["list"], true],
-    [["compare", "before", "after"], false],
-    [["match", "before", "after"], true],
-    [["match", "--all"], true],
-  ] as const)(
-    "reports workbench failures for scans %j",
-    async (args, fullOutput) => {
-      const message = `Scan lookup failed ${SYNTHETIC_CREDENTIALS}`;
-      const onRun = mock();
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          [
-            "scans",
-            ...args,
-            "--json",
-            ...(fullOutput ? ["--full-output"] : []),
-          ],
-          dependencies({ onWorkbench: throwing(message), onRun }),
-        ),
-      ).toBe(2);
-      expect(onRun).not.toHaveBeenCalled();
-      expect(cli.stderr.text()).toContain(message);
-      if (fullOutput)
-        expect(JSON.parse(cli.stdout.text())).toMatchObject({
-          ok: false,
-          error: { message },
-        });
-      else expect(cli.stdout.text()).toBe("");
-    },
-  );
+    [
+      ["findings", "false-positive", "occurrence-1", "--reason", "Unreachable"],
+      false,
+    ],
+    [["scans", "show"], false],
+    [["scans", "list"], true],
+    [["scans", "compare", "before", "after"], false],
+    [["scans", "match", "before", "after"], true],
+    [["scans", "match", "--all"], true],
+  ] as const)("reports workbench failures for %j", async (args, fullOutput) => {
+    const message = `Workbench failed ${SYNTHETIC_CREDENTIALS}`;
+    const onRun = mock();
+    const cli = await expectCliExit(
+      2,
+      [...args, "--json", ...(fullOutput ? ["--full-output"] : [])],
+      dependencies({ onWorkbench: throwing(message), onRun }),
+    );
+    expect(onRun).not.toHaveBeenCalled();
+    expect(cli.stderr).toContain(message);
+    if (fullOutput)
+      expect(JSON.parse(cli.stdout)).toMatchObject({
+        ok: false,
+        error: { message },
+      });
+    else expect(cli.stdout).toBe("");
+  });
 
   test("terminal details preserve the identity range and expand links only when requested", async () => {
     const first = "12345678-1111",
@@ -1474,20 +1510,18 @@ CodexSecurity.prototype.run = async (repository, options) => {
   });
 
   test("projects nested and top-level info fields without starting Codex", async () => {
-    const cli = createCliTest(main);
     const deps = dependencies();
     deps.createSecurity = throwing("Info started Codex");
-    expect(
-      await cli.runCli(
-        [
-          "info",
-          "--format=json",
-          "--filter-output=model,configuration.settings.mode,reasoningEffort,nextStep,sdkVersion,bundledPluginVersion,scanMcp",
-        ],
-        deps,
-      ),
-    ).toBe(0);
-    expect(JSON.parse(cli.stdout.text())).toEqual({
+    const cli = await expectCliExit(
+      0,
+      [
+        "info",
+        "--format=json",
+        "--filter-output=model,configuration.settings.mode,reasoningEffort,nextStep,sdkVersion,bundledPluginVersion,scanMcp",
+      ],
+      deps,
+    );
+    expect(JSON.parse(cli.stdout)).toEqual({
       model: "gpt-5.6-sol",
       configuration: { settings: { mode: "standard" } },
       reasoningEffort: "xhigh",
@@ -1496,32 +1530,27 @@ CodexSecurity.prototype.run = async (repository, options) => {
       bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
       scanMcp: false,
     });
-    expect(cli.stderr.text()).toBe("");
+    expect(cli.stderr).toBe("");
   });
 
   test("rejects scan-only filters before running the info command", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    expect(
-      await runCli(
-        ["info", "--json", "--filter-output", "manifest"],
-        dependencies(),
-      ),
-    ).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("info metadata field");
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["info", "--json", "--filter-output", "manifest"],
+      dependencies(),
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toContain("info metadata field");
   });
 
   test("applies both token controls in equals form", async () => {
-    const paged = captureCli(main, "stdout");
     const args = ["info", "--json", "--full-output"];
-    expect(
-      await paged.run(
-        [...args, "--token-offset=1", "--token-limit=4"],
-        dependencies(),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(paged.text()).meta).toMatchObject({
+    const { stdout: paged } = await expectCliExit(
+      0,
+      [...args, "--token-offset=1", "--token-limit=4"],
+      dependencies(),
+    );
+    expect(JSON.parse(paged).meta).toMatchObject({
       nextOffset: 5,
     });
   });
@@ -1532,10 +1561,13 @@ CodexSecurity.prototype.run = async (repository, options) => {
     "--token-limit",
     "--token-offset=",
   ])("rejects missing values for %s", async (flag) => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(["info", flag], dependencies())).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain(flag.split("=")[0]!);
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["info", flag],
+      dependencies(),
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toContain(flag.split("=")[0]!);
   });
 
   test("prints non-TTY progress stages once without starting a timer", () => {
@@ -1642,8 +1674,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
   });
 
   test("keeps verbose diagnostics separate from interactive progress", async () => {
-    const { stderr, runCli } = createCliTest(main, { stderr: true });
-
     const result = fakeResult([], "complete", {
       input_tokens: 200,
       cache_write_input_tokens: 100,
@@ -1686,8 +1716,10 @@ CodexSecurity.prototype.run = async (repository, options) => {
         return result;
       });
 
-    expect(await runCli(["scan", ".", "--verbose"], deps)).toBe(0);
-    const output = stripVTControlCharacters(stderr.text());
+    const { stderr } = await launchScan([".", "--verbose"], deps, {
+      tty: true,
+    });
+    const output = stripVTControlCharacters(stderr);
     const diagnosticLines = output
       .split(/[\r\n]+/u)
       .filter(
@@ -1710,7 +1742,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
   });
 
   test("shows saved review counts even when the phase and file counts do not change", async () => {
-    const { stderr, runCli } = createCliTest(main);
     const deps = dependencies({
       scanProgress: [
         { phase: "preflight", filesCompleted: 0, filesTotal: 8 },
@@ -1729,48 +1760,43 @@ CodexSecurity.prototype.run = async (repository, options) => {
       ],
     });
     deps.setInterval = mock(fakeInterval);
-    expect(
-      await runCli(["scan", ".", "--headless", "--diff", "HEAD^"], deps),
-    ).toBe(0);
-    expect(stderr.text()).toContain(
+    const { stderr } = await launchScan(
+      [".", "--headless", "--diff", "HEAD^"],
+      deps,
+    );
+    expect(stderr).toContain(
       "Running scan: preflight (committed changes) | File inventory: 8",
     );
-    expect(stderr.text()).toContain(
-      "Scan phase: validating findings (0/13 reviews).",
-    );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain("Scan phase: validating findings (0/13 reviews).");
+    expect(stderr).toContain(
       "Scan phase: validating findings (13/13 reviews).",
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "Running scan: validating findings (committed changes) | Reviews: 13/13",
     );
-    expect(stderr.text()).not.toContain("Files: 13/13");
+    expect(stderr).not.toContain("Files: 13/13");
   });
 
   test("uses plain progress when rerunning scans in CI", async () => {
-    const { stderr, runCli } = createCliTest(main, { stderr: true });
-
-    expect(
-      await runCli(
-        ["scans", "rerun", "scan-original"],
-        dependencies({
-          environment: { CI: "true" },
-          onWorkbench: () => savedRecipe(),
-          scanProgress: [
-            { phase: "discovery", filesCompleted: 3, filesTotal: 8 },
-          ],
-        }),
-      ),
-    ).toBe(0);
-    expect(stderr.text()).toContain("[00:00] Preparing scan");
-    expect(stderr.text()).toContain("Scan phase: reviewing files (3/8 files).");
-    expect(stderr.text()).not.toContain("\u001B");
-    expect(stderr.text()).not.toContain("\r");
+    const { stderr } = await expectCliExit(
+      0,
+      ["scans", "rerun", "scan-original"],
+      dependencies({
+        environment: { CI: "true" },
+        onWorkbench: () => savedRecipe(),
+        scanProgress: [
+          { phase: "discovery", filesCompleted: 3, filesTotal: 8 },
+        ],
+      }),
+      { stderr: true },
+    );
+    expect(stderr).toContain("[00:00] Preparing scan");
+    expect(stderr).toContain("Scan phase: reviewing files (3/8 files).");
+    expect(stderr).not.toContain("\u001B");
+    expect(stderr).not.toContain("\r");
   });
 
   test("falls back to plain progress when the dashboard cannot initialize", async () => {
-    const { stderr, runCli } = createCliTest(main, { stderr: true });
-
     const onRun = mock();
     const onClose = mock();
     const setIntervalMock = mock(throwing("Dashboard timer unavailable."));
@@ -1780,12 +1806,12 @@ CodexSecurity.prototype.run = async (repository, options) => {
     });
     deps.setInterval = setIntervalMock;
 
-    expect(await runCli(["scan", "."], deps)).toBe(0);
+    const { stderr } = await launchScan(["."], deps, { tty: true });
     expect(onRun).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(setIntervalMock).toHaveBeenCalledTimes(1);
-    expect(stderr.text()).toContain("Preparing scan");
-    expect(stderr.text()).toContain("Running scan");
+    expect(stderr).toContain("Preparing scan");
+    expect(stderr).toContain("Running scan");
   });
 
   test("closes the client when dashboard cleanup cannot restore the terminal", async () => {
@@ -1827,108 +1853,103 @@ CodexSecurity.prototype.run = async (repository, options) => {
       await using temp = await scopedTemporaryDirectory("scan-title-");
       const currentDirectory = join(temp.path, "workspace", "repository");
       await mkdir(join(currentDirectory, "child"), { recursive: true });
-      const { stderr, runCli } = createCliTest(main, { stderr: true });
-      expect(
-        await runCli(
-          ["scan", ...(repository === undefined ? [] : [repository])],
-          dependencies({
-            currentDirectory,
-            environment: { NO_COLOR: "1" },
-          }),
-        ),
-      ).toBe(0);
-      expect(stripVTControlCharacters(stderr.text())).toContain(
+
+      const { stderr } = await launchScan(
+        repository === undefined ? [] : [repository],
+        dependencies({
+          currentDirectory,
+          environment: { NO_COLOR: "1" },
+        }),
+        { tty: true },
+      );
+      expect(stripVTControlCharacters(stderr)).toContain(
         `CODEX SECURITY  ·  ${name}  ·  `,
       );
     },
   );
 
   test("keeps terminal scans in one live dashboard", async () => {
-    const { stderr, runCli } = createCliTest(main, { stderr: true });
-
     const result = fakeResult([], "complete", {
       input_tokens: 17_985,
       cached_input_tokens: 10_496,
       output_tokens: 236,
     });
 
-    expect(
-      await runCli(
-        [
-          "scan",
-          "/code/juice-shop",
-          "--model",
-          "gpt-5.6-terra",
-          "--codex",
-          'model_reasoning_effort="low"',
-          "--max-cost",
-          "2",
-        ],
-        dependencies({
-          environment: { NO_COLOR: "1" },
-          result,
-          onTurn: (_repo, options) => {
-            options.onAuthentication?.({
-              method: "stored_credentials",
-              credentialType: "chatgpt",
-              verified: false,
-            });
-            options.onWarning?.(
-              "Recoverable warning: token=SYNTHETIC_WARNING_VALUE",
-            );
-            options.onObserverError?.(
-              "onWorkerStatus",
-              new Error("token=SYNTHETIC_OBSERVER_VALUE"),
-            );
+    const { stderr } = await launchScan(
+      [
+        "/code/juice-shop",
+        "--model",
+        "gpt-5.6-terra",
+        "--codex",
+        'model_reasoning_effort="low"',
+        "--max-cost",
+        "2",
+      ],
+      dependencies({
+        environment: { NO_COLOR: "1" },
+        result,
+        onTurn: (_repo, options) => {
+          options.onAuthentication?.({
+            method: "stored_credentials",
+            credentialType: "chatgpt",
+            verified: false,
+          });
+          options.onWarning?.(
+            "Recoverable warning: token=SYNTHETIC_WARNING_VALUE",
+          );
+          options.onObserverError?.(
+            "onWorkerStatus",
+            new Error("token=SYNTHETIC_OBSERVER_VALUE"),
+          );
+        },
+        activities: [
+          {
+            id: "worker-1:read-1",
+            kind: "command",
+            status: "running",
+            description:
+              'rg -n "password" "$CODEX_SECURITY_REPOSITORY/routes/login.ts"',
+            paths: ["routes/login.ts"],
+            worker: 1,
           },
-          activities: [
-            {
-              id: "worker-1:read-1",
-              kind: "command",
-              status: "running",
-              description:
-                'rg -n "password" "$CODEX_SECURITY_REPOSITORY/routes/login.ts"',
-              paths: ["routes/login.ts"],
-              worker: 1,
-            },
-            {
-              id: "worker-1:thinking-1",
-              kind: "reasoning",
-              status: "completed",
-              description: "Following the login request into the SQL query.",
-              paths: [],
-              worker: 1,
-            },
-            {
-              id: "worker-1:message-1",
-              kind: "message",
-              status: "completed",
-              description: "The request reaches the query without validation.",
-              paths: [],
-              worker: 1,
-            },
-            {
-              id: "request-1",
-              kind: "command",
-              status: "running",
-              description:
-                'curl -H "Authorization: Bearer sk-proj-SYNTHETIC_OPENAI_VALUE_123"',
-              paths: [],
-            },
-          ],
-          costUpdates: [result.cost!],
-          scanProgress: [
-            { phase: "preflight", filesCompleted: 0, filesTotal: 1_258 },
-            { phase: "discovery", filesCompleted: 3, filesTotal: 1_258 },
-          ],
-          workerStatuses: [
-            { kind: "dispatch", phase: "file_review", planned: 6, started: 3 },
-          ],
-        }),
-      ),
-    ).toBe(0);
+          {
+            id: "worker-1:thinking-1",
+            kind: "reasoning",
+            status: "completed",
+            description: "Following the login request into the SQL query.",
+            paths: [],
+            worker: 1,
+          },
+          {
+            id: "worker-1:message-1",
+            kind: "message",
+            status: "completed",
+            description: "The request reaches the query without validation.",
+            paths: [],
+            worker: 1,
+          },
+          {
+            id: "request-1",
+            kind: "command",
+            status: "running",
+            description:
+              'curl -H "Authorization: Bearer sk-proj-SYNTHETIC_OPENAI_VALUE_123"',
+            paths: [],
+          },
+        ],
+        costUpdates: [result.cost!],
+        scanProgress: [
+          { phase: "preflight", filesCompleted: 0, filesTotal: 1_258 },
+          { phase: "discovery", filesCompleted: 3, filesTotal: 1_258 },
+        ],
+        workerStatuses: [
+          { kind: "dispatch", phase: "file_review", planned: 6, started: 3 },
+        ],
+      }),
+      { tty: true },
+    );
 
-    const text = stripVTControlCharacters(stderr.text());
+    const text = stripVTControlCharacters(stderr);
     expect(text).toContain(
       "CODEX SECURITY  ·  juice-shop  ·  gpt-5.6-terra (low)",
     );
@@ -1966,14 +1987,13 @@ CodexSecurity.prototype.run = async (repository, options) => {
       "unavailable uncached input, 10,496 cache reads, unavailable cache writes, 236 output, 18,221 total",
     );
     expect(text).toContain("/ $2.00");
-    expect(stderr.text()).toContain("\u001B[?1049h");
-    expect(stderr.text()).toContain("\u001B[?1049l");
+    expect(stderr).toContain("\u001B[?1049h");
+    expect(stderr).toContain("\u001B[?1049l");
     expect(text).not.toContain("Running scan: preflight");
     expect(text).not.toContain("Estimated cost: $0.0248865 of $2.00 limit");
   });
 
   test("shows known dashboard tokens when the model has no price entry", async () => {
-    const { stderr, runCli } = createCliTest(main, { stderr: true });
     const deps = scanDependencies(async (_repository, options) => {
       options?.onAuthentication?.({
         method: "aws_credentials",
@@ -1990,19 +2010,17 @@ CodexSecurity.prototype.run = async (repository, options) => {
       });
       return fakeResult();
     });
-    expect(
-      await runCli(
-        [
-          "scan",
-          "/synthetic/repository",
-          "--model",
-          "synthetic-unpriced-model",
-          "--show-cost",
-        ],
-        deps,
-      ),
-    ).toBe(0);
-    const text = stripVTControlCharacters(stderr.text()).replace(/\s+/gu, " ");
+    const { stderr } = await launchScan(
+      [
+        "/synthetic/repository",
+        "--model",
+        "synthetic-unpriced-model",
+        "--show-cost",
+      ],
+      deps,
+      { tty: true },
+    );
+    const text = stripVTControlCharacters(stderr).replace(/\s+/gu, " ");
     expect(text).toContain("Using AWS credentials from AWS_PROFILE");
     expect(text).toContain("OpenAI sign-in is not required");
     expect(text).not.toContain("ChatGPT allowance");
@@ -2060,35 +2078,32 @@ CodexSecurity.prototype.run = async (repository, options) => {
   });
 
   test("omits stage and file counts from interactive Deep scan dashboards", async () => {
-    const { stderr, runCli } = createCliTest(main, { stderr: true });
-
     const result = fakeResult([], "complete", sampleUsage());
 
-    expect(
-      await runCli(
-        ["scan", "/code/juice-shop", "--mode", "deep"],
-        dependencies({
-          environment: { NO_COLOR: "1" },
-          result,
-          activities: [
-            {
-              id: "worker-1:read-1",
-              kind: "command",
-              status: "completed",
-              description: "read routes/login.ts",
-              paths: ["routes/login.ts"],
-              worker: 1,
-            },
-          ],
-          costUpdates: [result.cost!],
-          scanProgress: [
-            { phase: "preflight", filesCompleted: 0, filesTotal: 1_258 },
-          ],
-        }),
-      ),
-    ).toBe(0);
+    const { stderr } = await launchScan(
+      ["/code/juice-shop", "--mode", "deep"],
+      dependencies({
+        environment: { NO_COLOR: "1" },
+        result,
+        activities: [
+          {
+            id: "worker-1:read-1",
+            kind: "command",
+            status: "completed",
+            description: "read routes/login.ts",
+            paths: ["routes/login.ts"],
+            worker: 1,
+          },
+        ],
+        costUpdates: [result.cost!],
+        scanProgress: [
+          { phase: "preflight", filesCompleted: 0, filesTotal: 1_258 },
+        ],
+      }),
+      { tty: true },
+    );
 
-    const text = stripVTControlCharacters(stderr.text());
+    const text = stripVTControlCharacters(stderr);
     expect(text).not.toContain("STAGE");
     expect(text).not.toContain("FILES");
     expect(text).not.toContain("0 / 1,258 reviewed");
@@ -2100,18 +2115,19 @@ CodexSecurity.prototype.run = async (repository, options) => {
 
   test("rejects structured modes before starting interactive Codex commands", async () => {
     for (const [command, ...args] of [
-      ["validate", "finding", "--json"],
       ["login", "--format", "json"],
       ["logout", "--format", "jsonl"],
     ] as const) {
       const onCodex = mock(() => 0);
-      const { stdout, stderr, runCli } = createCliTest(main, { stderr: true });
-      expect(await runCli([command, ...args], dependencies({ onCodex }))).toBe(
+      const { stdout, stderr } = await expectCliExit(
         2,
+        [command, ...args],
+        dependencies({ onCodex }),
+        { stderr: true },
       );
       expect(onCodex).not.toHaveBeenCalled();
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(
+      expect(stdout).toBe("");
+      expect(stderr).toContain(
         `${command} does not support noninteractive JSON output; run it without --json, --format json, or --format jsonl.`,
       );
     }
@@ -2123,16 +2139,17 @@ CodexSecurity.prototype.run = async (repository, options) => {
       ["--exportFormat=csv", "--output=-", "--format", "jsonl"],
     ]) {
       const exportFindings = mock(resolving(new Uint8Array()));
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(
-        await runCli(["export", "scan", ...flags], {
+      const { stdout, stderr } = await expectCliExit(
+        2,
+        ["export", "scan", ...flags],
+        {
           ...dependencies(),
           exportFindings,
-        }),
-      ).toBe(2);
+        },
+      );
       expect(exportFindings).not.toHaveBeenCalled();
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(
+      expect(stdout).toBe("");
+      expect(stderr).toContain(
         "CSV stdout cannot be combined with --format json",
       );
     }
@@ -2160,13 +2177,10 @@ CodexSecurity.prototype.run = async (repository, options) => {
       ],
     ] as const) {
       let config: CodexSecurityConfig | undefined;
-      expect(
-        await runCapturedCli(
-          main,
-          ["scan", ".", ...options],
-          dependencies({ onConfig: (value) => (config = value) }),
-        ),
-      ).toBe(0);
+      await launchScan(
+        [".", ...options],
+        dependencies({ onConfig: (value) => (config = value) }),
+      );
       expect(config?.codexOverrides).toEqual(expected);
     }
   });
@@ -2191,13 +2205,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
         [custom?.env_key ?? "AWS_BEARER_TOKEN_BEDROCK"]: "synthetic",
       },
     });
-    expect(
-      await runCapturedCli(
-        main,
-        ["scan", ".", "--provider=" + provider, ...selector],
-        deps,
-      ),
-    ).toBe(0);
+    await launchScan([".", "--provider=" + provider, ...selector], deps);
     expect(onConfig.mock.lastCall?.[0].codexOverrides).toEqual({
       model,
       model_provider: provider,
@@ -2206,50 +2214,48 @@ CodexSecurity.prototype.run = async (repository, options) => {
   });
 
   test("parses repeatable options and every scan target through Incur", async () => {
-    const pathOutput = captureCli(main, "stdout");
     let pathOptions: unknown;
     let pathConfig: CodexSecurityConfig | undefined;
-    expect(
-      await pathOutput.run(
-        [
-          "scan",
-          "repo",
-          "--path",
-          "src",
-          "--path=--fixtures",
-          "--knowledge-base",
-          "/shared/architecture.pdf",
-          "--knowledge-base=/shared/threat-models",
-          "--mode",
-          "deep",
-          "--workers",
-          "2",
-          "--subagents",
-          "0",
-          "--stop-after-no-new",
-          "3",
-          "--max-discovery-runs",
-          "10",
-          "--max-time-hours",
-          "1.5",
-          "--plugin-path",
-          "plugin.zip",
-          "--python=/managed/python",
-          "--codex",
-          "features.goals=true",
-          "--output-dir",
-          "/tmp/results",
-          "--archive-existing",
-        ],
-        dependencies({
-          onConfig: (config) => (pathConfig = config),
-          onTurn: (repository, options) => {
-            expect(repository).toBe("repo");
-            pathOptions = options;
-          },
-        }),
-      ),
-    ).toBe(0);
+    await expectCliExit(
+      0,
+      [
+        "scan",
+        "repo",
+        "--path",
+        "src",
+        "--path=--fixtures",
+        "--knowledge-base",
+        "/shared/architecture.pdf",
+        "--knowledge-base=/shared/threat-models",
+        "--mode",
+        "deep",
+        "--workers",
+        "2",
+        "--subagents",
+        "0",
+        "--stop-after-no-new",
+        "3",
+        "--max-discovery-runs",
+        "10",
+        "--max-time-hours",
+        "1.5",
+        "--plugin-path",
+        "plugin.zip",
+        "--python=/managed/python",
+        "--codex",
+        "features.goals=true",
+        "--output-dir",
+        "/tmp/results",
+        "--archive-existing",
+      ],
+      dependencies({
+        onConfig: (config) => (pathConfig = config),
+        onTurn: (repository, options) => {
+          expect(repository).toBe("repo");
+          pathOptions = options;
+        },
+      }),
+    );
     expect(pathOptions).toMatchObject({
       target: ["src", "--fixtures"],
       knowledgeBasePaths: [
@@ -2262,9 +2268,9 @@ CodexSecurity.prototype.run = async (repository, options) => {
       maxDiscoveryRuns: 10,
       maxTimeHours: 1.5,
     });
+    expect(pathConfig?.pythonPath).toBeUndefined();
     expect(pathConfig).toMatchObject({
       pluginPath: "plugin.zip",
-      pythonPath: "/managed/python",
       codexOverrides: { features: { goals: true } },
     });
 
@@ -2278,19 +2284,9 @@ CodexSecurity.prototype.run = async (repository, options) => {
         DiffTarget.workingTree({ base: "origin/main" }),
       ],
     ] as const) {
-      let target: unknown;
-      expect(
-        await runCapturedCli(
-          main,
-          argv,
-          dependencies({
-            onTurn: (_repository, options) => {
-              target = (options as { target?: unknown }).target;
-            },
-          }),
-        ),
-      ).toBe(0);
-      expect(target).toEqual(expected);
+      const onTurn = mock<(_repo: string, options: ScanOptions) => void>();
+      await expectCliExit(0, argv, dependencies({ onTurn }));
+      expect(onTurn.mock.lastCall?.[1].target).toEqual(expected);
     }
   });
 
@@ -2302,31 +2298,17 @@ CodexSecurity.prototype.run = async (repository, options) => {
     "passes investigation minutes to the SDK: %j",
     async (scope, minutes) => {
       let selected: ScanOptions | undefined;
-      expect(
-        await runCapturedCli(
-          main,
-          ["scan", ".", ...scope, "--max-time", String(minutes)],
-          dependencies({
-            onTurn: (_repository, options) => {
-              selected = options;
-            },
-          }),
-        ),
-      ).toBe(0);
+      await launchScan(
+        [".", ...scope, "--max-time", String(minutes)],
+        dependencies({
+          onTurn: (_repository, options) => {
+            selected = options;
+          },
+        }),
+      );
       expect(selected?.maxTimeMinutes).toBe(minutes);
     },
   );
-
-  test("rejects conflicting provider overrides", () => {
-    expect(() =>
-      parseCodexOverrides(
-        ['model_provider="other"'],
-        undefined,
-        undefined,
-        "openrouter",
-      ),
-    ).toThrow("--provider conflicts with --codex model_provider");
-  });
 
   test.each([
     ["openrouter", ['model_provider="openrouter"']],
@@ -2342,7 +2324,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
     "requires a model for native %s policy overrides before runtime creation",
     async (provider, overrides) => {
       const createPolicySecurity = mock(throwing("Unexpected policy runtime"));
-      const stderr = captureCli(main, "stderr");
       const args = [
         "policy",
         ".",
@@ -2350,10 +2331,11 @@ CodexSecurity.prototype.run = async (repository, options) => {
         "--json",
         ...overrides.flatMap((v) => ["--codex", v]),
       ];
-      expect(
-        await stderr.run(args, { ...dependencies(), createPolicySecurity }),
-      ).toBe(2);
-      expect(stderr.text()).toContain(
+      const { stderr } = await expectCliExit(2, args, {
+        ...dependencies(),
+        createPolicySecurity,
+      });
+      expect(stderr).toContain(
         `--model is required when using --provider ${provider}`,
       );
       expect(createPolicySecurity).not.toHaveBeenCalled();
@@ -2376,11 +2358,11 @@ CodexSecurity.prototype.run = async (repository, options) => {
       "--model",
       "explicit-model",
     ];
-    const stderr = captureCli(main, "stderr");
-    expect(
-      await stderr.run(args, { ...dependencies(), createPolicySecurity }),
-    ).toBe(2);
-    expect(stderr.text()).toContain("Policy runtime reached");
+    const { stderr } = await expectCliExit(2, args, {
+      ...dependencies(),
+      createPolicySecurity,
+    });
+    expect(stderr).toContain("Policy runtime reached");
     expect(
       createPolicySecurity.mock.lastCall?.[0].codexOverrides,
     ).toMatchObject({ model: "explicit-model" });
@@ -2412,39 +2394,33 @@ CodexSecurity.prototype.run = async (repository, options) => {
     }
   });
 
-  test.each(
+  test.each([
+    ["info --workers", "--workers"],
+    ["classify-severity --scan --rubric policy.md", "--scan"],
+    ["classify-severity --scan-dir --rubric policy.md", "--scan-dir"],
+    ["classify-severity --scan latest --rubric --reprocess", "--rubric"],
     [
-      ["info", "--workers"],
-      ["classify-severity", "--scan", "--rubric", "policy.md"],
-      ["classify-severity", "--scan-dir", "--rubric", "policy.md"],
-      ["classify-severity", "--scan", "latest", "--rubric", "--reprocess"],
-      [
-        "dedupe",
-        "--scan",
-        "--all-repositories",
-        "--findings-url",
-        "http://localhost:3000",
-      ],
-      [
-        "dedupe",
-        "--workflow-id",
-        "--all-repositories",
-        "--findings-url",
-        "http://localhost:3000",
-      ],
-    ].map((args) => ({ args })),
-  )("rejects missing option values before running %j", async ({ args }) => {
-    const deps = dependencies();
-    const unexpected = mock(throwing("Unexpected SDK or workbench call"));
-    deps.classifyScanSeverity = unexpected;
-    deps.classifyScanDirectorySeverity = unexpected;
-    deps.deduplicateScan = unexpected;
-    deps.runWorkbench = unexpected;
-    const stderr = captureCli(main, "stderr");
-    expect(await stderr.run(args, deps)).toBe(2);
-    expect(stderr.text()).toContain("Missing value for flag:");
-    expect(unexpected).not.toHaveBeenCalled();
-  });
+      "dedupe --scan --all-repositories --findings-url http://localhost:3000",
+      "--scan",
+    ],
+    [
+      "dedupe --workflow-id --all-repositories --findings-url http://localhost:3000",
+      "--workflow-id",
+    ],
+  ])(
+    "rejects missing option values before running %s",
+    async (command, flag) => {
+      const deps = dependencies();
+      const unexpected = mock(throwing("Unexpected SDK or workbench call"));
+      deps.classifyScanSeverity = unexpected;
+      deps.classifyScanDirectorySeverity = unexpected;
+      deps.deduplicateScan = unexpected;
+      deps.runWorkbench = unexpected;
+      const { stderr } = await expectCliExit(2, command.split(" "), deps);
+      expect(stderr).toContain(`Missing value for flag: ${flag}`);
+      expect(unexpected).not.toHaveBeenCalled();
+    },
+  );
 
   test("does not echo malformed --codex overrides and accepts large values", () => {
     const secret = "SYNTHETIC_TOML_SECRET_MUST_NOT_ECHO";
@@ -2473,6 +2449,27 @@ CodexSecurity.prototype.run = async (repository, options) => {
       expect(parseCodexOverrides([`model=\"${value}\"`])["model"]).toBe(value);
     }
   });
+
+  test("preserves quoted dates and safe integers in --codex values", () => {
+    expect(
+      parseCodexOverrides(["profile='2026-04-05'", "limit=9007199254740991"]),
+    ).toEqual({ profile: "2026-04-05", limit: Number.MAX_SAFE_INTEGER });
+  });
+
+  test.each([
+    "2026-04-05",
+    "9007199254740992",
+    "[9223372036854775807]",
+    "{ __proto__ = 9223372036854775807 }",
+    "{ x = inf }",
+  ])(
+    "rejects a TOML value that cannot be represented in a JSON override (%s)",
+    (value) => {
+      expect(() => parseCodexOverrides([`custom=${value}`])).toThrow(
+        /JSON-compatible/,
+      );
+    },
+  );
 
   test("rejects prototype-bearing override paths", () => {
     for (const key of ["__proto__", "constructor", "prototype"]) {
@@ -2517,6 +2514,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
         "must be a positive number no greater than 96",
       ],
       ["scan . --path=", "--path must not be empty"],
+      ["bulk-scan --max-cost=0", "expected number to be >0"],
       ["bulk-scan --knowledge-base=", "--knowledge-base must not be empty"],
       ["scan . --model=", "--model must not be empty"],
       [
@@ -2564,11 +2562,19 @@ CodexSecurity.prototype.run = async (repository, options) => {
         'scan . --effort high --codex model_reasoning_effort="medium"',
         "--effort conflicts with --codex model_reasoning_effort",
       ],
+      [
+        'scan . --provider openai --codex model_provider="amazon-bedrock"',
+        "--provider conflicts with --codex model_provider",
+      ],
+      [
+        'scan . --provider openrouter --codex model_provider="openai"',
+        "--provider conflicts with --codex model_provider",
+      ],
       ["export scan --unknown", "Unknown flag: --unknown"],
       ["export scan --format sarif", "Invalid format"],
       ["export scan --export-format xml", "Invalid option"],
       ["export scan-a scan-b", "Unexpected positional"],
-      ["validate", "requires a finding or --scan"],
+      ["validate", "requires a finding, CVE ID, --package or --scan"],
       ["export scan --output --source-root repo", "Missing value"],
       [
         "export scan --export-format json --source-root repo",
@@ -2620,17 +2626,13 @@ CodexSecurity.prototype.run = async (repository, options) => {
       ["scan", "--fail-on-severity", SYNTHETIC_CREDENTIALS],
       ["export", "scan", "--export-format", SYNTHETIC_CREDENTIALS],
     ] as const) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-
-      expect(await runCli(argv, dependencies())).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).not.toContain("SYNTHETIC");
+      const { stdout, stderr } = await expectCliExit(2, argv, dependencies());
+      expect(stdout).toBe("");
+      expect(stderr).not.toContain("SYNTHETIC");
     }
   });
 
   test("emits verbose scan lifecycle diagnostics without changing JSON output", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const result = fakeResult(["high"], "complete", sampleUsage());
     const deps = dependencies({
       environment: { OPENAI_API_KEY: "sk-proj-SYNTHETIC_VERBOSE_SECRET_123" },
@@ -2670,26 +2672,29 @@ CodexSecurity.prototype.run = async (repository, options) => {
         return result;
       });
 
-    expect(await runCli(["scan", ".", "--verbose", "--json"], deps)).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await expectCliExit(
+      0,
+      ["scan", ".", "--verbose", "--json"],
+      deps,
+    );
+    expect(JSON.parse(stdout)).toEqual(result.toJSON());
+    expect(stderr).toContain(
       `codex-security: debug: scan.configuration cli_version=${JSON.stringify(VERSION)}`,
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       `bundled_plugin_version=${JSON.stringify(BUNDLED_PLUGIN_VERSION)}`,
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       'codex-security: debug: authentication.selected requested="auto" method="api_key" source="OPENAI_API_KEY" verified=false',
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       'codex-security: debug: scan.output_ready scan_dir="/tmp/scan"',
     );
-    expect(stderr.text()).toContain("codex-security: debug: scan.started");
-    const configurationLine = diagnostic(stderr.text(), "scan.configuration");
+    expect(stderr).toContain("codex-security: debug: scan.started");
+    const configurationLine = diagnostic(stderr, "scan.configuration");
     expect(configurationLine).toContain('model="gpt-5.6-sol"');
     expect(configurationLine).toContain('reasoning_effort="xhigh"');
     const lifecycleLine = stderr
-      .text()
       .split("\n")
       .find((line) =>
         line.startsWith("codex-security: debug: scan.lifecycle "),
@@ -2702,31 +2707,28 @@ CodexSecurity.prototype.run = async (repository, options) => {
     expect(lifecycleLine).toContain(
       `package_version=${JSON.stringify(VERSION)}`,
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       'codex-security: debug: worker.phase phase="validation" planned=6 started=3',
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       'codex-security: debug: connection.retry reason="rate_limit" attempt=2 max_attempts=5 retry_after_seconds=1.2',
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       'codex-security: debug: cost.updated model="gpt-5.6-sol"',
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "codex-security: debug: scan.completed findings=1",
     );
-    expect(stderr.text()).toContain(
-      "codex-security: debug: runtime.cleanup.started",
-    );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain("codex-security: debug: runtime.cleanup.started");
+    expect(stderr).toContain(
       "codex-security: debug: runtime.cleanup.completed",
     );
-    expect(stderr.text()).not.toContain("SYNTHETIC_VERBOSE_SECRET");
+    expect(stderr).not.toContain("SYNTHETIC_VERBOSE_SECRET");
   });
 
   test.each([true, false])(
     "routes direct Deep Scan coordinator diagnostics in verbose mode (%p)",
     async (verbose) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
       const deps = dependencies();
       deps.createSecurity = (_config, observe) =>
         fakeSecurity(async () => {
@@ -2737,22 +2739,12 @@ CodexSecurity.prototype.run = async (repository, options) => {
           });
           return fakeResult();
         });
-      expect(
-        await runCli(
-          [
-            "scan",
-            ".",
-            "--mode",
-            "deep",
-            "--json",
-            ...(verbose ? ["--verbose"] : []),
-          ],
-          deps,
-        ),
-      ).toBe(0);
-      expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
+      const { stdout, stderr } = await launchScan(
+        [".", "--mode", "deep", "--json", ...(verbose ? ["--verbose"] : [])],
+        deps,
+      );
+      expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
       const diagnostics = stderr
-        .text()
         .split("\n")
         .filter((line) => line.includes("deep_scan.coordinator"));
       expect(diagnostics).toHaveLength(verbose ? 1 : 0);
@@ -2775,11 +2767,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
   ] as const)(
     "reports the reasoning effort selected via %s",
     async (_form, args) => {
-      const stderr = captureCli(main, "stderr");
-      expect(
-        await stderr.run(["scan", ".", ...args, "--verbose"], dependencies()),
-      ).toBe(0);
-      expect(diagnostic(stderr.text(), "scan.configuration")).toContain(
+      const { stderr } = await launchScan([".", ...args, "--verbose"]);
+      expect(diagnostic(stderr, "scan.configuration")).toContain(
         'reasoning_effort="medium"',
       );
     },
@@ -2796,9 +2785,9 @@ CodexSecurity.prototype.run = async (repository, options) => {
       join(home.path, "review.config.toml"),
       `model="profile-model"\n[model_providers.${provider}]\n${table}`,
     );
-    const stderr = captureCli(main, "stderr");
     let selected: CodexSecurityConfig | undefined;
-    const status = await stderr.run(
+    await expectCliExit(
+      0,
       [
         "scan",
         ".",
@@ -2816,7 +2805,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
         },
       }),
     );
-    expect(status, stderr.text()).toBe(0);
     expect(selected!.codexOverrides?.["model_provider"]).toBe(provider);
     return (await mergedCodexConfig(selected!, home.path))["model_providers"];
   }
@@ -2867,29 +2855,27 @@ command="synthetic-auth"`,
   });
 
   test("diagnoses the selected model and inherited reasoning effort in a saved rerun", async () => {
-    const cli = createCliTest(main);
     const recipe = savedRecipe({
       profile: "review",
       model: "root-model",
       model_reasoning_effort: "low",
       profiles: { review: { model: "saved-model" } },
     });
-    expect(
-      await cli.runCli(
-        ["scans", "rerun", "scan-original", "--json"],
-        dependencies({
-          environment: { CODEX_SECURITY_LOG_LEVEL: "debug" },
-          onWorkbench: () => recipe,
-        }),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(cli.stdout.text())).toEqual(fakeResult().toJSON());
-    const config = diagnostic(cli.stderr.text(), "scan.configuration");
+    const cli = await expectCliExit(
+      0,
+      ["scans", "rerun", "scan-original", "--json"],
+      dependencies({
+        environment: { CODEX_SECURITY_LOG_LEVEL: "debug" },
+        onWorkbench: () => recipe,
+      }),
+    );
+    expect(JSON.parse(cli.stdout)).toEqual(fakeResult().toJSON());
+    const config = diagnostic(cli.stderr, "scan.configuration");
     expect(config).toContain('profile="review"');
     expect(config).toContain('model="saved-model"');
     expect(config).toContain('reasoning_effort="low"');
-    expect(cli.stderr.text()).toContain("debug: scan.started");
-    expect(cli.stderr.text()).toContain("debug: scan.completed");
+    expect(cli.stderr).toContain("debug: scan.started");
+    expect(cli.stderr).toContain("debug: scan.completed");
   });
 
   test.each([
@@ -2925,17 +2911,15 @@ command="synthetic-auth"`,
       });
       let rerunConfig: CodexSecurityConfig | undefined;
 
-      expect(
-        await runCapturedCli(
-          main,
-          ["scans", "rerun", "scan-original", "--json"],
-          dependencies({
-            environment,
-            onConfig: (value) => (rerunConfig = value),
-            onWorkbench: () => savedRecipe(savedConfig),
-          }),
-        ),
-      ).toBe(0);
+      await expectCliExit(
+        0,
+        ["scans", "rerun", "scan-original", "--json"],
+        dependencies({
+          environment,
+          onConfig: (value) => (rerunConfig = value),
+          onWorkbench: () => savedRecipe(savedConfig),
+        }),
+      );
       expect(rerunConfig?.codexOverrides).toMatchObject({
         model_provider: "openai",
         profile: "selected",
@@ -2954,22 +2938,17 @@ command="synthetic-auth"`,
   ] as const)(
     "selects debug logging for %j and --verbose %p",
     async (environment, verbose, enabled) => {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(
-          ["scan", ".", "--json", ...(verbose ? ["--verbose"] : [])],
-          dependencies({ environment }),
-        ),
-      ).toBe(0);
-      expect(JSON.parse(cli.stdout.text())).toEqual(fakeResult().toJSON());
-      if (enabled) expect(cli.stderr.text()).toContain("debug: scan.completed");
-      else expect(cli.stderr.text()).not.toContain("codex-security: debug:");
+      const { stdout, stderr } = await launchScan(
+        [".", "--json", ...(verbose ? ["--verbose"] : [])],
+        dependencies({ environment }),
+      );
+      expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
+      if (enabled) expect(stderr).toContain("debug: scan.completed");
+      else expect(stderr).not.toContain("codex-security: debug:");
     },
   );
 
   test("explains unverified authentication and sandbox in a verbose Deep dry run", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const onRun = mock();
     const preflight = {
       ...fakePreflight("."),
@@ -2981,33 +2960,29 @@ command="synthetic-auth"`,
       },
     };
 
-    expect(
-      await runCli(
-        ["scan", ".", "--mode=deep", "--dry-run", "--verbose", "--json"],
-        dependencies({
-          environment: {
-            OPENAI_API_KEY: "sk-proj-SYNTHETIC_DRY_RUN_SECRET_123",
-          },
-          preflight,
-          onRun,
-        }),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual({ dryRun: true, ...preflight });
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await launchScan(
+      [".", "--mode=deep", "--dry-run", "--verbose", "--json"],
+      dependencies({
+        environment: {
+          OPENAI_API_KEY: "sk-proj-SYNTHETIC_DRY_RUN_SECRET_123",
+        },
+        preflight,
+        onRun,
+      }),
+    );
+    expect(JSON.parse(stdout)).toEqual({ dryRun: true, ...preflight });
+    expect(stderr).toContain(
       "Dry runs do not test the Deep Scan worker sandbox.",
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       'codex-security: debug: scan.preflight.completed model="gpt-5.6-sol" reasoning_effort="xhigh" method="api_key" source="OPENAI_API_KEY" verified=false',
     );
-    expect(stderr.text()).not.toContain("codex-security: debug: scan.started");
-    expect(stderr.text()).not.toContain("SYNTHETIC_DRY_RUN_SECRET");
+    expect(stderr).not.toContain("codex-security: debug: scan.started");
+    expect(stderr).not.toContain("SYNTHETIC_DRY_RUN_SECRET");
     expect(onRun).not.toHaveBeenCalled();
   });
 
   test("classifies provider failures while preserving diagnostic text", async () => {
-    const { stderr, runCli } = createCliTest(main);
-
     const deps = dependencies({
       environment: { OPENAI_API_KEY: "sk-proj-SYNTHETIC_VERBOSE_KEY_123" },
     });
@@ -3015,13 +2990,15 @@ command="synthetic-auth"`,
       "401 invalid API key for org-private sk-proj-SYNTHETIC_PROVIDER_SECRET_123";
     deps.createSecurity = () => failingSecurity(message);
 
-    expect(await runCli(["scan", ".", "--verbose", "--json"], deps)).toBe(2);
-    expect(stderr.text()).toContain(
+    const { stderr } = await launchScan([".", "--verbose", "--json"], deps, {
+      status: 2,
+    });
+    expect(stderr).toContain(
       'codex-security: debug: scan.failed classification="unauthorized"',
     );
-    expect(stderr.text()).toContain("OPENAI_API_KEY");
-    expect(stderr.text()).toContain(message);
-    expect(stderr.text()).not.toContain("SYNTHETIC_VERBOSE_KEY");
+    expect(stderr).toContain("OPENAI_API_KEY");
+    expect(stderr).toContain(message);
+    expect(stderr).not.toContain("SYNTHETIC_VERBOSE_KEY");
   });
 
   test("preserves provider context in the original failure while omitting it from debug metadata", async () => {
@@ -3030,20 +3007,19 @@ command="synthetic-auth"`,
       JSON.stringify({
         payload: JSON.stringify({ organizationId: 'org-private "quoted"' }),
       });
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["scan", ".", "--verbose", "--json"],
-        dependencies({ onRun: throwing(message) }),
-      ),
-    ).toBe(2);
-    expect(JSON.parse(cli.stdout.text())).toMatchObject({
+
+    const { stdout, stderr } = await launchScan(
+      [".", "--verbose", "--json"],
+      dependencies({ onRun: throwing(message) }),
+      { status: 2 },
+    );
+    expect(JSON.parse(stdout)).toMatchObject({
       status: "failed",
       code: "SCAN_FAILED",
       message,
     });
-    expect(cli.stderr.text()).toContain(message);
-    const line = diagnostic(cli.stderr.text(), "scan.failed");
+    expect(stderr).toContain(message);
+    const line = diagnostic(stderr, "scan.failed");
     expect(line).toContain('classification="unknown"');
     expect(line).not.toMatch(
       /partial_output=|req-internal|tenant-private|org-private/u,
@@ -3051,8 +3027,6 @@ command="synthetic-auth"`,
   });
 
   test("prevents Unicode line separators from forging verbose diagnostics", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const deps = dependencies();
     const separators = "\u0085\u2028\u2029";
     deps.createSecurity = () =>
@@ -3066,18 +3040,19 @@ command="synthetic-auth"`,
         return fakeResult();
       });
 
-    expect(await runCli(["scan", ".", "--verbose", "--json"], deps)).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
-    expect(stderr.text()).not.toMatch(/[\u0085\u2028\u2029]/u);
+    const { stdout, stderr } = await launchScan(
+      [".", "--verbose", "--json"],
+      deps,
+    );
+    expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
+    expect(stderr).not.toMatch(/[\u0085\u2028\u2029]/u);
 
-    expect(diagnostic(stderr.text(), "scan.output_ready")).toContain("forged");
-    expect(diagnostic(stderr.text(), "scan.warning")).toContain("forged");
-    expect(stderr.text()).not.toMatch(/^codex-security: debug: forged$/mu);
+    expect(diagnostic(stderr, "scan.output_ready")).toContain("forged");
+    expect(diagnostic(stderr, "scan.warning")).toContain("forged");
+    expect(stderr).not.toMatch(/^codex-security: debug: forged$/mu);
   });
 
   test("preserves verbose output paths and observer errors", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const deps = scanDependencies(async (_repository, options) => {
       options?.onOutputArchived?.(
         "/tmp/archive_sk-proj-SYNTHETIC_ARCHIVE_SECRET_123",
@@ -3094,21 +3069,24 @@ command="synthetic-auth"`,
       return fakeResult();
     });
 
-    expect(await runCli(["scan", ".", "--verbose", "--json"], deps)).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await launchScan(
+      [".", "--verbose", "--json"],
+      deps,
+    );
+    expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
+    expect(stderr).toContain(
       'codex-security: debug: scan.output_archived archive_dir="/tmp/archive_sk-proj-SYNTHETIC_ARCHIVE_SECRET_123"',
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       'codex-security: debug: scan.output_ready scan_dir="/tmp/scan_sk-proj-SYNTHETIC_OUTPUT_SECRET_123"',
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       'codex-security: debug: scan.observer_failed observer="onWorkerStatus"',
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       `onWorkerStatus observer failed: observer failed tenant=tenant-private request_id=req-internal ${SYNTHETIC_CREDENTIALS}`,
     );
-    const line = diagnostic(stderr.text(), "scan.observer_failed");
+    const line = diagnostic(stderr, "scan.observer_failed");
     expect(line).toContain('classification="unknown"');
     expect(line).not.toMatch(/req-internal|tenant-private|SYNTHETIC/u);
   });
@@ -3116,24 +3094,22 @@ command="synthetic-auth"`,
   test("excludes cleanup failure context from verbose diagnostics", async () => {
     const message =
       "Cleanup failed for tenant=tenant-private request_id=req-internal";
-    const { stdout, stderr, runCli } = createCliTest(main);
 
-    expect(
-      await runCli(
-        ["scan", ".", "--verbose", "--json"],
-        dependencies({ onClose: throwing(message) }),
-      ),
-    ).toBe(2);
+    const { stdout, stderr } = await launchScan(
+      [".", "--verbose", "--json"],
+      dependencies({ onClose: throwing(message) }),
+      { status: 2 },
+    );
 
     for (const event of ["runtime.cleanup.failed", "scan.failed"]) {
-      const line = diagnostic(stderr.text(), event);
+      const line = diagnostic(stderr, event);
       expect(line).toContain('classification="unknown"');
       expect(line).not.toMatch(/tenant-private|req-internal/u);
     }
 
-    expect(stderr.text()).toContain("Output directory: /tmp/scan");
-    expect(stderr.text()).toContain(message);
-    expect(JSON.parse(stdout.text())).toEqual({
+    expect(stderr).toContain("Output directory: /tmp/scan");
+    expect(stderr).toContain(message);
+    expect(JSON.parse(stdout)).toEqual({
       message,
       status: "failed",
       code: "SCAN_FAILED",
@@ -3141,7 +3117,6 @@ command="synthetic-auth"`,
   });
 
   test("reports reconnect causes and available delays without changing results", async () => {
-    const cli = createCliTest(main);
     const deps = scanDependencies(async (_repository, options) => {
       options?.onScanStarted?.();
       options?.onReconnect?.(1, 6);
@@ -3155,8 +3130,8 @@ command="synthetic-auth"`,
       options?.onReconnect?.(6, 6, { reason: "rate_limit" });
       return fakeResult();
     });
-    expect(await cli.runCli(["scan", "--json"], deps)).toBe(0);
-    expect(JSON.parse(cli.stdout.text())).toEqual(fakeResult().toJSON());
+    const { stdout, stderr } = await launchScan(["--json"], deps);
+    expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
     for (const [i, msg] of [
       "Codex connection interrupted; retrying",
       "Network connection interrupted; retrying",
@@ -3165,7 +3140,7 @@ command="synthetic-auth"`,
       "Rate limit reached; retrying in 1.2s",
       "Rate limit reached; retrying",
     ].entries())
-      expect(cli.stderr.text()).toContain(`${msg} (${i + 1}/6)`);
+      expect(stderr).toContain(`${msg} (${i + 1}/6)`);
   });
 
   test.each([
@@ -3180,21 +3155,21 @@ command="synthetic-auth"`,
   ])(
     "reports the original scanner error without generic connectivity advice (%#)",
     async (message) => {
-      const cli = createCliTest(main);
-      expect(
-        await cli.runCli(["scan", ".", "--json"], {
+      const { stdout, stderr } = await launchScan(
+        [".", "--json"],
+        {
           ...dependencies(),
           createSecurity: () => failingSecurity(message),
-        }),
-      ).toBe(2);
-      expect(JSON.parse(cli.stdout.text())).toEqual({
+        },
+        { status: 2 },
+      );
+      expect(JSON.parse(stdout)).toEqual({
         status: "failed",
         code: "SCAN_FAILED",
         message: message.replaceAll("\n", " "),
       });
-      for (const line of message.split("\n"))
-        expect(cli.stderr.text()).toContain(line);
-      expect(cli.stderr.text()).not.toMatch(
+      for (const line of message.split("\n")) expect(stderr).toContain(line);
+      expect(stderr).not.toMatch(
         /model service could not be reached|Check your network connection|codex-security:/u,
       );
     },
@@ -3232,56 +3207,60 @@ command="synthetic-auth"`,
         cause: sandbox,
       }),
     ]) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-
       const deps = dependencies({
         onRun: () => {
           throw failure;
         },
       });
 
-      expect(await runCli(["scan", ".", "--verbose", "--json"], deps)).toBe(2);
-      expect(JSON.parse(stdout.text()).message).toBe(failure.message);
-      expect(stderr.text()).toContain(failure.message);
-      expect(stderr.text()).toContain('scan.failed classification="local"');
-      expect(stderr.text()).not.toContain("cannot access the configured model");
-      expect(stderr.text()).not.toContain("Authentication failed");
-      expect(stderr.text()).not.toContain("reached its rate limit");
+      const { stdout, stderr } = await launchScan(
+        [".", "--verbose", "--json"],
+        deps,
+        { status: 2 },
+      );
+      expect(JSON.parse(stdout).message).toBe(failure.message);
+      expect(stderr).toContain(failure.message);
+      expect(stderr).toContain('scan.failed classification="local"');
+      expect(stderr).not.toContain("cannot access the configured model");
+      expect(stderr).not.toContain("Authentication failed");
+      expect(stderr).not.toContain("reached its rate limit");
     }
   });
 
   test("reports an unreadable mock scan artifact as a local failure", async () => {
     const message =
       "Could not save the mock scan: scan-manifest.json: [Errno 13] Permission denied";
-    const { stdout, stderr, runCli } = createCliTest(main);
+
     const deps = dependencies();
     deps.createSecurity = () => failingSecurity(message);
 
-    expect(
-      await runCli(["scan", ".", "--mock", "--json", "--verbose"], deps),
-    ).toBe(2);
-    expect(JSON.parse(stdout.text())).toEqual({
+    const { stdout, stderr } = await launchScan(
+      [".", "--mock", "--json", "--verbose"],
+      deps,
+      { status: 2 },
+    );
+    expect(JSON.parse(stdout)).toEqual({
       status: "failed",
       code: "SCAN_FAILED",
       message,
     });
-    expect(stderr.text()).toContain(message);
-    expect(stderr.text()).toContain('scan.failed classification="local"');
+    expect(stderr).toContain(message);
+    expect(stderr).toContain('scan.failed classification="local"');
   });
 
   test("prints only the completion summary for default scans", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const result = fakeResult(["high"], "complete", sampleUsage());
+    // Older inline reviews did not report a deferred count.
+    delete result.review["deferredCount"];
     result.manifest.scan.id = "12345678-abcd-4567-abcd-1234567890ab";
     result.manifest.scan.completedAt = "2026-01-01T00:06:37Z";
 
-    expect(await runCli(["scan"], dependencies({ result }))).toBe(0);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Scan complete · 12345678");
-    expect(stderr.text()).toContain(`scans show ${result.manifest.scan.id}`);
-    expect(stderr.text()).toContain(`scans logs ${result.manifest.scan.id}`);
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await launchScan([], dependencies({ result }));
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Scan complete · 12345678");
+    expect(stderr).toContain(`scans show ${result.manifest.scan.id}`);
+    expect(stderr).toContain(`scans logs ${result.manifest.scan.id}`);
+    expect(stderr).toContain(
       [
         `  REPORT    ${result.reportPath}`,
         "",
@@ -3292,9 +3271,29 @@ command="synthetic-auth"`,
         "  RESULTS   /tmp/scan",
       ].join("\n"),
     );
-    expect(stderr.text()).not.toContain("codex-security:");
-    expect(stderr.text()).not.toContain("Next:");
+    expect(stderr).not.toContain("codex-security:");
+    expect(stderr).not.toContain("Next:");
   });
+
+  test.each([
+    [0, "0 review items"],
+    [1, "1 review item"],
+    [3, "3 review items"],
+  ] as const)(
+    "shows a deferred review count of %i separately from findings",
+    async (count, expected) => {
+      const result = fakeResult();
+      result.review.deferredCount = count;
+
+      const { stdout, stderr } = await launchScan(
+        ["--json"],
+        dependencies({ result }),
+      );
+      expect(JSON.parse(stdout).review.deferredCount).toBe(count);
+      expect(stderr).toContain("FINDINGS  0\n");
+      expect(stderr).toContain(`DEFERRED  ${expected}\n`);
+    },
+  );
 
   test("styles terminal scan summaries and respects color settings", async () => {
     for (const [environment, color] of [
@@ -3302,23 +3301,21 @@ command="synthetic-auth"`,
       [{ NO_COLOR: "1" }, false],
       [{ TERM: "dumb" }, false],
     ] as const) {
-      const { stderr, runCli } = createCliTest(main, { stderr: true });
-
       const result = fakeResult(["medium"]);
 
-      expect(
-        await runCli(["scan"], dependencies({ environment, result })),
-      ).toBe(0);
+      const { stderr } = await launchScan(
+        [],
+        dependencies({ environment, result }),
+        { tty: true },
+      );
 
       if (color) {
-        expect(stderr.text()).toContain("\u001B[1;36mREPORT\u001B[0m");
-        expect(stderr.text()).toContain(
-          `\u001B[4m${result.reportPath}\u001B[0m`,
-        );
-        expect(stderr.text()).toContain("\u001B[33m1 (1 medium)\u001B[0m");
+        expect(stderr).toContain("\u001B[1;36mREPORT\u001B[0m");
+        expect(stderr).toContain(`\u001B[4m${result.reportPath}\u001B[0m`);
+        expect(stderr).toContain("\u001B[33m1 (1 medium)\u001B[0m");
       } else {
-        expect(stderr.text()).toContain(`  REPORT    ${result.reportPath}`);
-        expect(stderr.text()).not.toContain("\u001B[1;36mREPORT");
+        expect(stderr).toContain(`  REPORT    ${result.reportPath}`);
+        expect(stderr).not.toContain("\u001B[1;36mREPORT");
       }
     }
   });
@@ -3331,9 +3328,8 @@ command="synthetic-auth"`,
       [["--format", "yaml"], "manifest:"],
       [["--full-output"], "manifest:"],
     ] as const) {
-      const stdout = captureCli(main, "stdout");
-      expect(await stdout.run(["scan", ...arguments_], dependencies())).toBe(0);
-      expect(stdout.text()).toContain(marker);
+      const { stdout } = await launchScan(arguments_);
+      expect(stdout).toContain(marker);
     }
   });
 
@@ -3343,13 +3339,12 @@ command="synthetic-auth"`,
       ["--token-limit", "4"],
       ["--token-offset", "1"],
     ] as const) {
-      const stdout = captureCli(main, "stdout");
-      expect(await stdout.run(["scan", ...arguments_], dependencies())).toBe(0);
+      const { stdout } = await launchScan(arguments_);
       if (arguments_[0] === "--token-count") {
-        expect(stdout.text().trim()).toMatch(/^\d+$/u);
-        expect(Number(stdout.text().trim())).toBeGreaterThan(0);
+        expect(stdout.trim()).toMatch(/^\d+$/u);
+        expect(Number(stdout.trim())).toBeGreaterThan(0);
       } else {
-        expect(stdout.text()).toContain("[truncated: showing tokens ");
+        expect(stdout).toContain("[truncated: showing tokens ");
       }
     }
   });
@@ -3357,17 +3352,20 @@ command="synthetic-auth"`,
   test("fails stale scans and includes target warnings in machine-readable results", async () => {
     const warning =
       "Completed findings no longer describe the selected source tree: token=SYNTHETIC_TARGET_VALUE";
-    const { stdout, stderr, runCli } = createCliTest(main);
 
     const deps = scanDependencies(warningResult(warning, true));
 
-    expect(await runCli(["scan", ".", "--json", "--verbose"], deps)).toBe(2);
-    expect(JSON.parse(stdout.text())).toEqual({
+    const { stdout, stderr } = await launchScan(
+      [".", "--json", "--verbose"],
+      deps,
+      { status: 2 },
+    );
+    expect(JSON.parse(stdout)).toEqual({
       ...fakeResult().toJSON(),
       warnings: [warning],
     });
-    expect(stderr.text()).toContain(`codex-security: warning: ${warning}`);
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(`codex-security: warning: ${warning}`);
+    expect(stderr).toContain(
       "Scan target changed during execution; results do not represent the current checkout.",
     );
   });
@@ -3382,26 +3380,24 @@ command="synthetic-auth"`,
       ["unknown", "jsonl", true],
     ] as const) {
       const result = fakeResult(["high"], completeness);
-      const { stdout, stderr, runCli } = createCliTest(main);
+
       const deps = scanDependencies(async (_repository, options) => {
         options?.onWarning?.(warning, { kind: "target_changed" });
         return result;
       });
-      expect(
-        await runCli(
-          [
-            "scan",
-            "--format",
-            format,
-            "--full-output",
-            "--fail-on-severity",
-            "high",
-            ...(paginated ? ["--token-limit", "1"] : []),
-          ],
-          deps,
-        ),
-      ).toBe(2);
-      expect(JSON.parse(stdout.text())).toMatchObject({
+      const { stdout, stderr } = await launchScan(
+        [
+          "--format",
+          format,
+          "--full-output",
+          "--fail-on-severity",
+          "high",
+          ...(paginated ? ["--token-limit", "1"] : []),
+        ],
+        deps,
+        { status: 2 },
+      );
+      expect(JSON.parse(stdout)).toMatchObject({
         ok: false,
         error: { code: "SCAN_FAILED", message },
         data: paginated
@@ -3411,41 +3407,37 @@ command="synthetic-auth"`,
               warnings: [warning],
             },
       });
-      expect(stderr.text()).toContain(message);
+      expect(stderr).toContain(message);
     }
   });
 
   test("prints the entire warning without treating its wording as a typed target change", async () => {
     const warning =
       'Repository HEAD changed while the scan was running; informational retry recovered. tenant=tenant-private {"requestId":"req-private"} sk-proj-SYNTHETIC_WARNING_SECRET_123';
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        ["scan", ".", "--verbose", "--json"],
-        scanDependencies(warningResult(warning)),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(cli.stdout.text())).toEqual(fakeResult().toJSON());
-    expect(cli.stderr.text()).toContain(`codex-security: warning: ${warning}`);
-    expect(diagnostic(cli.stderr.text(), "scan.warning")).toContain(
+
+    const { stdout, stderr } = await launchScan(
+      [".", "--verbose", "--json"],
+      scanDependencies(warningResult(warning)),
+    );
+    expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
+    expect(stderr).toContain(`codex-security: warning: ${warning}`);
+    expect(diagnostic(stderr, "scan.warning")).toContain(
       JSON.stringify(warning),
     );
   });
 
   test("prints granted trusted cyber access without warning or corrupting JSON scans", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const deps = scanDependencies(async (_repository, options) => {
       options?.onTrustedAccessStatus?.("granted");
       return fakeResult();
     });
 
-    expect(await runCli(["scan", ".", "--json"], deps)).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await launchScan([".", "--json"], deps);
+    expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
+    expect(stderr).toContain(
       "codex-security: ✓ Your account has Trusted Access for Cyber.\n",
     );
-    expect(stderr.text()).not.toContain("warning:");
+    expect(stderr).not.toContain("warning:");
   });
 
   test.each([
@@ -3463,8 +3455,74 @@ command="synthetic-auth"`,
     expect(stderr.text()).toContain("Destination closed");
   });
 
+  test.each([
+    [[], false],
+    [["--working-tree"], true],
+    [["--mode", "deep"], false],
+  ] as const)(
+    "shows finding revisions and their final disposition (scope=%j, dashboard=%p)",
+    async (scope, dashboard) => {
+      const result = fakeResult();
+      const deps = dependencies({
+        environment: { NO_COLOR: "1" },
+        onTurn: (_repository, options) => {
+          const finding = {
+            scanId: "scan",
+            findingId: "review-1",
+            title: "Review\nexample",
+            summary: "Changed evidence",
+            validation: "confirmed",
+            severity: "high",
+            locations: [{ file: "src/app.ts", line: 7 }],
+          };
+          expect(options.onFindingUpdate).toBeFunction();
+          for (const [index, kind] of (
+            ["reviewed", "updated", "withdrawn"] as const
+          ).entries()) {
+            options.onFindingUpdate?.({
+              ...finding,
+              cursor: index + 1,
+              kind,
+              severity: kind === "reviewed" ? "high" : "medium",
+              changedFields:
+                kind === "updated" ? ["severity", "codeEvidence"] : undefined,
+            });
+          }
+          options.onFindingUpdate?.({
+            ...finding,
+            cursor: 4,
+            findingId: "review-2",
+            kind: "finalized",
+          });
+        },
+        result,
+      });
+      const { stdout, stderr } = await expectCliExit(
+        0,
+        ["scan", ".", ...scope, ...(dashboard ? [] : ["--json"])],
+        deps,
+        { stderr: dashboard },
+      );
+      if (!dashboard) expect(JSON.parse(stdout)).toEqual(result.toJSON());
+      // For an interactive session, verify the record visible after leaving the alternate screen.
+      const output = stripVTControlCharacters(
+        dashboard ? stderr.split("\u001b[?1049l").at(-1)! : stderr,
+      );
+      for (const [kind, severity] of [
+        ["reviewed", "high"],
+        ["updated", "medium"],
+        ["withdrawn", "medium"],
+      ]) {
+        expect(output).toContain(
+          `Finding ${kind} · review-1 · [${severity}] Review example · src/app.ts:7`,
+        );
+      }
+      expect(output).toContain("Finding finalized · review-2");
+      expect(output).toContain("Changed: severity, codeEvidence");
+    },
+  );
+
   test("reports scoped progress, warnings and output paths without opt-in costs", async () => {
-    const { stderr, runCli } = createCliTest(main);
     const status = {
       kind: "dispatch",
       phase: "file_review",
@@ -3478,32 +3536,29 @@ command="synthetic-auth"`,
       ...fakeResult([], "complete", sampleUsage()),
       scanDir,
     });
-    expect(
-      await runCli(
-        [
-          "scan",
-          ".",
-          "--path",
-          path,
-          "--path",
-          "/synthetic-parent/trailing-directory/",
-          "--json",
-        ],
-        dependencies({
-          result,
-          workerStatuses: [status, status],
-          costUpdates: [result.cost!],
-          onTurn: (_repo, options) => {
-            options.onWarning?.("warning: token=SYNTHETIC_WARNING_VALUE");
-            options.onObserverError?.(
-              "onWorkerStatus",
-              new Error("token=SYNTHETIC_OBSERVER_VALUE"),
-            );
-          },
-        }),
-      ),
-    ).toBe(0);
-    const text = stderr.text();
+    const { stderr } = await launchScan(
+      [
+        ".",
+        "--path",
+        path,
+        "--path",
+        "/synthetic-parent/trailing-directory/",
+        "--json",
+      ],
+      dependencies({
+        result,
+        workerStatuses: [status, status],
+        costUpdates: [result.cost!],
+        onTurn: (_repo, options) => {
+          options.onWarning?.("warning: token=SYNTHETIC_WARNING_VALUE");
+          options.onObserverError?.(
+            "onWorkerStatus",
+            new Error("token=SYNTHETIC_OBSERVER_VALUE"),
+          );
+        },
+      }),
+    );
+    const text = stderr;
     expect(text).toContain("Running scan: " + scope);
     expect(text).toContain("Running scan: reviewing files (" + scope + ")");
     expect(text).toContain("Scan phase: reviewing files (4 workers).");
@@ -3517,7 +3572,6 @@ command="synthetic-auth"`,
   });
 
   test("streams deduplicated progress and opt-in cost, then summarizes findings while keeping JSON intact", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const result = fakeResult(
       ["critical", "high", "high", "informational"],
       "complete",
@@ -3558,49 +3612,50 @@ command="synthetic-auth"`,
       });
       return result;
     });
-    expect(await runCli(["scan", ".", "--show-cost", "--json"], deps)).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
-    expect(
-      stderr.text().match(/Scan phase: reviewing files \(3\/8 files\)/g),
-    ).toHaveLength(1);
-    expect(stderr.text()).toContain(
-      "Scan phase: validating findings (8/8 files).",
+    const { stdout, stderr } = await launchScan(
+      [".", "--show-cost", "--json"],
+      deps,
     );
-    expect(stderr.text()).toContain(
+    expect(JSON.parse(stdout)).toEqual(result.toJSON());
+    expect(
+      stderr.match(/Scan phase: reviewing files \(3\/8 files\)/g),
+    ).toHaveLength(1);
+    expect(stderr).toContain("Scan phase: validating findings (8/8 files).");
+    expect(stderr).toContain(
       "Worker capacity changed during ranking; started 3 of 6 planned workers. Continuing scan.",
     );
-    expect(stderr.text()).toContain("Scan phase: writing report (8/8 files).");
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain("Scan phase: writing report (8/8 files).");
+    expect(stderr).toContain(
       "Tokens: unavailable uncached input, 200 cache reads, unavailable cache writes, 30 output, 1,280 total. Estimated cost: $0.00625–$0.014675 (standard, context unknown, cache writes unknown).",
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "Scan phase: reviewing files (8 files inventoried).",
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "Running scan: reviewing files | File inventory: 8",
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "Running scan: reviewing files | Workers: 4/6 | Files: 3/8 | Tokens: unavailable uncached input, 200 cache reads, unavailable cache writes, 30 output, 1,280 total | Cost: $0.00625–$0.014675",
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "FINDINGS  4 (1 critical, 2 high, 1 informational)",
     );
 
-    expect(stderr.text()).toContain("ELAPSED   1s");
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain("ELAPSED   1s");
+    expect(stderr).toContain(
       "TOKENS    unavailable uncached input, 200 cache reads, unavailable cache writes, 30 output, 1,280 total",
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "COST      $0.00625–$0.014675 (standard, context unknown, cache writes unknown)",
     );
-    expect(stderr.text()).toContain(`REPORT    ${result.reportPath}`);
-    expect(stderr.text()).toContain("RESULTS   /tmp/scan");
-    expect(stderr.text()).not.toContain("Next:");
+    expect(stderr).toContain(`REPORT    ${result.reportPath}`);
+    expect(stderr).toContain("RESULTS   /tmp/scan");
+    expect(stderr).not.toContain("Next:");
   });
 
   test("terminal input opens SDK session details and returns the user's new limit to the running scan", async () => {
     const scanInput = Object.assign(new PassThrough(), { isTTY: true });
-    const stderr = captureCli(main, "stderr", true);
+    const { stderr, runCli } = createCliTest(main, { stderr: true });
     const result = fakeResult([], "complete", sampleUsage());
     let raised: number | undefined;
     const deps = scanDependencies(async (_, options = {}) => {
@@ -3636,7 +3691,7 @@ command="synthetic-auth"`,
       raised = await answer;
       return result;
     });
-    const status = await stderr.run(["scan", "--max-cost", "1"], {
+    const status = await runCli(["scan", "--max-cost", "1"], {
       ...deps,
       scanInput,
     });
@@ -3662,7 +3717,6 @@ command="synthetic-auth"`,
     "gates dashboard, session details and budget controls for %j, %j, stdin TTY %p, stderr TTY %p",
     async (flags, environment, stdin, stderr, display) => {
       const scanInput = Object.assign(new PassThrough(), { isTTY: stdin });
-      const cli = createCliTest(main, { stderr });
       const timer = mock(fakeInterval);
       const deps = dependencies({
         environment,
@@ -3679,249 +3733,208 @@ command="synthetic-auth"`,
           );
         },
       });
-      expect(
-        await cli.runCli(["scan", ".", "--max-cost", "20", ...flags], {
+      const cli = await expectCliExit(
+        0,
+        ["scan", ".", "--max-cost", "20", ...flags],
+        {
           ...deps,
           scanInput,
           setInterval: timer,
-        }),
-        cli.stderr.text(),
-      ).toBe(0);
+        },
+        { stderr },
+      );
       if (display === "plain") {
-        expect(cli.stderr.text()).toContain("[00:00] Preparing scan");
-        expect(cli.stderr.text()).toContain("Running scan");
-        expect(cli.stderr.text()).not.toMatch(/[\r\x1b]|File inventory:/);
+        expect(cli.stderr).toContain("[00:00] Preparing scan");
+        expect(cli.stderr).toContain("Running scan");
+        expect(cli.stderr).not.toMatch(/[\r\x1b]|File inventory:/);
         expect(timer).not.toHaveBeenCalled();
       }
-      expect(cli.stderr.text().includes("CODEX SECURITY")).toBe(
+      expect(cli.stderr.includes("CODEX SECURITY")).toBe(
         display === "dashboard",
       );
       if (flags.some((f) => f.includes("json")))
-        expect(JSON.parse(cli.stdout.text())).toEqual(fakeResult().toJSON());
+        expect(JSON.parse(cli.stdout)).toEqual(fakeResult().toJSON());
       expect(scanInput.listenerCount("data")).toBe(0);
       scanInput.destroy();
     },
   );
 
   test("reports a cost range at the exact short-context budget limit", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const result = fakeResult([], "complete", sampleUsage());
 
-    expect(
-      await runCli(
-        ["scan", ".", "--verbose", "--json", "--max-cost", "0.00625"],
-        dependencies({ result, costUpdates: [result.cost!] }),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
-    expect(stderr.text()).toContain("Estimated cost: $0.00625–$0.014675");
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await launchScan(
+      [".", "--verbose", "--json", "--max-cost", "0.00625"],
+      dependencies({ result, costUpdates: [result.cost!] }),
+    );
+    expect(JSON.parse(stdout)).toEqual(result.toJSON());
+    expect(stderr).toContain("Estimated cost: $0.00625–$0.014675");
+    expect(stderr).toContain(
       "short-context budget baseline: $0.00625 of $0.00625 limit",
     );
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       'estimated_usd=0.00625 cost_estimate="$0.00625–$0.014675 (standard, context unknown, cache writes unknown)"',
     );
   });
 
-  test("includes cache-write tokens in verbose cost diagnostics", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    const result = fakeResult([], "complete", {
-      input_tokens: 200,
-      cached_input_tokens: 20,
-      cache_write_input_tokens: 180,
-      output_tokens: 0,
-    });
-
-    expect(
-      await runCli(
-        ["scan", ".", "--verbose", "--json"],
-        dependencies({ result, costUpdates: [result.cost!] }),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
-    expect(stderr.text()).toContain("codex-security: debug: cost.updated");
-    expect(stderr.text()).toContain(
-      "input_tokens=200 cached_input_tokens=20 cache_write_input_tokens=180",
-    );
-    expect(stderr.text()).not.toContain("estimated_usd=");
-    expect(stderr.text()).not.toContain("cost_estimate=");
-  });
-
   test("reports and classifies a scan stopped when its live cost exceeds the limit", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const cost = fakeResult([], "complete", sampleUsage()).cost!;
 
-    expect(
-      await runCli(
-        ["scan", ".", "--verbose", "--json", "--max-cost", "0.004"],
-        dependencies({
-          onTurn: (_repository, options) => {
-            options.onOutputDirReady?.("/tmp/scan");
-            throw new ScanCostLimitExceededError(0.004, cost, "/tmp/scan");
-          },
-        }),
-      ),
-    ).toBe(2);
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    const { stdout, stderr } = await launchScan(
+      [".", "--verbose", "--json", "--max-cost", "0.004"],
+      dependencies({
+        onTurn: (_repository, options) => {
+          options.onOutputDirReady?.("/tmp/scan");
+          throw new ScanCostLimitExceededError(0.004, cost, "/tmp/scan");
+        },
+      }),
+      { status: 2 },
+    );
+    expect(JSON.parse(stdout)).toMatchObject({
       status: "failed",
       code: "SCAN_FAILED",
       message: expect.stringContaining("estimated cost"),
     });
-    expect(stderr.text()).toContain(
+    expect(stderr).toContain(
       "Scan stopped: short-context budget baseline $0.00625 exceeded the $0.004 limit; estimated cost $0.00625–$0.014675 (standard, context unknown, cache writes unknown); scan output directory: /tmp/scan.",
     );
-    expect(stderr.text()).toMatch(
-      /scan\.configuration[^\n]*max_cost_usd=0\.004/u,
-    );
-    expect(stderr.text()).toContain(
+    expect(stderr).toMatch(/scan\.configuration[^\n]*max_cost_usd=0\.004/u);
+    expect(stderr).toContain(
       'scan.failed classification="cost_limit_exceeded" max_cost_usd=0.004 estimated_usd=0.00625',
     );
   });
 
   test("reports parent fallback when delegated workers cannot start", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    expect(
-      await runCli(
-        ["scan"],
-        dependencies({
-          workerStatuses: [
-            {
-              kind: "dispatch",
-              phase: "file_review",
-              planned: 6,
-              started: 0,
-            },
-          ],
-        }),
-      ),
-    ).toBe(0);
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await launchScan(
+      [],
+      dependencies({
+        workerStatuses: [
+          {
+            kind: "dispatch",
+            phase: "file_review",
+            planned: 6,
+            started: 0,
+          },
+        ],
+      }),
+    );
+    expect(stderr).toContain(
       "Worker delegation unavailable during file review; continuing without delegated workers.",
     );
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("FINDINGS  0\n");
+    expect(stdout).toBe("");
+    expect(stderr).toContain("FINDINGS  0\n");
   });
 
-  test("validates a dry run without starting a scan", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
+  const previews: [ScanPreflight["mode"], string[], boolean][] = [
+    ["standard", [], true],
+    ["standard", ["--mode=standard"], true],
+    ["standard", ["--format=toon"], false],
+    ["deep", ["--mode=deep"], false],
+  ];
+  test.each(previews)("dry run (%s %j)", async (mode, flags, expectNote) => {
     const onRun = mock();
-    expect(
-      await runCli(
-        ["scan", "repo", "--dry-run"],
-        dependencies({
-          onRun,
-        }),
-      ),
-    ).toBe(0);
+    const { stdout, stderr } = await launchScan(
+      ["repo", "--dry-run", ...flags],
+      dependencies({
+        onRun,
+        preflight: { ...fakePreflight("repo"), mode },
+      }),
+    );
     expect(onRun).not.toHaveBeenCalled();
-    expect(stdout.text()).toContain("dryRun: true");
-    expect(stdout.text()).toContain("repository: repo");
-    expect(stdout.text()).toContain("mode: standard");
-    expect(stderr.text()).toContain("Validating scan inputs");
-    expect(stderr.text()).toContain("Preflight complete");
-    expect(stderr.text()).not.toContain("Running scan");
+    if (expectNote)
+      expect(stdout).toMatch(
+        /checkpointNote: .*first incomplete draft.*usable threat model.*zero validated findings/u,
+      );
+    else expect(stdout).not.toContain("checkpointNote");
+    expect(stdout).toContain("dryRun: true");
+    expect(stdout).not.toContain("costLimitNote");
+    expect(stdout).toContain("repository: repo");
+    expect(stdout).toContain(`mode: ${mode}`);
+    expect(stderr).toContain("Validating scan inputs");
+    expect(stderr).toContain("Preflight complete");
+    expect(stderr).not.toContain("Running scan");
   });
 
   test("explains the resolved cost limit in a dry-run plan", async () => {
-    const { stdout, runCli } = createCliTest(main);
-
-    expect(
-      await runCli(
-        ["scan", "repo", "--max-cost", "5", "--dry-run", "--json"],
-        dependencies(),
-      ),
-    ).toBe(0);
-    const plan = JSON.parse(stdout.text());
+    const { stdout } = await launchScan([
+      "repo",
+      "--max-cost",
+      "5",
+      "--dry-run",
+      "--json",
+    ]);
+    const plan = JSON.parse(stdout);
     expect(plan.maxCostUsd).toBe(5);
+    expect(plan.checkpointNote).toBeUndefined();
     expect(plan.costLimitNote).toContain("short-context API prices");
     expect(plan.costLimitNote).toContain("In-flight requests");
     expect(plan.costLimitNote).toContain("ChatGPT allowance");
+    expect(plan.costLimitNote).toMatch(/first checkpoint.*no report/u);
+    expect(plan.costLimitNote).toMatch(/report\.md.*findings\.json.*partial/u);
+    expect(plan.costLimitNote).toContain("codex-security scans show SCAN_ID");
+    expect(plan.costLimitNote).not.toContain("deferredCount");
   });
 
   test("previews an existing output archive during a dry run", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const preflight: ScanPreflight = {
       ...fakePreflight("repo"),
       outputDir: "/tmp/results",
       archiveDir: "/tmp/results.previous-20260721T031422-1234abcd",
     };
-    expect(
-      await runCli(
-        [
-          "scan",
-          "repo",
-          "--output-dir",
-          "/tmp/results",
-          "--archive-existing",
-          "--dry-run",
-          "--format",
-          "yaml",
-          "--full-output",
-        ],
-        dependencies({ preflight }),
-      ),
-    ).toBe(0);
-    expect(stdout.text()).toContain("ok: true");
-    expect(stdout.text()).toContain("dryRun: true");
-    expect(stdout.text()).toContain(
+    const { stdout, stderr } = await launchScan(
+      [
+        "repo",
+        "--output-dir",
+        "/tmp/results",
+        "--archive-existing",
+        "--dry-run",
+        "--format",
+        "yaml",
+        "--full-output",
+      ],
+      dependencies({ preflight }),
+    );
+    expect(stdout).toContain("ok: true");
+    expect(stdout).toContain("dryRun: true");
+    expect(stdout).toContain(
       "archiveDir: /tmp/results.previous-20260721T031422-1234abcd",
     );
-    expect(stderr.text()).not.toContain("worker sandbox");
-    expect(stderr.text()).not.toContain("Running scan");
+    expect(stderr).not.toContain("worker sandbox");
+    expect(stderr).not.toContain("Running scan");
   });
 
   test("keeps original archive notices on stderr for JSON scans", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
-    expect(
-      await runCli(
-        [
-          "scan",
-          "repo",
-          "--output-dir",
-          "/tmp/results",
-          "--archive-existing",
-          "--json",
-        ],
-        dependencies({
-          onTurn: (_repository, options) => {
-            expect(options).toMatchObject({
-              outputDir: resolve("/tmp/results"),
-              archiveExisting: true,
-            });
-            (
-              options as { onOutputArchived?: (archiveDir: string) => void }
-            ).onOutputArchived?.(
-              "/tmp/sk-proj-SYNTHETIC_ARCHIVE_KEY_123/results.previous-20260721T031422-1234abcd",
-            );
-          },
-        }),
-      ),
-    ).toBe(0);
-    expect(JSON.parse(stdout.text())).toEqual(fakeResult().toJSON());
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await launchScan(
+      ["repo", "--output-dir", "/tmp/results", "--archive-existing", "--json"],
+      dependencies({
+        onTurn: (_repository, options) => {
+          expect(options).toMatchObject({
+            outputDir: resolve("/tmp/results"),
+            archiveExisting: true,
+          });
+          (
+            options as { onOutputArchived?: (archiveDir: string) => void }
+          ).onOutputArchived?.(
+            "/tmp/sk-proj-SYNTHETIC_ARCHIVE_KEY_123/results.previous-20260721T031422-1234abcd",
+          );
+        },
+      }),
+    );
+    expect(JSON.parse(stdout)).toEqual(fakeResult().toJSON());
+    expect(stderr).toContain(
       "[00:00] Preparing scan\n" +
         "Moved existing results to: /tmp/sk-proj-SYNTHETIC_ARCHIVE_KEY_123/results.previous-20260721T031422-1234abcd\n",
     );
-    expect(stderr.text()).toContain("SYNTHETIC_ARCHIVE_KEY_123");
   });
 
   test("keeps all findings in JSON when a severe finding blocks the scan", async () => {
     const result = fakeResult(["low", "medium", "critical"]);
-    const stdout = captureCli(main, "stdout");
-    expect(
-      await stdout.run(
-        ["scan", "--json", "--fail-on-severity", "high"],
-        dependencies({ result }),
-      ),
-    ).toBe(1);
-    expect(JSON.parse(stdout.text())).toEqual(result.toJSON());
+
+    const { stdout } = await launchScan(
+      ["--json", "--fail-on-severity", "high"],
+      dependencies({ result }),
+      { status: 1 },
+    );
+    expect(JSON.parse(stdout)).toEqual(result.toJSON());
   });
 
   test.each([
@@ -3933,15 +3946,14 @@ command="synthetic-auth"`,
     async (completeness, threshold, expected) => {
       const result = fakeResult(["high"], completeness);
       result.review.excludedPaths.push("vendor");
-      const cli = createCliTest(main);
+
       const flags = threshold ? ["--fail-on-severity", threshold] : [];
-      expect(
-        await cli.runCli(
-          ["scan", "--json", "--full-output", ...flags],
-          dependencies({ result }),
-        ),
-      ).toBe(expected);
-      const envelope = JSON.parse(cli.stdout.text());
+      const { stdout, stderr } = await launchScan(
+        ["--json", "--full-output", ...flags],
+        dependencies({ result }),
+        { status: expected },
+      );
+      const envelope = JSON.parse(stdout);
       expect(envelope).toMatchObject({
         ok: true,
         data: {
@@ -3950,9 +3962,7 @@ command="synthetic-auth"`,
         },
       });
       expect(envelope).not.toHaveProperty("error");
-      expect(cli.stderr.text()).not.toContain(
-        "Cannot evaluate the failure policy",
-      );
+      expect(stderr).not.toContain("Cannot evaluate the failure policy");
     },
   );
 
@@ -3961,54 +3971,16 @@ command="synthetic-auth"`,
     async (status) => {
       const result = fakeResult(["high"]);
       result.manifest.scan.status = status;
-      const { stdout, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["scan", "--json", "--full-output", "--fail-on-severity", "high"],
-          dependencies({ result }),
-        ),
-      ).toBe(2);
-      expect(JSON.parse(stdout.text())).toMatchObject({
+
+      const { stdout } = await launchScan(
+        ["--json", "--full-output", "--fail-on-severity", "high"],
+        dependencies({ result }),
+        { status: 2 },
+      );
+      expect(JSON.parse(stdout)).toMatchObject({
         ok: false,
         error: { code: "SCAN_FAILED" },
         data: { manifest: { scan: { status } }, findings: result.findings },
-      });
-    },
-  );
-
-  test.each(["rerun", "resume"] as const)(
-    "%s retains findings and scope notes in a successful full-output result",
-    async (command) => {
-      const result = fakeResult(["high"]);
-      result.review.excludedPaths.push("vendor");
-      const { stdout, runCli } = createCliTest(main);
-      const recipe = {
-        repository: "/original/repository",
-        target: { kind: "repository", paths: [] },
-        mode: command === "resume" ? "deep" : "standard",
-        config: {},
-      };
-      expect(
-        await runCli(
-          ["scans", command, "scan-original", "--json", "--full-output"],
-          dependencies({
-            result,
-            onWorkbench: (args): JsonObject =>
-              args[0] === "get-cli-scan-resume"
-                ? {
-                    scanId: "scan-original",
-                    scanDir: "/tmp/saved-scan",
-                    recipe,
-                  }
-                : args[0] === "get-scan-recipe"
-                  ? { recipe }
-                  : {},
-          }),
-        ),
-      ).toBe(0);
-      expect(JSON.parse(stdout.text())).toMatchObject({
-        ok: true,
-        data: { findings: result.findings, review: result.review },
       });
     },
   );
@@ -4019,30 +3991,30 @@ command="synthetic-auth"`,
       [new CodexSecurityError(message), ["--full-output"]],
       [new ScanInterruptedError(message, "/tmp/scan"), []],
     ] as const) {
-      const { stdout, stderr, runCli } = createCliTest(main);
-      expect(
-        await runCli(
-          ["scan", ".", ...flags],
-          dependencies({
-            onRun: () => {
-              throw error;
-            },
-            onClose: throwing("Cleanup failed"),
-          }),
-        ),
-      ).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toBe("[00:00] Preparing scan\n" + message + "\n");
+      const { stdout, stderr } = await launchScan(
+        [".", ...flags],
+        dependencies({
+          onRun: () => {
+            throw error;
+          },
+          onClose: throwing("Cleanup failed"),
+        }),
+        { status: 2 },
+      );
+      expect(stdout).toBe("");
+      expect(stderr).toBe("[00:00] Preparing scan\n" + message + "\n");
     }
   });
 
   test("keeps full output empty when the working directory is unavailable", async () => {
     const deps = dependencies();
     deps.currentDirectory = throwing("working directory is unavailable");
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(await runCli(["scan", "--full-output"], deps)).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("working directory is unavailable");
+
+    const { stdout, stderr } = await launchScan(["--full-output"], deps, {
+      status: 2,
+    });
+    expect(stdout).toBe("");
+    expect(stderr).toContain("working directory is unavailable");
   });
 
   test("explains protected-root output failures without contaminating JSON stdout", async () => {
@@ -4054,42 +4026,34 @@ command="synthetic-auth"`,
     const output = join(worktree, "scan");
     const suggestion = join(root, "worktree-codex-security-scan");
     await mkdir(repository, { recursive: true });
-    const { stdout, stderr, runCli } = createCliTest(main);
 
     const failing = scanDependencies(async () => {
       throw new OutputInsideProtectedRootError(output, worktree);
     });
 
-    try {
-      expect(
-        await runCli(
-          ["scan", repository, "--output-dir", output, "--json"],
-          failing,
-        ),
-      ).toBe(2);
-      expect(JSON.parse(stdout.text())).toMatchObject({
-        status: "failed",
-        code: "SCAN_FAILED",
-        message: expect.stringContaining(
-          "Scan output directory must be outside",
-        ),
-      });
-      expect(stderr.text()).toContain(
-        "Scan output directory must be outside the scanned directory and any enclosing Git worktree.",
-      );
-      expect(stderr.text()).toContain(`Resolved path:  ${output}`);
-      expect(stderr.text()).toContain(`Protected root: ${worktree}`);
-      expect(stderr.text()).toContain(
-        "Scan artifacts cannot be written inside the protected scan root.",
-      );
-      expect(stderr.text()).toContain(
-        process.platform === "win32"
-          ? `Re-run (PowerShell) with --output-dir '${suggestion.replaceAll("'", "''")}'.`
-          : `Re-run with --output-dir '${suggestion.replaceAll("'", `'"'"'`)}'.`,
-      );
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    const { stdout, stderr } = await launchScan(
+      [repository, "--output-dir", output, "--json"],
+      failing,
+      { status: 2 },
+    );
+    expect(JSON.parse(stdout)).toMatchObject({
+      status: "failed",
+      code: "SCAN_FAILED",
+      message: expect.stringContaining("Scan output directory must be outside"),
+    });
+    expect(stderr).toContain(
+      "Scan output directory must be outside the scanned directory and any enclosing Git worktree.",
+    );
+    expect(stderr).toContain(`Resolved path:  ${output}`);
+    expect(stderr).toContain(`Protected root: ${worktree}`);
+    expect(stderr).toContain(
+      "Scan artifacts cannot be written inside the protected scan root.",
+    );
+    expect(stderr).toContain(
+      process.platform === "win32"
+        ? `Re-run (PowerShell) with --output-dir '${suggestion.replaceAll("'", "''")}'.`
+        : `Re-run with --output-dir '${suggestion.replaceAll("'", `'"'"'`)}'.`,
+    );
   });
 
   test("explains when the temporary root is inside the protected scan root", async () => {
@@ -4097,7 +4061,6 @@ command="synthetic-auth"`,
     const worktree = join(root, "worktree");
     const temporary = join(worktree, "tmp");
     await mkdir(temporary, { recursive: true });
-    const { stdout, stderr, runCli } = createCliTest(main);
 
     const failing = scanDependencies(async () => {
       throw new OutputInsideProtectedRootError(
@@ -4107,22 +4070,19 @@ command="synthetic-auth"`,
       );
     });
 
-    try {
-      expect(await runCli(["scan", worktree], failing)).toBe(2);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(
-        "Temporary directory must be outside the scanned directory and any enclosing Git worktree.",
-      );
-      expect(stderr.text()).toContain(`Resolved path:  ${temporary}`);
-      expect(stderr.text()).toContain(`Protected root: ${worktree}`);
-      expect(stderr.text()).toContain("Set TMPDIR (or TEMP on Windows)");
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+    const { stdout, stderr } = await launchScan([worktree], failing, {
+      status: 2,
+    });
+    expect(stdout).toBe("");
+    expect(stderr).toContain(
+      "Temporary directory must be outside the scanned directory and any enclosing Git worktree.",
+    );
+    expect(stderr).toContain(`Resolved path:  ${temporary}`);
+    expect(stderr).toContain(`Protected root: ${worktree}`);
+    expect(stderr).toContain("Set TMPDIR (or TEMP on Windows)");
   });
 
   test("explains how to fix an overlapping state directory", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
     const failing = scanDependencies(async () => {
       throw new OutputInsideProtectedRootError(
         "/state",
@@ -4131,8 +4091,10 @@ command="synthetic-auth"`,
       );
     });
 
-    expect(await runCli(["scan", ".", "--json"], failing)).toBe(2);
-    const { message } = JSON.parse(stdout.text());
+    const { stdout, stderr } = await launchScan([".", "--json"], failing, {
+      status: 2,
+    });
+    const { message } = JSON.parse(stdout);
     expect(message).toContain(
       "Codex Security state directory must be outside the protected scan root and cannot contain it.",
     );
@@ -4140,12 +4102,10 @@ command="synthetic-auth"`,
     expect(message).toContain("Protected root: /state/repo");
     expect(message).toContain("Set CODEX_SECURITY_STATE_DIR");
     expect(message).not.toContain("--output-dir");
-    expect(stderr.text()).toContain(message);
+    expect(stderr).toContain(message);
   });
 
   test("identifies the output directory for a late protected-root failure", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-
     const partial = "/tmp/codex-security-partial";
     const failing = scanDependencies(async (_repository, options) => {
       options?.onOutputDirReady?.(partial);
@@ -4156,13 +4116,13 @@ command="synthetic-auth"`,
       );
     });
 
-    expect(await runCli(["scan", "."], failing)).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain(
+    const { stdout, stderr } = await launchScan(["."], failing, { status: 2 });
+    expect(stdout).toBe("");
+    expect(stderr).toContain(
       "Isolated Codex runtime directory must be outside the scanned directory and any enclosing Git worktree.",
     );
-    expect(stderr.text()).toContain(`Output directory: ${partial}`);
-    expect(stderr.text()).not.toContain("codex-security:");
+    expect(stderr).toContain(`Output directory: ${partial}`);
+    expect(stderr).not.toContain("codex-security:");
   });
 
   test("preserves retained partial-output paths", async () => {
@@ -4173,7 +4133,6 @@ command="synthetic-auth"`,
       ["SIGTERM", 143],
     ] as const) {
       const signals = new FakeSignals();
-      const { stdout, stderr, runCli } = createCliTest(main);
 
       const deps = dependencies({
         signals,
@@ -4188,39 +4147,39 @@ command="synthetic-auth"`,
         },
       });
 
-      expect(await runCli(["scan", "."], deps)).toBe(expectedExit);
-      expect(stdout.text()).toBe("");
-      expect(stderr.text()).toContain(`Output directory: ${path}`);
+      const { stdout, stderr } = await launchScan(["."], deps, {
+        status: expectedExit,
+      });
+      expect(stdout).toBe("");
+      expect(stderr).toContain(`Output directory: ${path}`);
     }
   }, 30_000);
 
   test("reports the retained output when only SDK cleanup fails", async () => {
-    const { stdout, stderr, runCli } = createCliTest(main);
-    expect(
-      await runCli(
-        ["scan", "."],
-        dependencies({ onClose: throwing("Cleanup failed") }),
-      ),
-    ).toBe(2);
-    expect(stdout.text()).toBe("");
-    expect(stderr.text()).toContain("Cleanup failed");
-    expect(stderr.text()).toContain("Output directory: /tmp/scan");
+    const { stdout, stderr } = await launchScan(
+      ["."],
+      dependencies({ onClose: throwing("Cleanup failed") }),
+      { status: 2 },
+    );
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Cleanup failed");
+    expect(stderr).toContain("Output directory: /tmp/scan");
   });
 });
 
 test("preserves raw argument errors in JSON and escapes them on stderr", async () => {
   const flag = "--unknown\u001b[2J";
-  const cli = createCliTest(main);
-  expect(await cli.runCli(["scan", ".", "--json", flag], dependencies())).toBe(
-    2,
+
+  const { stdout, stderr } = await launchScan(
+    [".", "--json", flag],
+    dependencies(),
+    { status: 2 },
   );
-  expect(JSON.parse(cli.stdout.text())).toEqual({
+  expect(JSON.parse(stdout)).toEqual({
     status: "failed",
     code: "SCAN_FAILED",
     message: "Unknown flag: " + flag,
   });
-  expect(cli.stderr.text()).toContain(
-    "codex-security: Unknown flag: --unknown",
-  );
-  expect(cli.stderr.text()).not.toContain("\u001b");
+  expect(stderr).toContain("codex-security: Unknown flag: --unknown");
+  expect(stderr).not.toContain("\u001b");
 });

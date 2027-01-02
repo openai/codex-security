@@ -2,43 +2,89 @@ import { Cli, Completions, Help, SyncSkills, z } from "incur";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseArgs } from "node:util";
-import { registerMcp } from "./cli-mcp.js";
+import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
+import { mcpRegistrationOptions, registerMcp } from "./cli-mcp.js";
+import { CLI_NAME } from "./version.js";
 
-const cliName = "codex-security";
+export const MCP_SERVER_NAME = "codex-security";
 const formats = ["toon", "json", "yaml", "md", "jsonl"] as const;
-export const cliOutputFormats = (
+export function cliOutputFormats(
   dependencyReport: boolean,
-): readonly string[] => (dependencyReport ? [...formats, "html"] : formats);
+  commandPath = "",
+  json = true,
+): readonly string[] {
+  if (dependencyReport) return [...formats, "html"];
+  const scan = ["scan", "scan import", "scans resume", "scans rerun"].includes(
+    commandPath,
+  );
+  return formats.filter(
+    (value) => (json || !isJsonFormat(value)) && (!scan || value !== "md"),
+  );
+}
+
 export const completionShell = z.enum(["bash", "fish", "nushell", "zsh"]);
+
+export function supportsJsonOutput(commandPath: string) {
+  return commandPath !== "logout" && commandPath !== "login";
+}
+
+// Incur's Bash hook already enables native file completion. The other
+// shells need registrations that allow files when there are no candidates.
+function registerShell(shell: z.infer<typeof completionShell>, name: string) {
+  const fn = `_incur_complete_${name.replaceAll("-", "_")}`;
+  switch (shell) {
+    case "bash":
+      return Completions.register(shell, name);
+    case "fish":
+      return `complete --keep-order --command ${name} --arguments "(COMPLETE=fish ${name} -- (commandline -opc) (commandline -ct))"`;
+    case "zsh":
+      return `#compdef ${name}
+${fn}() {
+    local items=("\${(@f)$(COMPLETE=zsh _COMPLETE_INDEX=$((CURRENT - 1)) "${name}" -- "\${words[@]}" 2>/dev/null)}")
+    if [[ -n $items ]]; then
+        _describe 'values' items -S ''
+    else
+        _files
+    fi
+}
+compdef ${fn} ${name}`;
+    case "nushell":
+      return `let ${fn} = {|spans|
+    let items = (COMPLETE=nushell ${name} -- ...$spans | from json)
+    if ($items | is-empty) { null } else { $items }
+}`;
+  }
+}
+
 const depth = z
-  .number()
   .int()
   .nonnegative()
   .optional()
-  .describe("Grouping depth for generated skill files (default: 1).");
+  .describe("Command depth used to group generated skill files (default: 1).");
 const scope = z
   .enum(["project", "user"])
   .optional()
-  .describe("Installation scope (default: user).");
-const noGlobal = z
-  .boolean()
-  .optional()
-  .describe("Compatibility spelling for --scope project.");
-function projectScope(options: {
-  scope?: "project" | "user" | undefined;
-  noGlobal?: boolean | undefined;
-}) {
+  .describe("Apply to the current user or project (default: user).");
+const noGlobal = z.boolean().optional().describe("Alias for --scope project.");
+const scopeOptions = z.object({ scope, noGlobal });
+const skillsAddOptions = z.object({ depth, ...scopeOptions.shape });
+const mcpAddOptions = mcpRegistrationOptions.extend(scopeOptions.shape);
+const mcpAlias = { command: "c" };
+
+function projectScope(options: z.infer<typeof scopeOptions>) {
   if (options.noGlobal && options.scope === "user")
     throw new Error("--scope user conflicts with --no-global.");
   return options.noGlobal === true || options.scope === "project";
 }
 
 const descriptions = {
+  completions: "Generate a shell completion script.",
   skills:
-    "Manage generated CLI command guidance. The Codex Security plugin provides scan and remediation workflows.",
-  mcp: "Register the read-only info tool or check its server startup and catalog.",
+    "Install or list generated CLI guidance for agents. The Codex Security plugin provides security workflow skills.",
+  mcp: "Register the read-only info MCP server or check that it starts and lists tools.",
 };
+
+export const integrationDescriptions: Record<string, string> = descriptions;
 
 // Node's tokenizer rejects surplus positionals and missing values such as
 // --command --no-global before an installer can consume the scope switch.
@@ -79,19 +125,122 @@ export const INSPECTION_FLAGS = Object.entries(inspectionOptions).flatMap(
     return "short" in option ? ["-" + option.short, flag] : [flag];
   },
 );
+export function optionSpelling(name: string) {
+  return name.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+}
+
+export function unwrapOption(field: unknown): unknown {
+  while (field instanceof z.ZodOptional || field instanceof z.ZodDefault) {
+    field = field.unwrap();
+  }
+  return field;
+}
+
 const outputOptions = { ...formatOptions, ...inspectionOptions };
-const options = {
-  ...outputOptions,
-  depth: string,
-  scope: string,
-  all: boolean,
-  exec: string,
-  package: string,
-  arg: { ...string, multiple: true },
-  "no-global": boolean,
-  command: { ...string, short: "c" },
-  agent: { ...string, multiple: true },
-} as const;
+const options: ParseArgsOptionsConfig = { ...outputOptions };
+// Node only needs token boundaries. Incur parses the original arguments,
+// including repeated --agent and --arg values.
+for (const [name, field] of Object.entries({
+  ...skillsAddOptions.shape,
+  ...mcpAddOptions.shape,
+})) {
+  options[optionSpelling(name)] = {
+    type: unwrapOption(field) instanceof z.ZodBoolean ? "boolean" : "string",
+    ...(name === "command" ? { short: mcpAlias.command } : {}),
+  };
+}
+
+export function isJsonFormat(
+  format: string | undefined,
+): format is "json" | "jsonl" {
+  return format === "json" || format === "jsonl";
+}
+
+/** Skip recognized global options and their operands while locating a command. */
+export function firstNonGlobal(
+  argv: readonly string[],
+  start: number,
+  scan = false,
+): number {
+  let index = start;
+  while (index < argv.length) {
+    const value = argv[index]!;
+    const [flag] = value.split("=", 1);
+    if (FRAMEWORK_VALUE_OPTIONS.has(flag!)) {
+      if (value.includes("=")) index++;
+      else if (argv[index + 1]?.startsWith("-") === false) index += 2;
+      else break;
+    } else if (
+      INSPECTION_FLAGS.includes(value) ||
+      OUTPUT_SWITCHES.includes(scan ? value.replace(/^--no-/u, "--") : value)
+    ) {
+      index++;
+    } else break;
+  }
+  return index;
+}
+
+type Commands = NonNullable<ReturnType<typeof Cli.toCommands.get>>;
+type CommandEntry = ReturnType<Commands["get"]>;
+
+// Incur erases the specific Zod object types when it stores commands in the registry.
+export type CommandSchema = z.ZodObject<Record<string, z.ZodType>>;
+
+/** Resolve the same leaf and output capabilities for dispatch and completion. */
+export function selectCommand(
+  entry: CommandEntry,
+  argv: readonly string[],
+  commandIndex: number,
+): {
+  commandPath: string;
+  selected: CommandEntry;
+  selectedIndex: number;
+  unknownCommand: string | undefined;
+  optionFields: Record<string, unknown> | undefined;
+  dependencyReport: boolean;
+} {
+  const command = argv[commandIndex];
+  let commandPath = command ?? CLI_NAME;
+  let selected = entry;
+  let selectedIndex = commandIndex;
+  let unknownCommand: string | undefined;
+  while (selected && "_group" in selected) {
+    const nextIndex = firstNonGlobal(
+      argv,
+      selectedIndex + 1,
+      command === "scan",
+    );
+    const token = argv[nextIndex];
+    const next = token === undefined ? undefined : selected.commands.get(token);
+    if (!next) {
+      if (selected !== entry && token && !token.startsWith("-"))
+        unknownCommand = commandPath + " " + token;
+      selected = selected.root;
+      break;
+    }
+    commandPath += " " + token;
+    selected = next;
+    selectedIndex = nextIndex;
+  }
+  const optionFields =
+    selected && "options" in selected
+      ? (selected.options as CommandSchema | undefined)?.shape
+      : undefined;
+  // Commands that publish a full investigation report can render HTML.
+  const dependencyReport =
+    !!optionFields?.["reportFile"] &&
+    (command === "exploitability" ||
+      (command === "validate" &&
+        !argv.some((arg) => arg === "--scan" || arg.startsWith("--scan="))));
+  return {
+    commandPath,
+    selected,
+    selectedIndex,
+    unknownCommand,
+    optionFields,
+    dependencyReport,
+  };
+}
 
 function integrationGroups(
   cli: Cli.Cli,
@@ -105,7 +254,7 @@ function integrationGroups(
     update: false,
     version: cliOptions.version,
   } as const;
-  const prefix = invocation ? cliName + " " : "";
+  const prefix = invocation ? CLI_NAME + " " : "";
   async function builtin(args: string[]) {
     let text = "";
     await cli.serve(args, {
@@ -124,8 +273,8 @@ function integrationGroups(
   })
     .command("add", {
       description:
-        "Install generated CLI command guidance in the user profile or current project.",
-      options: z.object({ depth, scope, noGlobal }),
+        "Install generated CLI guidance for the current user or project.",
+      options: skillsAddOptions,
       async run({ options }) {
         const { depth } = options;
         const local = projectScope(options);
@@ -136,7 +285,7 @@ function integrationGroups(
             ...(local ? ["--no-global"] : []),
             ...(depth === undefined ? [] : ["--depth", String(depth)]),
           ]);
-        const result = await SyncSkills.sync(cliName, commands, {
+        const result = await SyncSkills.sync(CLI_NAME, commands, {
           depth,
           global: !local,
           description: cliOptions.description,
@@ -150,10 +299,10 @@ function integrationGroups(
     .command("list", {
       aliases: ["ls"],
       description:
-        "List generated CLI guidance for one grouping depth. Use the same depth as skills add to check an installation.",
+        "List generated CLI guidance at one depth. Use the depth selected for skills add to check what is installed.",
       options: z.object({ depth }),
       async run({ options: { depth } }) {
-        const entries = await SyncSkills.list(cliName, commands, {
+        const entries = await SyncSkills.list(CLI_NAME, commands, {
           depth,
           description: cliOptions.description,
         });
@@ -193,66 +342,33 @@ function integrationGroups(
   })
     .command("doctor", {
       description:
-        "Check the current CLI's MCP startup and tool catalog. Connect from your client to test its registered launcher.",
-      run: async () => JSON.parse(await builtin(["mcp", "doctor", "--json"])),
+        "Check whether this CLI starts its MCP server and lists tools. To test the registered launcher, connect from your client.",
+      options: z.object({}),
+      run: async (): Promise<unknown> =>
+        JSON.parse(await builtin(["mcp", "doctor", "--json"])),
     })
     .command("add", {
       description:
-        "Register the read-only info tool with detected clients. Use --agent NAME or --all when no clients are detected. Amp supports user scope only.",
-      options: z.object({
-        agent: z
-          .array(z.string().min(1))
-          .optional()
-          .describe("Target a specific agent. Repeat to select more agents."),
-        all: z
-          .boolean()
-          .optional()
-          .describe("Register all compatible clients in the selected scope."),
-        exec: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("Literal executable name or path."),
-        package: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("Run this npm package with npx."),
-        arg: z
-          .array(z.string())
-          .optional()
-          .describe(
-            "Literal argument to --exec or --package. Repeat in order. Use --arg=VALUE for flags.",
-          ),
-        command: z
-          .string()
-          .min(1)
-          .optional()
-          .describe(
-            "Launcher command line or HTTP(S) URL. For literal arguments use --exec and --arg.",
-          ),
-        scope,
-        noGlobal,
-      }),
-      alias: { command: "c" },
+        "Register the read-only info tool with detected clients. Defaults to absolute paths for the current runtime and CLI. Use --agent NAME or --all when no clients are detected. Amp supports user scope only.",
+      options: mcpAddOptions,
+      alias: mcpAlias,
       async run({ options }) {
         const result = await registerMcp(
-          cliName,
+          MCP_SERVER_NAME,
           options,
-          cliOptions.mcp ? (cliOptions.mcp.command ?? "") : "",
           projectScope(options),
         );
         if (plain)
           return [
-            `✓ Registered ${cliName} as MCP server`,
+            `✓ Registered ${MCP_SERVER_NAME} as an MCP server`,
             ...(result.agents.length
               ? [`  Agents: ${result.agents.join(", ")}`]
               : []),
           ].join("\n");
-        return { name: cliName, ...result };
+        return { name: MCP_SERVER_NAME, ...result };
       },
     });
-  if (!invocation) {
+  function register() {
     cli
       .command(skills)
       .command(mcp)
@@ -264,7 +380,7 @@ function integrationGroups(
     // Incur mounts aliases for leaf commands, but not for a whole group.
     commands.set("skill", { _alias: true, target: "skills" });
   }
-  return { skills, mcp };
+  return { skills, mcp, register };
 }
 
 /** Complete shell words without dispatching or validating any command. */
@@ -274,33 +390,89 @@ export function completeCli(
   shell: z.infer<typeof completionShell>,
   argv: readonly string[],
 ) {
-  const words = argv[0] === "--" ? argv.slice(1) : [...argv];
+  const words = argv[0] === "--" ? argv.slice(1) : argv;
   if (words.length === 0)
-    return [cliName, ...(cliOptions.aliases ?? [])]
-      .map((name) => Completions.register(shell, name))
+    return [CLI_NAME, ...(cliOptions.aliases ?? [])]
+      .map((name) => registerShell(shell, name))
       .join("\n");
   const index = Number(process.env["_COMPLETE_INDEX"] ?? words.length - 1);
   if (!Number.isSafeInteger(index) || index < 0 || index > words.length)
     return "";
-  integrationGroups(cli, cliOptions);
+  // Join completed options on each side of the cursor so Incur cannot
+  // mistake a value like "findings" for a command.
+  function context(start: number, end: number) {
+    const args: string[] = [];
+    for (let i = start; i < end; i++) {
+      const flag = words[i]!;
+      if (flag === "--" || i + 1 === end) return args.concat(flag);
+      const next = words[i + 1]!;
+      if (shell === "bash" && flag.startsWith("--") && next === "=") {
+        if (i + 2 === end) return args.concat(flag, "=");
+        args.push(`${flag}=${words[i + 2]}`);
+        i += 2;
+      } else if (FRAMEWORK_VALUE_OPTIONS.has(flag) && !next.startsWith("-")) {
+        args.push(`${flag}=${next}`);
+        i++;
+      } else args.push(flag);
+    }
+    return args;
+  }
+  const before = context(0, index);
+  if (before.at(-1) === "--") return Completions.format(shell, []);
+  let current = words[index] ?? "";
+  // Replace the entire word unless Bash split off the equals sign.
+  let prefix = current.match(/^--[\w-]+=/u)?.[0];
+  if (prefix) {
+    before.push(prefix.slice(0, -1));
+    current = current.slice(prefix.length);
+  } else if (shell === "bash") {
+    if (current === "=" && before.at(-1)?.startsWith("--")) {
+      current = "";
+      prefix = "";
+    } else if (before.at(-1) === "=" && before.at(-2)?.startsWith("--")) {
+      before.pop();
+      prefix = "";
+    }
+  }
+  integrationGroups(cli, cliOptions).register();
   const commands = Cli.toCommands.get(cli)!;
-  // Ask the completion engine which options the current leaf accepts.
-  // Only report-producing operations offer HTML as an output format.
-  const reportFormat =
-    words[index - 1] === "--format" &&
-    words.slice(0, index).includes("exploitability") &&
-    Completions.complete(
-      commands,
-      undefined,
-      [...words.slice(0, index), "--report-file"],
-      index,
-    ).some((candidate) => candidate.value === "--report-file");
-  const candidates = Completions.complete(commands, undefined, words, index, {
-    schema: z.object({
-      format: z.enum(cliOutputFormats(reportFormat)),
-    }),
-  });
-  return Completions.format(shell, candidates);
+  let formats = cliOutputFormats(false);
+  if (before.at(-1) === "--format") {
+    // The command or its options can follow the cursor. Leave out the
+    // format being edited and any literal arguments after the terminator.
+    const args = [...before.slice(1, -1), ...context(index + 1, words.length)];
+    const commandIndex = firstNonGlobal(args, 0, true);
+    const command = args[commandIndex];
+    const { commandPath, dependencyReport } = selectCommand(
+      commands.get(command ?? ""),
+      args,
+      commandIndex,
+    );
+    // Schema and manifest output can use Markdown even for scan commands.
+    if (
+      !args.some((arg) => ["--schema", "--llms", "--llms-full"].includes(arg))
+    )
+      formats = cliOutputFormats(
+        dependencyReport,
+        commandPath,
+        supportsJsonOutput(commandPath),
+      );
+  }
+  const candidates = Completions.complete(
+    commands,
+    undefined,
+    [...before, current],
+    before.length,
+    { schema: z.object({ format: z.enum(formats) }) },
+  );
+  if (prefix === undefined) return Completions.format(shell, candidates);
+  return Completions.format(
+    shell,
+    candidates
+      // Incur includes a description key on fallback subcommands, even when empty.
+      .filter((candidate) => !("description" in candidate))
+      .map(({ value }) => ({ value: prefix + value })),
+  );
 }
 
 /** Incur dispatches its built-in writers before schema and version. Serve
@@ -332,12 +504,13 @@ export async function serveIntegration(
     ];
     if (extra.length)
       throw new Error("Unexpected positional argument for completions.");
-    if (shell !== undefined && !completionShell.safeParse(shell).success)
+    const parsed = completionShell.safeParse(shell);
+    if (shell !== undefined && !parsed.success)
       throw new Error(
         `Unknown shell. Supported: ${completionShell.options.join(", ")}.`,
       );
     if (argv.includes("--schema") || argv.includes("--version")) {
-      const section = Cli.create(cliName + " completions", {
+      const section = Cli.create(CLI_NAME + " completions", {
         version: cliOptions.version,
         update: false,
         sync: false,
@@ -351,6 +524,13 @@ export async function serveIntegration(
       return true;
     }
     if (!manifest) {
+      if (
+        parsed.success &&
+        !argv.some((arg) => INSPECTION_FLAGS.includes(arg))
+      ) {
+        output.stdout?.(completeCli(cli, cliOptions, parsed.data, []) + "\n");
+        return true;
+      }
       await cli.serve([...argv, ...literalArgs], output);
       return true;
     }
@@ -366,15 +546,15 @@ export async function serveIntegration(
     Object.hasOwn(values, key),
   );
   const full = values["full-output"] === true;
-  const { skills, mcp } = integrationGroups(
+  const { skills, mcp, register } = integrationGroups(
     cli,
     cliOptions,
     manifest ? undefined : { output, plain, full },
   );
+  const section = group === "mcp" ? mcp : skills;
+  const [, verb] = positionals;
   if (integration) {
-    const section = group === "mcp" ? mcp : skills;
-    const [, verb, ...extra] = positionals;
-    if (literalArgs.length || extra.length)
+    if (literalArgs.length || positionals.length > 2)
       throw new Error(
         `Unexpected positional argument for ${group}${verb ? " " + verb : ""}.`,
       );
@@ -384,6 +564,7 @@ export async function serveIntegration(
     }
   }
   if (manifest) {
+    register();
     // Put the mode first so a missing format/filter operand cannot consume it
     // and fall through to a command handler.
     const flag = argv.includes("--llms-full") ? "--llms-full" : "--llms";
@@ -399,9 +580,7 @@ export async function serveIntegration(
     return true;
   }
   if (!integration) return false;
-  const section = group === "mcp" ? mcp : skills;
-  const [, verb] = positionals;
-  if (!verb && !values.version) {
+  if (!verb && !values["version"]) {
     const invalid = tokens.find(
       (token) =>
         token.kind === "option" && !Object.hasOwn(outputOptions, token.name),
@@ -415,7 +594,7 @@ export async function serveIntegration(
           : [],
     );
     output.stdout?.(
-      Help.formatRoot(`${cliName} ${group}`, {
+      Help.formatRoot(`${CLI_NAME} ${group}`, {
         aliases: section === skills ? ["skill"] : [],
         description: descriptions[group],
         commands: children,

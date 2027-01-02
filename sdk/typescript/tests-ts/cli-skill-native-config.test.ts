@@ -1,5 +1,6 @@
+import { git } from "./git-fixture.js";
 import { readJsonLines } from "./support/json.js";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { watch } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -88,7 +89,7 @@ const disabledDaybreakFeatures = {
 async function storedApiKey(root: string) {
   const repository = join(root, "repository");
   await mkdir(repository);
-  execFileSync("git", ["init", "--quiet", repository]);
+  git(repository, "init", "--quiet");
   const environment: Record<string, string> = nativeSkillEnvironment(root);
   const ambientHome = environment["CODEX_HOME"]!;
   const sharedHome = await prepareCodexSecurityCredentialHome(environment);
@@ -172,24 +173,18 @@ test.each([
   },
 );
 
-test("stored patch and verification inherit the selected profile without moving exporter credentials", async () => {
-  await using temp = await scopedTemporaryDirectory("stored-config-");
-  const { root, environment, ambientHome, sharedHome, repository, run } =
-    await storedApiKey(temp.path);
-  environment["SYNTHETIC_CONFIG_OBSERVATIONS"] = join(
-    root,
-    "native-config.jsonl",
-  );
+const privateOtel = {
+  environment: "synthetic-shared",
+  exporter: "none",
+  log_user_prompt: false,
+};
+
+async function storedProfile(root: string) {
+  const { environment, ambientHome, sharedHome, repository, run } =
+    await storedApiKey(root);
   const configPath = join(ambientHome, "config.toml");
-  const privateOtel = {
-    environment: "synthetic-shared",
-    exporter: "none",
-    log_user_prompt: false,
-  };
-  await writeCodexConfig(join(sharedHome, "config.toml"), {
-    daybreak: false,
-    otel: privateOtel,
-  });
+  const sharedPath = join(sharedHome, "config.toml");
+  await writeCodexConfig(sharedPath, { daybreak: false, otel: privateOtel });
   const otel = (environment: string) => ({
     environment,
     exporter: {
@@ -229,33 +224,44 @@ test("stored patch and verification inherit the selected profile without moving 
     otel: { environment: "synthetic-project", exporter: "none" },
     responses_api_metadata: { "project.tag": "project" },
   });
-  for (const command of ["patch", "verify-fix"] as const) {
-    await writeFile(environment["SYNTHETIC_CONFIG_OBSERVATIONS"], "");
+  return { configPath, sharedPath, environment, selected, run };
+}
+
+async function expectPrivateSettings(sharedPath: string) {
+  const shared = parseToml(await readFile(sharedPath, "utf8"));
+  expect(shared["otel"]).toEqual(privateOtel);
+  expect(shared["daybreak"]).toBe(false);
+  for (const key of ["analytics", "responses_api_metadata"])
+    expect(shared).not.toHaveProperty(key);
+}
+
+test.each(["patch", "verify-fix"] as const)(
+  "stored %s inherits the selected profile without moving exporter credentials",
+  async (command) => {
+    await using temp = await scopedTemporaryDirectory("stored-config-");
+    const { environment, selected, sharedPath, run } = await storedProfile(
+      temp.path,
+    );
+    const observations = join(temp.path, "native-config.jsonl");
+    environment["SYNTHETIC_CONFIG_OBSERVATIONS"] = observations;
     const inherited = await run({}, "auto", command);
-    const records = await readOperationTelemetry(
+    const { events } = await readOperationTelemetry(
       environment["CODEX_SECURITY_STATE_DIR"]!,
     );
-    const attempt = records.events.filter((event) => event.command === command);
-    expect(attempt.map((event) => event.type)).toEqual([
-      "attempt_started",
-      "attempt_finished",
+    expect(events).toMatchObject([
+      { command, type: "attempt_started" },
+      { command, type: "attempt_finished", outcome: "completed" },
     ]);
-    expect(attempt[1]).toMatchObject({
-      command,
-      outcome: "completed",
-    });
     expect(inherited.responses_api_metadata).toMatchObject({
-      codex_security_operation_id: attempt[0]!.operationId,
-      codex_security_attempt_id: attempt[0]!.attemptId,
+      codex_security_operation_id: events[0]!.operationId,
+      codex_security_attempt_id: events[0]!.attemptId,
     });
     expect(inherited).toMatchObject({
       ...selected,
       daybreakEnabled: true,
       otel: privateOtel,
     });
-    const launches = await readJsonLines(
-      environment["SYNTHETIC_CONFIG_OBSERVATIONS"],
-    );
+    const launches = await readJsonLines(observations);
     expect(launches.length).toBeGreaterThanOrEqual(2);
     for (const launch of launches) {
       expect(launch.analytics).toEqual(selected.analytics);
@@ -263,7 +269,15 @@ test("stored patch and verification inherit the selected profile without moving 
       expect(JSON.stringify(launch.args)).not.toContain("synthetic-secret-");
       expect(launch.metadata).toMatchObject(selected.responses_api_metadata);
     }
-  }
+    await expectPrivateSettings(sharedPath);
+  },
+);
+
+test("patch overrides and profile settings do not persist into later stored or API-key runs", async () => {
+  await using temp = await scopedTemporaryDirectory("stored-config-");
+  const { configPath, sharedPath, selected, run } = await storedProfile(
+    temp.path,
+  );
   const configured = await run({
     analytics: { enabled: true },
     otel: { environment: "synthetic-explicit", exporter: "none" },
@@ -281,17 +295,8 @@ test("stored patch and verification inherit the selected profile without moving 
       explicit_only: "caller",
     },
   });
-  const shared = parseToml(
-    await readFile(join(sharedHome, "config.toml"), "utf8"),
-  );
-  expect(shared["otel"]).toEqual(privateOtel);
-  expect(shared["daybreak"]).toBe(false);
-  for (const key of ["analytics", "responses_api_metadata"])
-    expect(shared).not.toHaveProperty(key);
-
-  await writeCodexConfig(join(sharedHome, "config.toml"), {
-    otel: privateOtel,
-  });
+  await expectPrivateSettings(sharedPath);
+  await writeCodexConfig(sharedPath, { otel: privateOtel });
   await writeCodexConfig(configPath, {
     analytics: { enabled: false },
     otel: { environment: "synthetic-next", exporter: "none" },
@@ -299,7 +304,6 @@ test("stored patch and verification inherit the selected profile without moving 
   });
   const next = await run();
   expect(next.otel).toMatchObject(privateOtel);
-  expect(next.responses_api_metadata ?? {}).not.toHaveProperty("selected_only");
   expect(next.daybreakEnabled).toBeNull();
   expect(next.daybreak ?? null).toBeNull();
   for (const key of Object.keys(disabledDaybreakFeatures))
@@ -309,6 +313,8 @@ test("stored patch and verification inherit the selected profile without moving 
   expect(apiKey.otel?.["environment"]).toBe("synthetic-next");
   for (const config of [next, apiKey]) {
     expect(config.analytics?.["enabled"]).toBe(false);
+    expect(config.responses_api_metadata).not.toHaveProperty("selected_only");
+    expect(config.responses_api_metadata).not.toHaveProperty("explicit_only");
     expect(config.responses_api_metadata["team.tag"]).toBe("next");
     expect(
       config.responses_api_metadata["codex_security_attempt_id"],
@@ -317,6 +323,36 @@ test("stored patch and verification inherit the selected profile without moving 
   expect(next.responses_api_metadata?.["codex_security_attempt_id"]).not.toBe(
     apiKey.responses_api_metadata?.["codex_security_attempt_id"],
   );
+});
+
+test("stored patches keep the user’s /tmp restriction without copying write grants", async () => {
+  await using temp = await scopedTemporaryDirectory("stored-sandbox-");
+  const { repository, environment, ambientHome } = await storedApiKey(
+    temp.path,
+  );
+  const scratch = join(repository, "scratch");
+  const extra = join(temp.path, "extra");
+  await mkdir(scratch);
+  await mkdir(extra);
+  await writeCodexConfig(join(ambientHome, "config.toml"), {
+    sandbox_workspace_write: {
+      exclude_slash_tmp: true,
+      writable_roots: [extra],
+    },
+  });
+  const { inspection } = await runNativeSkill(
+    "patch",
+    repository,
+    { ...environment, TMPDIR: scratch, TEMP: scratch, TMP: scratch },
+    {},
+    { useConfiguredSandbox: true },
+  );
+  expect(inspection.config.sandbox_workspace_write.exclude_slash_tmp).toBe(
+    true,
+  );
+  expect(
+    inspection.config.sandbox_workspace_write.writable_roots ?? [],
+  ).not.toContain(extra);
 });
 
 test("patch preserves native project and explicit Daybreak precedence with a stored API key", async () => {
@@ -350,8 +386,12 @@ test.each(["omitted", "explicit"] as const)(
     const { root, environment, ambientHome, sharedHome, repository, run } =
       await storedApiKey(temp.path);
     await writeCodexConfig(join(ambientHome, "config.toml"), {});
+    const patchOnly = join(root, "patch-only");
+    const sharedRoot = join(root, "shared-root");
+    await mkdir(patchOnly);
+    await mkdir(sharedRoot);
     const scanConfig = join(root, "scan.toml");
-    const workerConfig = join(root, "workers.toml");
+    const workerConfigPath = join(root, "workers.toml");
     const workerRuntime: JsonObject =
       settings !== "explicit"
         ? {}
@@ -361,6 +401,7 @@ test.each(["omitted", "explicit"] as const)(
               cli_daybreak: true,
               api_key_cyber_access_programs: true,
               api_key_model_discovery: true,
+              respect_system_proxy: false,
             },
             analytics: { enabled: false },
             otel: {
@@ -370,8 +411,11 @@ test.each(["omitted", "explicit"] as const)(
             },
             responses_api_metadata: { "synthetic.tag": "worker" },
           };
-    await writeCodexConfig(scanConfig, {});
-    await writeCodexConfig(workerConfig, { worker_runtime: workerRuntime });
+    const inheritImageTool = settings === "omitted";
+    await writeCodexConfig(
+      scanConfig,
+      inheritImageTool ? {} : { features: { view_image: false } },
+    );
     const prompt = join(root, "prompt.md");
     await writeFile(prompt, "Synthetic worker request.");
     const executor = new URL(
@@ -395,7 +439,7 @@ test.each(["omitted", "explicit"] as const)(
           CODEX_CLI_PATH: environment["SYNTHETIC_NATIVE_CODEX"],
           CODEX_API_KEY: "SYNTHETIC_KEY",
           CODEX_SECURITY_CONFIG_PATH: scanConfig,
-          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: workerConfig,
+          CODEX_SECURITY_DEEP_SCAN_CONFIG_PATH: workerConfigPath,
         },
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
@@ -418,18 +462,38 @@ test.each(["omitted", "explicit"] as const)(
       resumeThreadId?: string,
     ) => {
       child.stdin.write(JSON.stringify({ kind, resumeThreadId }) + "\n");
-      return await response();
+      const result = await response();
+      expect(result.permissions).toMatchObject({
+        extends: ":read-only",
+        filesystem: { ":root": "read" },
+      });
+      expect(Object.keys(result.permissions.filesystem)).not.toContain(
+        patchOnly,
+      );
+      expect(result.writableRoots).not.toContain(patchOnly);
+      return result;
     };
     try {
       const { baseUrl } = await response();
+      if (settings === "explicit")
+        workerRuntime["openai_base_url"] = new URL("/worker/v1", baseUrl).href;
+      await writeCodexConfig(workerConfigPath, {
+        worker_runtime: workerRuntime,
+      });
       const workerConfig = {
+        // A legacy grant may coexist with the selected read-only profile.
+        sandbox_workspace_write: { writable_roots: [sharedRoot] },
         model_catalog_json: modelCatalog,
         openai_base_url: baseUrl,
         mcp_servers: {
           "codex-security": { url: `${baseUrl}/mcp`, enabled: false },
         },
         cli_auth_credentials_store: "file",
-        features: { plugins: false },
+        features: {
+          plugins: false,
+          respect_system_proxy: true,
+          view_image: true,
+        },
         analytics: { enabled: false },
         otel: { environment: "synthetic-shared", exporter: "none" },
       };
@@ -438,7 +502,11 @@ test.each(["omitted", "explicit"] as const)(
       const { threadId, resumed, ...baseline } = await worker("discovery");
       expect(threadId).toBeString();
       expect(resumed).toBe(false);
+      expect(baseline.requestPath).toBe(
+        settings === "explicit" ? "/worker/v1/responses" : "/v1/responses",
+      );
       expect(baseline.program).toBe("standard");
+      expect(baseline.tools.includes("view_image")).toBe(inheritImageTool);
       expect(baseline.daybreak).toBe(settings === "explicit" ? false : null);
       expect(baseline.telemetry).toEqual({
         analyticsEnabled: false,
@@ -448,6 +516,7 @@ test.each(["omitted", "explicit"] as const)(
       });
       if (settings === "explicit")
         expect(baseline.daybreakFeatures).toEqual(workerRuntime["features"]);
+      else expect(baseline.daybreakFeatures.respect_system_proxy).toBe(true);
       expect(await worker("compare")).toMatchObject({
         ...baseline,
         tools: [],
@@ -461,7 +530,11 @@ test.each(["omitted", "explicit"] as const)(
         otel: { environment: "synthetic-patch", exporter: "none" },
         responses_api_metadata: { "synthetic.tag": "patch" },
       });
-      expect(await run()).toMatchObject({
+      const patch = await run({
+        "sandbox_workspace_write.writable_roots": [patchOnly],
+      });
+      expect(patch.sandbox_workspace_write.writable_roots).toContain(patchOnly);
+      expect(patch).toMatchObject({
         daybreak: true,
         features,
       });

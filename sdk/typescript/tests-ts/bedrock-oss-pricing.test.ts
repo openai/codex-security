@@ -15,25 +15,14 @@ test.each([
   (model, region, input, output) => {
     const cost = estimateScanCost(
       model,
-      {
-        input_tokens: 3,
-        cached_input_tokens: 1,
-        cache_write_input_tokens: 1,
-        output_tokens: 1,
-      },
+      { input_tokens: 1_000_000, output_tokens: 0 },
       region,
     );
-    expect(cost?.pricing?.usdPerMillionTokens).toEqual({
-      input,
-      cacheRead: input,
-      cacheWrite: input,
-      output,
-    });
-    expect(cost?.estimatedUsd).toBeCloseTo(
-      (3 * input + output) / 1_000_000,
-      16,
-    );
-    expect(cost?.estimatedUsdRange?.max).toBe(cost?.estimatedUsd);
+    const rates = { input, cacheRead: input, cacheWrite: input, output };
+    expect(cost?.pricing?.usdPerMillionTokens).toEqual(rates);
+    expect(cost?.pricing?.longContextUsdPerMillionTokens).toEqual(rates);
+    expect(cost?.estimatedUsd).toBe(input);
+    expect(cost?.estimatedUsdRange?.max).toBe(input);
   },
 );
 

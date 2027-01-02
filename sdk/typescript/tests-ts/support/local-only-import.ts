@@ -1,6 +1,5 @@
 import { expect, mock } from "bun:test";
 import { join } from "node:path";
-import { main } from "../../src/cli.js";
 import type { ExternalFindings } from "../../src/external-findings.js";
 import {
   type NormalizedExternalPublicationOptions,
@@ -10,12 +9,12 @@ import {
 import type { LOCAL_ONLY_PROVIDERS } from "../../src/external-findings-read.js";
 import type { localReportFixture } from "../external-findings-local-helpers.js";
 import { dependencies } from "../cli-fixtures.js";
-import { createCliTest } from "./cli-run.js";
+import { expectCliExit } from "./cli-expect.js";
 import { writeJson } from "./json.js";
 import { scopedTemporaryDirectory } from "./temporary-directories.js";
 
 type Source = {
-  provider: keyof typeof LOCAL_ONLY_PROVIDERS;
+  provider: keyof typeof LOCAL_ONLY_PROVIDERS | "crowdstrike" | "tenable";
   sourceKey: string;
   sourceRepositoryUrl: string;
 };
@@ -34,7 +33,7 @@ export function fileReader(
   };
 }
 
-export async function localOnlyPreview(
+export async function localPreview(
   {
     file,
     repository,
@@ -43,8 +42,8 @@ export async function localOnlyPreview(
   source: Source,
 ): Promise<ExternalFindings> {
   const { provider, sourceKey, sourceRepositoryUrl } = source;
-  const cli = createCliTest(main);
-  const code = await cli.runCli(
+  const { stdout } = await expectCliExit(
+    0,
     [
       "publish",
       "findings",
@@ -59,8 +58,7 @@ export async function localOnlyPreview(
     ],
     dependencies({ environment }),
   );
-  expect(code, cli.stderr.text()).toBe(0);
-  const preview = JSON.parse(cli.stdout.text());
+  const preview = JSON.parse(stdout);
   expect(preview).toMatchObject({
     dryRun: true,
     source: { provider, source_key: sourceKey },
@@ -69,6 +67,15 @@ export async function localOnlyPreview(
   });
   expect(preview.findings).toHaveLength(1);
 
+  return preview;
+}
+
+export async function localOnlyPreview(
+  fixture: Awaited<ReturnType<typeof localReportFixture>>,
+  source: Source & { provider: keyof typeof LOCAL_ONLY_PROVIDERS },
+) {
+  const preview = await localPreview(fixture, source);
+  const { file, repository, environment } = fixture;
   const unexpected = mock(async () => {
     throw new Error("Unexpected Cloud access");
   });

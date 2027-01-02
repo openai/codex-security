@@ -2,9 +2,14 @@ import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 import { bunTestTimeout } from "../scripts/bun-test-timeout.mts";
-import { partitionTests, type TestTimings } from "../scripts/test-shards.mts";
+import {
+  partitionTests,
+  partitionSlowestFirst,
+  type TestTimings,
+} from "../scripts/test-shards.mts";
 import { runCommand } from "./support/shell.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
+import { interpolate, namedStep, workflow } from "./support/workflow.js";
 
 const node = Bun.which("node")!;
 const directories = createTemporaryDirectories(true);
@@ -30,6 +35,10 @@ async function runner(timings: TestTimings = {}) {
     JSON.stringify(timings),
   );
   const file = (name: string) => join(root, "tests-ts", name);
+  const env = {
+    ...process.env,
+    PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
+  };
   const run = (
     selection: string,
     options: string[] = [],
@@ -45,14 +54,10 @@ async function runner(timings: TestTimings = {}) {
       ],
       {
         timeout: 30_000,
-        env: {
-          ...process.env,
-          PATH: `${dirname(process.execPath)}${delimiter}${process.env["PATH"] ?? ""}`,
-          ...environment,
-        },
+        env: { ...env, ...environment },
       },
     );
-  return { root, file, run };
+  return { root, file, run, env };
 }
 
 test("balances by platform, estimating unknown files from the remaining history", () => {
@@ -85,6 +90,14 @@ test("balances by platform, estimating unknown files from the remaining history"
     ["b", "d"],
   ]);
   expect(files).toEqual(["d", "b", "a", "c", "new"]);
+});
+
+test("MCP workers get the longest files first and lexical order for ties", () => {
+  const slow = (file: string) => (file === "d" || file === "e" ? 10 : 1);
+  expect(partitionSlowestFirst(["b", "c", "e", "a", "d"], 2, slow)).toEqual([
+    ["d", "a", "c"],
+    ["e", "b"],
+  ]);
 });
 
 test.each([{ seconds: [0, 0, 0, 0, 0] }, { seconds: [1, 0.9, 0.2, 0.2, 0.2] }])(
@@ -162,7 +175,9 @@ test("${name} timeout=" + process.env.CODEX_SECURITY_TEST_TIMEOUT_MS, () => {});
 test("keeps worker tests assigned when Linux runs their MCP suite separately", async () => {
   const { root, file, run } = await runner();
   const worker = "deep-scan-worker-shutdown.test.ts";
-  await copyFile(new URL(worker, import.meta.url), file(worker));
+  await mkdir(file("support"));
+  for (const name of [worker, "support/mcp-tests.ts"])
+    await copyFile(new URL(name, import.meta.url), file(name));
   const mcpApp = join(root, "../../plugins/codex-security/mcp-app");
   const executor = join(mcpApp, "tests/test_deep_scan_executor.ts");
   const executed = join(root, "worker-ran");
@@ -218,6 +233,9 @@ test.each([
   [defaultTimeoutMs, ["--title", "--timeout=5000"]],
   ["7000", ["--config", "--timeout=7000"]],
   ["7000", ["-c", "--timeout=7000"]],
+  ["7000", ["-uc", "--timeout=7000"]],
+  ["7000", ["-ct", "--timeout=7000"]],
+  ["-c", ["--timeout", "-c"]],
   ["7000", ["--bail", "--timeout=7000"]],
 ] as const)("uses timeout %s when Bun receives %p", (expected, options) => {
   expect(
@@ -287,6 +305,38 @@ test("isolated timeout", async () => {
   expect(status, stderr).toBe(1);
   expect(stderr).toContain("this test timed out after 100ms");
 });
+
+test.skipIf(process.platform === "win32").each(["SIGINT", "SIGTERM"])(
+  "SDK shards forward %s and fail even when Bun exits cleanly",
+  async (signal) => {
+    const { root, file, env } = await runner();
+    const step = namedStep(workflow("node-ci").jobs["test"]!.steps!, "Test");
+    const command = interpolate(step.run!, {
+      matrix: { os: "ubuntu-latest", shard: 1 },
+      github: { run_number: 1 },
+    });
+    // Actions signals the step shell's PID, which exec preserves.
+    await writeFile(join(root, "step.sh"), `export STEP_PID=$$\n${command}\n`);
+    await writeFile(
+      file("cancel.test.ts"),
+      `import { once } from "node:events";
+import { test } from "bun:test";
+test("cancel the shard", async () => {
+  const forwarded = once(process, "${signal}");
+  process.kill(Number(process.env.STEP_PID), "${signal}");
+  await forwarded;
+  console.log("received ${signal}");
+}, 5000);`,
+    );
+    const { status, stdout, stderr } = await runCommand(
+      "bash",
+      ["-e", "step.sh"],
+      { cwd: root, env, timeout: 30_000 },
+    );
+    expect(stdout, stderr).toContain(`received ${signal}`);
+    expect(status, stderr).toBe(1);
+  },
+);
 
 function runMcpShard(root: string, shard: number, count: number) {
   return runCommand(

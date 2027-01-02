@@ -12,7 +12,6 @@ import { expect, test } from "bun:test";
 import { main } from "../src/cli.js";
 import { createCliTest } from "./support/cli-run.js";
 import { dependencies, mustNotInitializeCodex } from "./cli-fixtures.js";
-import { useTestPython } from "./support/python.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 import {
   seedAliasFindings,
@@ -22,22 +21,13 @@ import {
 import { git } from "./git-fixture.js";
 import { runCommand } from "./support/shell.js";
 
-const pythonExecutable = useTestPython();
-const ambientPython = useTestPython(false);
-
 function saveAliases(
   state: string,
   repository: string,
   alias: string,
   stale = false,
 ) {
-  const onWorkbench = seedAliasFindings(
-    pythonExecutable()!,
-    state,
-    repository,
-    alias,
-    stale,
-  );
+  const onWorkbench = seedAliasFindings(state, repository, alias, stale);
   return async (command: string[], requested: string, error?: string) => {
     const cli = createCliTest(main);
     const deps = dependencies({ onWorkbench, currentDirectory: requested });
@@ -153,7 +143,7 @@ test.skipIf(process.platform === "win32")(
     }
     git(repository, "worktree", "add", "--quiet", "--detach", linked);
     const state = join(temp.path, "state");
-    const workbench = workbenchCommand(ambientPython()!, state);
+    const workbench = workbenchCommand(state);
     const scanDir = join(temp.path, "scan");
     await mkdir(scanDir, { mode: 0o700 });
     const scan = await workbench(
@@ -170,11 +160,9 @@ test.skipIf(process.platform === "win32")(
     git(target, "init", "-q");
     const tools = join(former, "bin");
     await mkdir(tools);
-    for (const tool of ["git", "python3"]) {
-      await writeFile(join(tools, tool), '#!/bin/sh\n: > "$0-ran"\nexit 1\n', {
-        mode: 0o700,
-      });
-    }
+    await writeFile(join(tools, "git"), '#!/bin/sh\n: > "$0-ran"\nexit 1\n', {
+      mode: 0o700,
+    });
     const configured = join(temp.path, "selected-git");
     await symlink(Bun.which("git")!, join(temp.path, "git"));
     await writeFile(
@@ -191,7 +179,6 @@ test.skipIf(process.platform === "win32")(
         CODEX_SECURITY_GIT: binding,
         XDG_CACHE_HOME: join(temp.path, "cache"),
       };
-      delete env["PYTHON"];
       const result = await runCommand(
         process.execPath,
         [
@@ -205,7 +192,6 @@ test.skipIf(process.platform === "win32")(
         binding === "" ? [] : [String(scan["scanId"])],
       );
       expect(existsSync(join(tools, "git-ran"))).toBe(false);
-      expect(existsSync(join(tools, "python3-ran"))).toBe(false);
       if (binding === configured)
         expect(existsSync(configured + "-ran")).toBe(true);
     }

@@ -7,18 +7,17 @@ import { withProtectedExecutableRoots } from "../src/trusted-executable.js";
 import { TestClient } from "./support/api-client.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { throwing } from "./support/errors.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
 const SANDBOX_DENIAL =
   process.platform === "darwin"
     ? "sandbox-exec: sandbox_apply: Operation not permitted"
     : "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-sandbox-",
 );
-
-afterEach(cleanup);
 
 async function syntheticCodex(root: string, exitCode: number): Promise<string> {
   const command = join(root, "codex");

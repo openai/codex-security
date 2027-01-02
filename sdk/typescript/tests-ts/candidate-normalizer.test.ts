@@ -62,34 +62,31 @@ function run(
   });
   return invoke(f, inputs, extra, env);
 }
+function normalizeArgs(f: Fixture, inputs: string[]) {
+  return [
+    "normalize-candidates",
+    "--input",
+    ...inputs,
+    "--out",
+    f.output,
+    "--repo-root",
+    f.repo,
+    "--in-scope-files",
+    f.scope,
+  ];
+}
 function invoke(
   f: Fixture,
   inputs: string[],
   extra: string[] = [],
   env = process.env,
 ) {
-  return spawnSync(
-    node,
-    [
-      helper,
-      "normalize-candidates",
-      "--input",
-      ...inputs,
-      "--out",
-      f.output,
-      "--repo-root",
-      f.repo,
-      "--in-scope-files",
-      f.scope,
-      ...extra,
-    ],
-    {
-      encoding: "utf8",
-      env,
-      cwd: f.root,
-      maxBuffer: Infinity,
-    },
-  );
+  return spawnSync(node, [helper, ...normalizeArgs(f, inputs), ...extra], {
+    encoding: "utf8",
+    env,
+    cwd: f.root,
+    maxBuffer: Infinity,
+  });
 }
 function ledger(f: Fixture): Row[] {
   return parseJsonLines<Row>(readFileSync(f.output, "utf8"));
@@ -107,7 +104,7 @@ describe("built candidate normalizer", () => {
         `
 const fs = require("node:fs");
 fs.renameSync = () => { throw new Error("Synthetic output rename failed"); };
-fs.unlinkSync = () => { throw new Error("Synthetic temporary unlink failed" + String.fromCharCode(27, 155)); };
+fs.rmSync = () => { throw new Error("Synthetic temporary unlink failed" + String.fromCharCode(27, 155)); };
 require("node:module").syncBuiltinESMExports();
 `,
       );
@@ -115,7 +112,7 @@ require("node:module").syncBuiltinESMExports();
         ...process.env,
         NODE_OPTIONS: `--require ${JSON.stringify(preload)}`,
       });
-      expect(result.status).toBe(2);
+      expect(result).toMatchObject({ status: 2 });
       expect(result.stderr).toContain("Synthetic output rename failed");
       expect(result.stderr).toContain("Synthetic temporary unlink failed");
       expect(result.stderr).not.toContain("\u001b");
@@ -139,18 +136,7 @@ require("node:module").syncBuiltinESMExports();
       });
       const result = spawnSync(
         join(PLUGIN_ROOT, "scripts", "launch_codex_security_mcp"),
-        [
-          "--helper",
-          "normalize-candidates",
-          "--input",
-          ...inputs,
-          "--out",
-          f.output,
-          "--repo-root",
-          f.repo,
-          "--in-scope-files",
-          f.scope,
-        ],
+        ["--helper", ...normalizeArgs(f, inputs)],
         {
           cwd: f.root,
           env: { ...process.env, CODEX_MCP_NODE_PATH: node },
@@ -218,7 +204,7 @@ require("node:module").syncBuiltinESMExports();
     if (process.platform !== "win32")
       expect(statSync(f.output).mode & 0o777).toBe(0o600);
     const expected = readFileSync(f.output);
-    expect(run(f, [[second], [separate, first]]).status).toBe(0);
+    expect(run(f, [[second], [separate, first]])).toMatchObject({ status: 0 });
     expect(readFileSync(f.output)).toEqual(expected);
     const input = join(f.root, "previous.jsonl");
     write(input, expected);
@@ -252,18 +238,20 @@ require("node:module").syncBuiltinESMExports();
         { cwe_ids: [] },
       ),
     ];
-    expect(run(f, [rows]).status).toBe(0);
+    expect(run(f, [rows])).toMatchObject({ status: 0 });
     expect(ledger(f)).toHaveLength(3);
     expect(
       ledger(f).every((row) => (row["cwe_ids"] as unknown[]).length === 0),
     ).toBe(true);
     const rejected = run(f, [[candidate([shared])]]);
-    expect(rejected.status).toBe(2);
+    expect(rejected).toMatchObject({ status: 2 });
     expect(rejected.stderr).toContain("expected at least one in-scope file");
   });
 
   test("normalizes Unicode candidates deterministically with native string order", () => {
     const f = fixture();
+    // Exercise parent creation and atomic replacement at the maximum basename length.
+    f.output = join(f.root, "new", "nested", `${"x".repeat(249)}.jsonl`);
     const names = ["app/\u{10000}.py", "app/\ue000.py"];
     for (const name of names) write(join(f.repo, name), "line\n");
     write(f.scope, names.join("\n") + "\n");
@@ -277,7 +265,10 @@ require("node:module").syncBuiltinESMExports();
     );
     const result = run(f, [[row, { ...row, evidence: "\ue000" }]]);
     expect(result.status, result.stderr).toBe(0);
-    const value = ledger(f)[0]!;
+    expect(readdirSync(dirname(f.output))).toEqual([basename(f.output)]);
+    const values = ledger(f);
+    expect(values).toHaveLength(1);
+    const value = values[0]!;
     expect(value["cwe_ids"]).toEqual([
       "CWE-2",
       "CWE-89",
@@ -293,27 +284,32 @@ require("node:module").syncBuiltinESMExports();
 
   test("counts source lines as bytes separated by CR, LF, or CRLF", () => {
     const f = fixture();
-    for (const [contents, count] of [
-      [Buffer.from("a\rb\r\nc\n"), 3],
+    const sources = [
+      ["app/routes.py", "a\rb\r\nc\n", 3],
       [
+        "app/query.py",
         Buffer.concat([
           Buffer.from([0xff, 0x0a, 0xfe]),
           Buffer.from("\v\f\u0085\u2028"),
         ]),
         2,
       ],
-      [Buffer.alloc(0), 0],
-    ] as const) {
-      write(join(f.repo, "app/routes.py"), contents);
-      if (count > 0)
-        expect(
-          run(f, [[candidate([location("app/routes.py", count)])]]).status,
-        ).toBe(0);
+      ["app/export.py", "", 0],
+    ] as const;
+    const rows = sources.map(([path, contents, count]) => {
+      write(join(f.repo, path), contents);
+      return candidate([location(path, count || 1)]);
+    });
+    expect(run(f, [rows])).toMatchObject({ status: 0 });
+    const valid = readFileSync(f.output);
+    expect(ledger(f)).toHaveLength(3);
+    for (const [path, , count] of sources) {
       const result = run(f, [
-        [candidate([location("app/routes.py", count + 1)])],
+        [candidate([location(path, Math.max(1, count) + 1)])],
       ]);
-      expect(result.status).toBe(2);
-      expect(result.stderr).toContain(`exceeds app/routes.py:${count}`);
+      expect(result).toMatchObject({ status: 2 });
+      expect(result.stderr).toContain(`exceeds ${path}:${count}`);
+      expect(readFileSync(f.output)).toEqual(valid);
     }
   });
 
@@ -339,7 +335,7 @@ require("node:module").syncBuiltinESMExports();
     ]) {
       write(input, invalid);
       const result = invoke(f, [input]);
-      expect(result.status).toBe(2);
+      expect(result).toMatchObject({ status: 2 });
       expect(readFileSync(f.output, "utf8")).toBe("previous output\n");
     }
     write(input, JSON.stringify(candidate()) + "\r\n\nnot-json\n");
@@ -379,7 +375,7 @@ require("node:module").syncBuiltinESMExports();
     write(f.output, "previous output\n");
     for (const [row, message] of cases) {
       const result = run(f, [[candidate(), row]]);
-      expect(result.status).toBe(2);
+      expect(result).toMatchObject({ status: 2 });
       expect(result.stderr).toContain("candidates-0.jsonl row 2:");
       expect(result.stderr).toContain(message);
       expect(readFileSync(f.output, "utf8")).toBe("previous output\n");
@@ -395,23 +391,12 @@ require("node:module").syncBuiltinESMExports();
       write(f.output, "previous output\n");
       for (const name of ["\ud800.py", "\udc00.py"]) {
         const result = run(f, [[candidate([location(name, 1)])]]);
-        expect(result.status).toBe(2);
+        expect(result).toMatchObject({ status: 2 });
         expect(result.stderr).toContain("unpaired surrogate");
         expect(readFileSync(f.output, "utf8")).toBe("previous output\n");
       }
     },
   );
-
-  test("writes valid long output basenames through a short exclusive temporary name", () => {
-    const f = fixture();
-    f.output = join(f.root, `${"x".repeat(249)}.jsonl`);
-    const result = run(f, [[candidate()]]);
-    expect(result.status, result.stderr).toBe(0);
-    expect(ledger(f)).toHaveLength(1);
-    expect(readdirSync(f.root).some((name) => name.endsWith(".tmp"))).toBe(
-      false,
-    );
-  });
 
   test.skipIf(process.platform === "win32")(
     "rejects scope symlink loops without replacing existing output",
@@ -422,7 +407,7 @@ require("node:module").syncBuiltinESMExports();
       write(f.scope, "app/loop.py\n");
       write(f.output, "previous output\n");
       const result = run(f, [[candidate()]]);
-      expect(result.status).toBe(2);
+      expect(result).toMatchObject({ status: 2 });
       expect(result.stderr).toContain("in-scope file row 1:");
       expect(readFileSync(f.output, "utf8")).toBe("previous output\n");
     },
@@ -430,7 +415,7 @@ require("node:module").syncBuiltinESMExports();
 
   test("handles empty ledgers and protects resolved input and inventory destinations", () => {
     const f = fixture();
-    expect(run(f, [[]]).status).toBe(0);
+    expect(run(f, [[]])).toMatchObject({ status: 0 });
     expect(readFileSync(f.output, "utf8")).toBe("");
     const source = join(f.root, "candidates-0.jsonl");
     expect(invoke({ ...f, output: source }, [source]).stderr).toContain(
@@ -441,62 +426,55 @@ require("node:module").syncBuiltinESMExports();
       "--out: must not replace --in-scope-files",
     );
     expect(readFileSync(f.scope)).toEqual(scopeBefore);
+    const alias = join(f.root, "output-alias");
+    symlinkSync(source, alias, "file");
+    expect(invoke({ ...f, output: alias }, [source]).stderr).toContain(
+      "--out: must not also be an input",
+    );
     if (process.platform !== "win32") {
-      const alias = join(f.root, "output-alias");
-      symlinkSync(source, alias);
-      expect(invoke({ ...f, output: alias }, [source]).stderr).toContain(
-        "--out: must not also be an input",
-      );
+      // The POSIX resolver retries dangling destinations in strict mode.
       const missing = join(f.root, "missing.jsonl");
       const dangling = join(f.root, "dangling-output");
       symlinkSync(missing, dangling);
-      expect(run({ ...f, output: dangling }, [[candidate()]]).status).toBe(2);
+      expect(run({ ...f, output: dangling }, [[candidate()]])).toMatchObject({
+        status: 2,
+      });
       expect(existsSync(missing)).toBe(false);
-
-      symlinkSync(f.root, join(f.root, "directory-alias"), "dir");
-      for (const protectedPath of [source, f.scope]) {
-        const before = readFileSync(protectedPath);
-        const output = `${f.root}/missing/../directory-alias/${basename(protectedPath)}`;
-        expect(invoke({ ...f, output }, [source]).status).toBe(2);
-        expect(readFileSync(protectedPath)).toEqual(before);
-      }
-      expect(existsSync(join(f.root, "missing"))).toBe(false);
     }
-    const nested = {
-      ...f,
-      output: join(f.root, "new", "nested", "ledger.jsonl"),
-    };
-    expect(run(nested, [[candidate()]]).status).toBe(0);
-    expect(ledger(nested)).toHaveLength(1);
+
+    symlinkSync(
+      f.root,
+      join(f.root, "directory-alias"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    for (const protectedPath of [source, f.scope]) {
+      const before = readFileSync(protectedPath);
+      const output = `${f.root}/missing/../directory-alias/${basename(protectedPath)}`;
+      expect(invoke({ ...f, output }, [source])).toMatchObject({ status: 2 });
+      expect(readFileSync(protectedPath)).toEqual(before);
+    }
+    expect(existsSync(join(f.root, "missing"))).toBe(false);
   });
 
   test("allows deleted inventory paths only when requested and keeps candidate files strict", () => {
     const f = fixture();
     write(f.scope, "app/deleted.py\napp/routes.py\n");
     const strict = run(f, [[candidate()]]);
-    expect(strict.status).toBe(2);
+    expect(strict).toMatchObject({ status: 2 });
     expect(strict.stderr).toContain("in-scope file row 1:");
-    expect(run(f, [[candidate()]], ["--allow-missing-in-scope"]).status).toBe(
-      0,
-    );
-    expect(
-      run(
-        f,
-        [[candidate([location("app/deleted.py")])]],
-        ["--allow-missing-in-scope"],
-      ).status,
-    ).toBe(2);
+    const allowMissing = ["--allow-missing-in-scope"];
+    expect(run(f, [[candidate()]], allowMissing)).toMatchObject({ status: 0 });
+    const deleted = candidate([location("app/deleted.py")]);
+    expect(run(f, [[deleted]], allowMissing)).toMatchObject({ status: 2 });
     write(f.scope, "../deleted.py\napp/routes.py\n");
-    expect(run(f, [[candidate()]], ["--allow-missing-in-scope"]).status).toBe(
-      2,
-    );
+    expect(run(f, [[candidate()]], allowMissing)).toMatchObject({ status: 2 });
     if (process.platform !== "win32") {
       const outside = join(f.root, "outside");
       mkdirSync(outside);
       symlinkSync(outside, join(f.repo, "outside"), "dir");
       write(f.scope, "outside/deleted.py\napp/routes.py\n");
-      const escaped = run(f, [[candidate()]], ["--allow-missing-in-scope"]);
-      expect(escaped.status).toBe(2);
+      const escaped = run(f, [[candidate()]], allowMissing);
+      expect(escaped).toMatchObject({ status: 2 });
       expect(escaped.stderr).toContain("path escapes repository");
     }
   });
@@ -515,7 +493,7 @@ require("node:module").syncBuiltinESMExports();
         write(join(f.repo, name), "line\n");
         write(f.scope, name + "\n");
         const result = run(f, [[candidate([location(name, 1)])]]);
-        expect(result.status).toBe(2);
+        expect(result).toMatchObject({ status: 2 });
         expect(result.stderr).toContain("safe repository-relative POSIX path");
       }
     },
@@ -526,14 +504,14 @@ require("node:module").syncBuiltinESMExports();
     () => {
       const f = fixture();
       write(f.scope, "app\\routes.py\r\n");
-      expect(run(f, [[candidate([location("app\\routes.py")])]]).status).toBe(
-        0,
+      expect(run(f, [[candidate([location("app\\routes.py")])]])).toMatchObject(
+        { status: 0 },
       );
       expect((ledger(f)[0]!["locations"] as Row[])[0]!["path"]).toBe(
         "app/routes.py",
       );
       const result = run(f, [[candidate([location("C:routes.py")])]]);
-      expect(result.status).toBe(2);
+      expect(result).toMatchObject({ status: 2 });
       expect(result.stderr).toContain(
         "repository-relative path without traversal",
       );
@@ -618,7 +596,7 @@ require("node:module").syncBuiltinESMExports();
       const escaped = run(f, [
         [candidate([location(), location("outside.py", 1, "sink")])],
       ]);
-      expect(escaped.status).toBe(2);
+      expect(escaped).toMatchObject({ status: 2 });
       expect(escaped.stderr).toContain("must resolve inside --repo-root");
     },
   );
@@ -633,11 +611,11 @@ require("node:module").syncBuiltinESMExports();
       const escaped = run(f, [
         [candidate([location(), location("outside/source.py", 1, "sink")])],
       ]);
-      expect(escaped.status).toBe(2);
+      expect(escaped).toMatchObject({ status: 2 });
       expect(escaped.stderr).toContain("must resolve inside --repo-root");
       write(f.scope, "app/routes.py\noutside/deleted.py\n");
       const missing = run(f, [[candidate()]], ["--allow-missing-in-scope"]);
-      expect(missing.status).toBe(2);
+      expect(missing).toMatchObject({ status: 2 });
       expect(missing.stderr).toContain("path escapes repository");
       expect(existsSync(f.output)).toBe(false);
     },
@@ -645,8 +623,8 @@ require("node:module").syncBuiltinESMExports();
 
   test("accepts documented options, multiple inputs, home expansion, and literal dash output", () => {
     const f = fixture();
-    run(f, [[candidate()]]);
-    const input = join(f.root, "candidates-0.jsonl");
+    const input = join(f.root, "input.jsonl");
+    write(input, JSON.stringify(candidate()));
     const result = spawnSync(
       node,
       [
@@ -670,19 +648,18 @@ require("node:module").syncBuiltinESMExports();
     expect(JSON.parse(readFileSync(join(f.root, "-"), "utf8"))).toHaveProperty(
       "candidate_id",
     );
-    expect(
-      spawnSync(node, [helper, "normalize-candidates", "--help"], {
+    const cli = (...args: string[]) =>
+      spawnSync(node, [helper, "normalize-candidates", ...args], {
         encoding: "utf8",
-      }).status,
-    ).toBe(0);
-    for (const args of [
-      [],
+      });
+    expect(cli("--help")).toMatchObject({ status: 0 });
+    expect(cli().status).toBe(2);
+    for (const extra of [
       ["--input"],
       ["--unknown", input],
       ["--allow-missing-in-scope=true"],
     ])
-      expect(
-        spawnSync(node, [helper, "normalize-candidates", ...args]).status,
-      ).toBe(2);
+      expect(invoke(f, [input], extra).status).toBe(2);
+    expect(existsSync(f.output)).toBe(false);
   });
 });

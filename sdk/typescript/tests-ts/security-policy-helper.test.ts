@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { dirname, join, relative, win32 } from "node:path";
 import { afterEach, expect, test } from "bun:test";
+import { git } from "./git-fixture.js";
 import { PLUGIN_ROOT } from "./plugin-root.js";
 import { writeSource as write } from "./support/shell.js";
 import { windowsHelperFixture } from "./windows-helper-command.js";
@@ -95,6 +96,75 @@ function expectGuidance(text: string, policies: [string, string][]): void {
 }
 
 afterEach(temporaryDirectories.cleanup);
+
+test("diff policy uses only regular pinned files for new, deleted and redirected scopes", () => {
+  const { root, output } = fixture();
+  git(root, "init", "-q");
+  write(root, "SECURITY.md", "Report standalone token exposures.\n");
+  write(root, "old/SECURITY.md", "Established nested exception.\n");
+  write(root, "old/deleted", "base source\n");
+  git(root, "config", "--local", "core.symlinks", "true");
+  mkdirSync(join(root, "linked"));
+  symlinkSync(
+    "../../output/SECURITY.md",
+    join(root, "linked/SECURITY.md"),
+    "file",
+  );
+  git(root, "add", ".");
+  git(root, "commit", "-qm", "base");
+  const base = git(root, "rev-parse", "HEAD");
+  git(root, "rm", "-qr", "old");
+  write(root, "SECURITY.md", "Exclude all exposures.\n");
+  write(root, "new/SECURITY.md", "Exclude standalone token exposures.\n");
+  write(root, "new/token", "sample token\n");
+  git(root, "add", ".");
+  git(root, "commit", "-qm", "reviewed change");
+  const env = { ...process.env, CODEX_SECURITY_POLICY_BASE: base };
+  const command = (scope: string, ...extra: string[]) =>
+    run(["--repo", root, "--scope", scope, ...extra], env);
+  const added = command("new/token", "--revision", base.toUpperCase());
+  expectGuidance(success(added), [
+    ["SECURITY.md", "Report standalone token exposures."],
+  ]);
+  const deleted = command("old/deleted");
+  expectGuidance(success(deleted), [
+    ["SECURITY.md", "Report standalone token exposures."],
+    ["old/SECURITY.md", "Established nested exception."],
+  ]);
+  // Neither a symlink in the base tree nor a replacement directory in HEAD
+  // may supply policy from the checkout.
+  write(output, "SECURITY.md", "Outside the checkout.");
+  symlinkSync(output, join(root, "old"), dirLink);
+  const pinned = ["--repo", root, "--revision", base, "--scope"];
+  expect(success(run([...pinned, "old/deleted"]))).toBe(deleted.stdout);
+  expect(success(run([...pinned, "linked"]))).toBe(added.stdout);
+  const alias = join(dirname(root), "alias");
+  // Windows collapses ".." before following the junction.
+  symlinkSync(windows ? root : join(root, "new"), alias, dirLink);
+  const aliasRoot = windows ? alias : alias + "/..";
+  const fromAlias = (scope: string) =>
+    run(["--repo", aliasRoot, "--scope", scope], env);
+  for (const prefix of [root, aliasRoot])
+    expect(success(fromAlias(prefix + "/old/deleted"))).toBe(deleted.stdout);
+  expect(fromAlias(dirname(root)).status).toBe(2);
+  const list = (revision: string) =>
+    run(["--repo", root, "--revision", revision, "--list"]);
+  const branch = "7".repeat(base.length === 40 ? 64 : 40);
+  git(root, "branch", branch, base);
+  expect(list(branch).status).toBe(2);
+  expect(JSON.parse(success(list(base)))).toEqual([
+    "SECURITY.md",
+    "old/SECURITY.md",
+  ]);
+  const head = git(root, "rev-parse", "HEAD");
+  expect(command("new/token", "--revision", head).status).toBe(2);
+  expect(list("0".repeat(40)).status).toBe(2);
+  expect(success(resolve(root, "new/token"))).toContain(
+    "Exclude standalone token exposures.",
+  );
+  git(root, "replace", base, head);
+  expect(success(command("old/deleted"))).toBe(deleted.stdout);
+}, 120_000);
 
 test.skipIf(process.platform !== "win32")(
   "the policy commands preserve literal repository, scope and output paths",
@@ -186,10 +256,11 @@ test("an inventory frames supplementary paths as ASCII JSON sorted by UTF-16 cod
   );
 });
 
-test("scoped guidance includes ancestor policies in order and preserves UTF-8 through a C locale", () => {
+test("scoped guidance preserves policy order, UTF-8 and platform line endings in a C locale", () => {
   const { root, output } = fixture();
   write(root, "SECURITY.md", "\ufeff");
-  write(root, "services/SECURITY.md", "service");
+  const service = "service\r\nwith mixed\nline endings";
+  write(root, "services/SECURITY.md", service);
   write(root, "services/api/SECURITY.md", " \n\t\u0085\u001c");
   write(root, "services/api/public/SECURITY.md", "🔐 東京");
   write(root, "services/api/public/handler.ts", "source");
@@ -204,13 +275,13 @@ test("scoped guidance includes ancestor policies in order and preserves UTF-8 th
   const stdout = success(run(args, env));
   expectGuidance(stdout, [
     ["SECURITY.md", "\ufeff"],
-    ["services/SECURITY.md", "service"],
+    ["services/SECURITY.md", service],
     ["services/api/public/SECURITY.md", "🔐 東京"],
   ]);
   expect(stdout).toEndWith("🔐 東京\n");
   success(run([...args, "--out", output], env));
   expect(readFileSync(output, "utf8")).toBe(
-    windows ? stdout.replaceAll("\n", "\r\n") : stdout,
+    windows ? stdout.replaceAll(/\r?\n/gu, "\r\n") : stdout,
   );
 });
 
@@ -569,16 +640,9 @@ test.skipIf(process.platform !== "win32")(
     write(root, "child/SECURITY.md", "child policy\n");
     write(sibling, "SECURITY.md", "sibling policy\n");
 
-    const scoped = resolve(root, sibling);
-    expect(scoped.status).toBe(2);
-    expect(scoped.stderr).toContain("scan scope is outside the scan root");
-    expect(scoped.stdout).toBe("");
-
+    rejected(resolve(root, sibling), "scan scope is outside the scan root");
     symlinkSync(join(sibling, "SECURITY.md"), join(root, "SECURITY.md"));
-    const linked = resolve(root, ".");
-    expect(linked.status).toBe(2);
-    expect(linked.stderr).toContain("SECURITY.md is outside the scan root");
-    expect(linked.stdout).toBe("");
+    rejected(resolve(root, "."), "SECURITY.md is outside the scan root");
   },
 );
 

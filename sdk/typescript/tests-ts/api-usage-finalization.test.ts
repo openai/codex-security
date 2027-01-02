@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ThreadEvent } from "@openai/codex-sdk";
 import { afterEach, expect, test } from "bun:test";
@@ -13,7 +13,7 @@ import {
 import { createApiTestFixtures } from "./support/temporary-directories.js";
 import { writeSession } from "./support/usage-rollout.js";
 
-const { cleanup, temporaryDirectory } = createApiTestFixtures();
+const { cleanup, scanDirectories } = createApiTestFixtures();
 afterEach(cleanup);
 
 const completion = {
@@ -40,13 +40,7 @@ test.each(["pending", "finalized", "unavailable", "standard"] as const)(
   "finalizes saved completion-turn usage when accounting is %s",
   async (scenario) => {
     const mode = scenario === "standard" ? "standard" : "deep";
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await Promise.all(
-      [repository, codexHome, scanDir].map((path) => mkdir(path)),
-    );
+    const { root, repository, codexHome, scanDir } = await scanDirectories();
     const commands: Array<readonly string[]> = [];
     const warnings: string[] = [];
     const observerErrors: string[] = [];
@@ -133,15 +127,7 @@ test.each([
 ] as const)(
   "preserves a sealed scan and its %s outcome while finalizing usage",
   async (scenario, status) => {
-    const root = await temporaryDirectory();
-    const repository = join(root, "repository");
-    const codexHome = join(root, "codex-home");
-    const scanDir = join(root, "scan");
-    await Promise.all(
-      [repository, codexHome, scanDir].map((path) =>
-        mkdir(path, { mode: 0o700 }),
-      ),
-    );
+    const { repository, codexHome, scanDir } = await scanDirectories();
     const report = "# Sealed scan report\n";
     await writeFile(join(scanDir, "report.md"), report);
     if (scenario === "resumed")
@@ -222,8 +208,10 @@ test.each([
         return mockWorkbench(args, input);
       },
     });
+    let totalTokens: number | undefined;
     const pending = client.run(repository, {
       mode: "deep",
+      onMeasurement: ({ usage }) => (totalTokens = usage?.total_tokens),
       ...(scenario === "resumed"
         ? { resumeScanId: "scan_example_001", outputDir: scanDir }
         : {}),
@@ -247,6 +235,7 @@ test.each([
         message: originalFailure.message,
       });
     }
+    if (status === "completed") expect(totalTokens).toBe(13);
     const finalization = commands.filter(
       (args) => args[0] === "finalize-scan-usage",
     );

@@ -24,7 +24,7 @@ export function semgrepJson() {
           },
         },
       },
-    ],
+    ] satisfies [unknown],
   };
 }
 
@@ -33,7 +33,7 @@ export function semgrepSarif() {
     version: "2.1.0",
     runs: [
       {
-        invocations: [{ executionSuccessful: true }],
+        invocations: [{ executionSuccessful: true }] satisfies [unknown],
         tool: {
           driver: {
             name: "Semgrep OSS",
@@ -43,7 +43,7 @@ export function semgrepSarif() {
                 defaultConfiguration: { level: "error" },
                 help: { text: "Synthetic rule help" },
               },
-            ],
+            ] satisfies [unknown],
           },
         },
         results: [
@@ -68,11 +68,11 @@ export function semgrepSarif() {
                   },
                 },
               },
-            ],
+            ] satisfies [unknown],
           },
-        ],
+        ] satisfies [unknown],
       },
-    ],
+    ] satisfies [unknown],
   };
 }
 
@@ -82,7 +82,7 @@ export function projectedSemgrepSarif(
   branch?: string,
 ) {
   const input = semgrepSarif();
-  Object.assign(input.runs[0]!, {
+  Object.assign(input.runs[0], {
     versionControlProvenance: [{ repositoryUri, branch }],
   });
   return normalizeSemgrepFindings(input, { sourceRepositoryUrl }, "local")
@@ -98,14 +98,14 @@ export function semgrepPercentPathReports(
   ],
 ) {
   const json = semgrepJson();
-  const jsonResult = json.results[0]!;
+  const jsonResult = json.results[0];
   const { fingerprint: _fingerprint, ...extra } = jsonResult.extra;
   const sarif = semgrepSarif();
-  const run = sarif.runs[0]!;
-  const { fingerprints: _fingerprints, ...sarifResult } = run.results[0]!;
+  const run = sarif.runs[0];
+  const { fingerprints: _fingerprints, ...sarifResult } = run.results[0];
   const results = paths.map((path) => {
     const result = structuredClone(sarifResult);
-    result.locations[0]!.physicalLocation.artifactLocation.uri = path;
+    result.locations[0].physicalLocation.artifactLocation.uri = path;
     return result;
   });
   return {
@@ -114,6 +114,6 @@ export function semgrepPercentPathReports(
       ...json,
       results: paths.map((path) => ({ ...jsonResult, path, extra })),
     },
-    sarif: { ...sarif, runs: [{ ...run, results }] },
+    sarif: { ...sarif, runs: [{ ...run, results }] satisfies [unknown] },
   };
 }

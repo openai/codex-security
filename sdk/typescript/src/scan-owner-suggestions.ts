@@ -1,11 +1,14 @@
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import type { ScanResult } from "./result.js";
 import type { ScanArtifactRestorer } from "./runtime.js";
-import type { ReadOnlyCodexOptions } from "./scan-comparison.js";
-import { ownerPlugin } from "./owner-plugin.js";
+import {
+  enclosingGitWorktreeRoot,
+  normalizeRepository,
+  repositoryRevision,
+} from "./targets.js";
 import {
   suggestOwnersFromScan,
-  type SuggestOwnersOptions,
+  type ScanOwnerOptions,
 } from "./suggest-owners.js";
 
 export const OWNER_SUGGESTIONS_ARTIFACT = "owner-suggestions.json";
@@ -15,28 +18,40 @@ export async function writeScanOwnerSuggestions(
   repository: string,
   result: ScanResult,
   writer: ScanArtifactRestorer,
-  options: SuggestOwnersOptions & Pick<ReadOnlyCodexOptions, "auth">,
-  _surface: "sdk" | "cli" = "sdk",
+  options: ScanOwnerOptions,
 ): Promise<string> {
-  const target = result.manifest.scan.target;
-  const revision = target.revision ?? target.headRevision;
+  const { target, status } = result.manifest.scan;
+  const revision =
+    target.kind === "git_diff" ? target.headRevision : target.revision;
   if (
-    result.manifest.scan.status !== "completed" ||
+    status !== "completed" ||
+    result.mode === "working_tree" ||
     !revision ||
     !["git_revision", "git_diff"].includes(target.kind)
   )
     throw new Error(
       "Owner suggestions require a completed scan of committed Git content.",
     );
-  const { findingsAtScanRevision } = await ownerPlugin();
+  if ((await repositoryRevision(repository, options.signal)) !== revision)
+    throw new Error(
+      "Owner checkout does not match the completed scan revision.",
+    );
+  const scanRoot = await normalizeRepository(repository, options.signal);
+  const gitRoot =
+    (await enclosingGitWorktreeRoot(scanRoot, options.signal, {
+      requireIfPresent: true,
+    })) ?? scanRoot;
+  const prefix = relative(gitRoot, scanRoot).split(sep).join("/");
   const report = await suggestOwnersFromScan(
     repository,
-    await findingsAtScanRevision(
-      repository,
-      revision,
-      result.findings.findings,
-      options.signal,
-    ),
+    result.findings.findings.map((finding) => ({
+      ...finding,
+      sourceRevision: revision,
+      locations: finding.locations.map((location) => ({
+        ...location,
+        path: prefix ? `${prefix}/${location.path}` : location.path,
+      })),
+    })),
     options,
   );
   if (report.revision !== revision)

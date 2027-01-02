@@ -3,11 +3,6 @@ description: Exercise the Action adapter against the packed CLI without model ca
 runs:
   using: composite
   steps:
-    - name: Set up Action Node.js runtime
-      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-      with:
-        node-version: "24"
-        package-manager-cache: false
     - name: Set up the Ubuntu sandbox
       shell: bash
       run: bash github-action/scripts/setup-ubuntu-sandbox.sh
@@ -22,3 +17,4 @@ runs:
         npm install --prefix "$consumer" --ignore-scripts --include=optional --no-audit --no-fund ./dist/*.tgz
         version="$(node -p 'require("./sdk/typescript/package.json").version')"
         npm --prefix github-action run test:cli -- "$consumer/node_modules/@openai/codex-security" "$version"
+        node github-action/scripts/scanner-canary.mjs "$consumer/node_modules"

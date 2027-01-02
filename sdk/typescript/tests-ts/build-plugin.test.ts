@@ -14,21 +14,24 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { basename, delimiter, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, test } from "bun:test";
 import { build } from "esbuild";
 import { buildBundledPlugin } from "../scripts/build-plugin.mjs";
 import { defaultSeverityRubric } from "../src/default-severity-rubric.js";
-import { assertGeneratedPluginUntracked } from "../scripts/check-plugin-source.mjs";
+import { gitFixtureEnv } from "./git-fixture.js";
 
 import { PLUGIN_ROOT } from "./plugin-root.js";
+import { readJson } from "./support/json.js";
+import { nodeCommand } from "./support/shell.js";
 import { createTemporaryDirectories } from "./support/temporary-directories.js";
 
-const sdk = fileURLToPath(new URL("../", import.meta.url));
-const plugin = fileURLToPath(
-  new URL("../../../plugins/codex-security/", import.meta.url),
+const sdk = resolve(import.meta.dirname, "..");
+const plugin = resolve(sdk, "../../plugins/codex-security");
+const { shippedExact } = await readJson<{ shippedExact: string[] }>(
+  join(plugin, "plugin-files.json"),
 );
 const manifest = ".codex-plugin/plugin.json";
 const temporaryDirectories = createTemporaryDirectories(false);
@@ -56,8 +59,8 @@ async function writeFixture(
   path: string,
   contents: string,
 ): Promise<void> {
-  const destination = join(root, ...path.split("/"));
-  await mkdir(join(destination, ".."), { recursive: true });
+  const destination = join(root, path);
+  await mkdir(dirname(destination), { recursive: true });
   await writeFile(destination, contents);
 }
 
@@ -88,13 +91,6 @@ function writeContract(source: string, shippedExact: string[]) {
   );
 }
 
-async function shippedFiles(): Promise<string[]> {
-  const contract = JSON.parse(
-    await readFile(join(plugin, "plugin-files.json"), "utf8"),
-  );
-  return contract.shippedExact;
-}
-
 async function files(root: string, prefix = ""): Promise<string[]> {
   const entries = await readdir(join(root, prefix), { withFileTypes: true });
   const paths = await Promise.all(
@@ -109,7 +105,7 @@ async function files(root: string, prefix = ""): Promise<string[]> {
 async function snapshot(root: string) {
   return Promise.all(
     (await files(root)).map(async (path) => {
-      const file = join(root, ...path.split("/"));
+      const file = join(root, path);
       return {
         contents: await readFile(file),
         mode: (await stat(file)).mode & 0o777,
@@ -122,48 +118,38 @@ async function snapshot(root: string) {
 afterEach(temporaryDirectories.cleanup);
 
 describe("bundled plugin build", () => {
-  test("ships Cloud, Python, schema and compatibility files with their source bytes", async () => {
-    const paths = (await shippedFiles()).filter(
-      (path) =>
-        (path.startsWith("scripts/") && path.endsWith(".py")) ||
-        path.startsWith("schemas/") ||
-        path.startsWith("examples/legacy-completed-scan/"),
+  test("ships the declared source bytes and the same severity rubric as the SDK", async () => {
+    const rubric = "references/default-severity-rubric.md";
+    expect(shippedExact).toEqual(
+      expect.arrayContaining([
+        rubric,
+        ".app.json",
+        "skills/cloud-findings/SKILL.md",
+        "skills/cloud-findings/agents/openai.yaml",
+      ]),
     );
-    for (const path of [
-      ".app.json",
-      "skills/cloud-findings/SKILL.md",
-      "skills/cloud-findings/agents/openai.yaml",
-      ...paths,
-    ]) {
-      expect(await readFile(join(PLUGIN_ROOT, path)), path).toEqual(
-        await readFile(join(plugin, path)),
-      );
+    for (const path of [manifest, ...shippedExact]) {
+      if (path.startsWith("mcp/") || path.startsWith("sdk/")) continue;
+      const source = await readFile(join(plugin, path));
+      expect(await readFile(join(PLUGIN_ROOT, path)), path).toEqual(source);
+      if (path === rubric)
+        expect(Buffer.from(defaultSeverityRubric)).toEqual(source);
     }
-  });
-
-  test("ships the same default severity rubric in the plugin and SDK", async () => {
-    const path = "references/default-severity-rubric.md";
-    const source = await readFile(join(plugin, path));
-    expect(await readFile(join(PLUGIN_ROOT, path))).toEqual(source);
-    expect(Buffer.from(defaultSeverityRubric)).toEqual(source);
   });
 
   test("builds the MCP runtime from source without an npm launcher", async () => {
     const root = join(await temporaryDirectory(), "plugin with spaces");
-    const ordinaryRepository = join(root, "repository");
+    const sourceRepository = join(root, "repository");
+    const ordinarySource = join(sourceRepository, "plugins", "codex-security");
     const manifestLength = join(
-      ordinaryRepository,
-      "plugins",
-      "codex-security",
+      ordinarySource,
       "mcp-app",
       "package.json",
     ).length;
-    // Keep SDK imports relative to plugins/codex-security valid on long Windows paths.
-    const sourceRepository =
+    const source =
       process.platform === "win32"
-        ? ordinaryRepository + "p".repeat(Math.max(0, 263 - manifestLength))
-        : ordinaryRepository;
-    const source = join(sourceRepository, "plugins", "codex-security");
+        ? ordinarySource + "p".repeat(Math.max(0, 263 - manifestLength))
+        : ordinarySource;
     // The source build shares the host validation adapters with the SDK;
     // the installed plugin still contains only self-contained runtime bundles.
     const sharedSdk = join(sourceRepository, "sdk", "typescript");
@@ -175,11 +161,11 @@ describe("bundled plugin build", () => {
     );
 
     await copyPaths(plugin, source, [
+      "references/deep-scan",
       "mcp-app",
       "schemas",
       "shared",
       "plugin-files.json",
-      "scripts/reserved_artifact_paths.json",
       "scripts/codex_profile.mjs",
       "scripts/codex_profile.d.mts",
       "scripts/codex_session.mjs",
@@ -256,7 +242,7 @@ describe("bundled plugin build", () => {
       ).toBe("build");
     }
     expect(await files(destination)).toEqual(
-      (await shippedFiles())
+      shippedExact
         .filter((path) => path.startsWith("mcp/"))
         .map((path) => path.slice(4))
         .sort(),
@@ -292,9 +278,7 @@ describe("bundled plugin build", () => {
       join(plugin, "scripts", "launch_codex_security_mcp"),
       join(root, "scripts", "launch_codex_security_mcp"),
     );
-    const node = (
-      await execFileAsync("node", ["--print", "process.execPath"])
-    ).stdout.trim();
+    const { command: node } = nodeCommand();
     const linkedHelper = join(alias, "mcp", "helpers.mjs");
     const list = await execFileAsync(
       process.platform === "win32" ? node : "/bin/sh",
@@ -379,7 +363,6 @@ describe("bundled plugin build", () => {
       const root = await temporaryDirectory();
       const source = join(root, "source");
       const destination = join(root, "_bundled_plugin");
-      const manifest = ".codex-plugin/plugin.json";
       await writeFixture(source, manifest, "new");
       await writeFixture(destination, manifest, "previous");
       await writeFixture(
@@ -387,8 +370,9 @@ describe("bundled plugin build", () => {
         "contract.json",
         JSON.stringify({ externalOwnedExact: [manifest], shippedExact: [] }),
       );
-      const fixture = fileURLToPath(
-        new URL("./fixtures/locked-bundle-build.mjs", import.meta.url),
+      const fixture = join(
+        import.meta.dirname,
+        "fixtures/locked-bundle-build.mjs",
       );
       const { stdout } = await execFileAsync("node", [fixture, root, lock]);
       const outcome = JSON.parse(stdout);
@@ -548,7 +532,7 @@ await mkdir(output, { recursive: true });
 await writeFile(join(output, "server.mjs"), "generated mcp runtime\\n");
 `,
     );
-    await writeFixture(source, "tests/plugin.test.py", "assert True\n");
+    await writeFixture(source, "tests/plugin.test.mjs", "export {}\n");
     await writeFixture(source, "sdk/typescript/owned-by-sdk.txt", "sdk\n");
     await writeFixture(destination, "stale.txt", "stale\n");
     await writeContract(source, [
@@ -590,11 +574,13 @@ await writeFile(join(output, "server.mjs"), "generated mcp runtime\\n");
     const contractPath = join(source, "plugin-files.json");
 
     await writeFixture(source, manifest, "{}\n");
-    await writeContract(source, ["scripts/missing.py"]);
+    await writeContract(source, ["scripts/missing.mjs"]);
 
     await expect(
       buildBundledPlugin({ contractPath, destination, source }),
-    ).rejects.toThrow("Canonical plugin source is missing scripts/missing.py.");
+    ).rejects.toThrow(
+      "Canonical plugin source is missing scripts/missing.mjs.",
+    );
   });
 });
 
@@ -602,11 +588,18 @@ test("rejects a generated payload once it is added to the Git index", async () =
   const root = await temporaryDirectory();
   const packageRoot = join(root, "sdk", "typescript");
   const path = "_bundled_plugin/mcp/server.mjs";
-  await execFileAsync("git", ["init", "--quiet", root]);
+  const env = gitFixtureEnv();
+  await execFileAsync("git", ["init", "--quiet", root], { env });
   await writeFixture(packageRoot, path, "generated runtime\n");
-  await assertGeneratedPluginUntracked({ packageRoot });
-  await execFileAsync("git", ["-C", packageRoot, "add", path]);
-  await expect(assertGeneratedPluginUntracked({ packageRoot })).rejects.toThrow(
-    path,
+  const scripts = join(packageRoot, "scripts");
+  await mkdir(scripts);
+  for (const file of ["check-plugin-source.mjs", "is-main.mjs"])
+    await copyFile(join(sdk, "scripts", file), join(scripts, file));
+  const check = () =>
+    execFileAsync("node", [join(scripts, "check-plugin-source.mjs")], { env });
+  await check();
+  await execFileAsync("git", ["-C", packageRoot, "add", path], { env });
+  await expect(check()).rejects.toThrow(
+    `Generated plugin payload must not be tracked: ${path}`,
   );
 });

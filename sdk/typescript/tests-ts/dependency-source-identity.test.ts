@@ -1,28 +1,33 @@
 import { expect, test } from "bun:test";
 import { hash } from "node:crypto";
-import { basename } from "node:path";
+import { copyFile, unlink } from "node:fs/promises";
+import { basename, join } from "node:path";
 import {
   readDependencySourceCitation,
   readDependencyTarget,
-} from "../src/exploitability/source-identity.js";
+} from "../src/validation/source-identity.js";
 import { git } from "./git-fixture.js";
 import { writeSource } from "./support/shell.js";
 import { scopedTemporaryDirectory } from "./support/temporary-directories.js";
 
-test("a citation hashes the whole committed blob and decodes only the requested lines", async () => {
+test("a nested checkout citation hashes the whole selected blob but decodes only the requested lines", async () => {
   await using directory = await scopedTemporaryDirectory("source-identity-");
-  const repo = directory.path;
+  const root = directory.path;
+  const repo = join(root, "nested");
   const path = "source.txt";
   const first = "\uFEFFfirst\r\nsecond\n";
   const bytes = Buffer.concat([
     Buffer.from(first),
     Buffer.from("café\nlast", "latin1"),
   ]);
-  git(repo, "init", "-q");
+  git(root, "init", "-q");
+  writeSource(root, path, "root caller");
+  writeSource(root, "outside.js", "unrelated code");
   writeSource(repo, path, bytes);
-  git(repo, "-c", "core.autocrlf=false", "add", path);
-  const blob = git(repo, "rev-parse", ":" + path);
-  git(repo, "update-index", "--add", "--cacheinfo", `120000,${blob},link`);
+  git(root, "-c", "core.autocrlf=false", "add", ".");
+  const blob = git(root, "rev-parse", ":nested/" + path);
+  const link = `120000,${blob},nested/link`;
+  git(root, "update-index", "--add", "--cacheinfo", link);
   git(repo, "commit", "-qm", "fixture");
   const commit = git(repo, "rev-parse", "HEAD");
   writeSource(repo, path, "dirty worktree\n");
@@ -48,6 +53,7 @@ test("a citation hashes the whole committed blob and decodes only the requested 
   const tag = git(repo, "rev-parse", "release");
   for (const [rev, file, reason] of [
     [commit, "../source.txt", /scan-relative/],
+    [commit, "outside.js", /regular Git file/],
     [commit, "link", /regular Git file/],
     [tag, path, /commit object/],
     ["HEAD", path, /full Git commit ID/],
@@ -55,6 +61,14 @@ test("a citation hashes the whole committed blob and decodes only the requested 
     await expect(
       readDependencySourceCitation(repo, rev, { ...range, path: file }),
     ).rejects.toThrow(reason);
+
+  // Simulate a damaged loose object in the throwaway checkout.
+  const objectPath = (id: string) =>
+    join(root, ".git", "objects", id.slice(0, 2), id.slice(2));
+  const dirty = git(repo, "hash-object", "-w", path);
+  await unlink(objectPath(blob));
+  await copyFile(objectPath(dirty), objectPath(blob));
+  await expect(cite(1, 1)).rejects.toThrow(/object ID/);
 });
 
 test("target labels use the remote repository path without credentials or local directories", async () => {

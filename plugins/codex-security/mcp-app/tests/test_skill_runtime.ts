@@ -1,28 +1,23 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { rm, symlink } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { assertNoError } from "./assertions.ts";
-import { fixturePython } from "./support/python.ts";
+import { installedPlugin, serverPath } from "./support/commands.ts";
 import { startRpcServer } from "./support/rpc-server.ts";
 import { temporaryDirectory } from "./support/temporary-directories.ts";
-
-const plugin = resolve(
-  process.env.CODEX_SECURITY_TEST_PLUGIN_ROOT ??
-    join(import.meta.dirname, "../../../../sdk/typescript/_bundled_plugin"),
-);
 
 test("packaged MCP and standalone reader select runtime instructions", async (t) => {
   const root = await temporaryDirectory("skill-runtime-");
   t.after(() => rm(root, { recursive: true, force: true }));
   const linked = join(root, "linked plugin");
-  await symlink(plugin, linked, "junction");
+  await symlink(installedPlugin, linked, "junction");
   const reader = join(linked, "scripts", "skill_runtime.mjs");
   const server = startRpcServer({
     command: process.execPath,
-    args: [join(plugin, "mcp", "server.mjs"), "--stdio"],
-    env: { ...process.env, CODEX_SECURITY_PLUGIN_ROOT: plugin },
+    args: [serverPath, "--stdio"],
+    env: { ...process.env, CODEX_SECURITY_PLUGIN_ROOT: installedPlugin },
   });
   t.after(() => server.stop());
   assertNoError(await server.initialize("codex-mcp-client"));
@@ -93,9 +88,6 @@ test("packaged MCP and standalone reader select runtime instructions", async (t)
       encoding: "utf8",
       env: {
         ...process.env,
-        CODEX_SECURITY_PYTHON_COMMAND: fixturePython,
-        PYTHON: join(root, "missing-python"),
-        PYTHONDONTWRITEBYTECODE: "1",
       },
     },
   );

@@ -1,12 +1,29 @@
 import { formatScanCost, formatUsd, type ScanCost } from "./cost-model.js";
 
-import { CodexSecurityError } from "./shared/checkout/errors.js";
-export {
-  CodexSecurityError,
-  InvalidTargetError,
-  abortReason,
-  errorMessage,
-} from "./shared/checkout/errors.js";
+/** Returns the original error message without altering its contents. */
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function abortReason(signal: AbortSignal): unknown {
+  return (
+    signal.reason ??
+    new DOMException("The operation was aborted.", "AbortError")
+  );
+}
+
+/** @internal */
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
+/** Base error for Codex Security SDK failures. */
+export class CodexSecurityError extends Error {
+  public constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = new.target.name;
+  }
+}
 
 export type DeduplicationReviewStage = "screening" | "pair-review";
 export type DeduplicationReviewFailureCategory =
@@ -36,8 +53,10 @@ export class ConfigurationError extends CodexSecurityError {}
 export class AuthenticationRequiredError extends CodexSecurityError {}
 export class PluginBootstrapError extends CodexSecurityError {}
 export class LocalPluginBootstrapError extends PluginBootstrapError {}
-export class PluginPythonUnavailableError extends PluginBootstrapError {}
+/** @deprecated Only thrown by resolvePluginPython. */
+export class PluginPythonUnavailableError extends LocalPluginBootstrapError {}
 export class SandboxUnavailableError extends CodexSecurityError {}
+export class InvalidTargetError extends CodexSecurityError {}
 export class OutputDirectoryError extends CodexSecurityError {}
 export class OutputDirectoryNotEmptyError extends OutputDirectoryError {
   public constructor(
@@ -88,17 +107,21 @@ export class ScanInterruptedError extends CodexSecurityError {
 export class ScanCostLimitExceededError extends ScanInterruptedError {
   public readonly maxCostUsd: number;
   public readonly cost: Readonly<ScanCost>;
+  /** @internal Whether the final usage confirms this estimate. */
+  public readonly costComplete: boolean;
 
   public constructor(
     maxCostUsd: number,
     cost: Readonly<ScanCost>,
     scanDir: string,
+    complete = true,
   ) {
     super(
-      `Scan stopped: short-context budget baseline ${formatUsd(cost.estimatedUsd)} exceeded the ${formatUsd(maxCostUsd)} limit; estimated cost ${formatScanCost(cost)}; scan output directory: ${scanDir}.`,
+      `Scan stopped: short-context budget baseline ${formatUsd(cost.estimatedUsd)} exceeded the ${formatUsd(maxCostUsd)} limit; estimated cost ${formatScanCost(cost)}${complete ? "" : " (partial, total unknown)"}; scan output directory: ${scanDir}.`,
       scanDir,
     );
     this.maxCostUsd = maxCostUsd;
     this.cost = cost;
+    this.costComplete = complete;
   }
 }

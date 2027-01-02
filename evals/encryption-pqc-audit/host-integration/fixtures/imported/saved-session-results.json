@@ -1,0 +1,37 @@
+{
+  "synthetic": true,
+  "endpoint": "records.example.invalid:443",
+  "observed_at": "2026-12-10T16:00:00Z",
+  "attempts": [
+    {
+      "version": "TLSv1.0",
+      "status": "unable-to-test-locally",
+      "reason": "client lacks protocol support"
+    },
+    {
+      "version": "TLSv1.2",
+      "status": "accepted",
+      "authenticated": true
+    }
+  ],
+  "client_hello": {
+    "offered_groups": [
+      "X25519MLKEM768",
+      "X25519"
+    ]
+  },
+  "server_hello": null,
+  "handshake_complete": null,
+  "source_claims": [
+    {
+      "id": "scanner-7",
+      "title": "TLS 1.0 is enabled",
+      "severity": "critical"
+    },
+    {
+      "id": "scanner-8",
+      "title": "PQC is enabled",
+      "severity": "informational"
+    }
+  ]
+}

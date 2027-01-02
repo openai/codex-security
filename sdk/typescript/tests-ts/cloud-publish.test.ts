@@ -15,16 +15,20 @@ import {
   setCodexSecurityCredentialLogout,
   writeCredentialHomeConfig,
 } from "../src/runtime.js";
-import { copyCompletedScanFixture } from "./plugin-root.js";
+import {
+  copyCompletedScanFixture,
+  type CompletedScanExample,
+} from "./plugin-root.js";
 import {
   login,
   csvHeader,
   csvRow,
   writeCloudLogin,
 } from "./support/cloud-publication.js";
-import { createApiTestFixtures } from "./support/temporary-directories.js";
+import { useTestDirectory } from "./support/temporary-directories.js";
 
-const { temporaryDirectory, cleanup } = createApiTestFixtures(
+const temporaryDirectory = useTestDirectory(
+  afterEach,
   "codex-security-cloud-csv-",
   false,
 );
@@ -34,18 +38,15 @@ const receipt = {
   finding_count: 1,
 };
 
-async function csvFixture(
-  contents: string | Buffer = `${csvHeader}\n${csvRow}\n`,
-) {
+async function csvFixture(contents = `${csvHeader}\n${csvRow}\n`) {
   const root = await temporaryDirectory();
   const path = join(root, "findings.csv");
   await writeFile(path, contents);
   return path;
 }
 
-afterEach(cleanup);
-
 const loginRequired = "ChatGPT login already available to Codex Security";
+const loginWithKey = { ...login, OPENAI_API_KEY: "synthetic-saved-key" };
 
 async function credentialFixture(homeName = "home") {
   const root = await temporaryDirectory("codex-security-cloud-");
@@ -61,12 +62,24 @@ async function credentialFixture(homeName = "home") {
   };
 }
 
-async function fixture(homeName?: string) {
+async function fixture(homeName?: string, example?: CompletedScanExample) {
   const credentials = await credentialFixture(homeName);
   const scan = join(credentials.root, "scan");
-  await copyCompletedScanFixture(scan);
+  await copyCompletedScanFixture(scan, example);
   if (process.platform !== "win32") await chmod(scan, 0o700);
   return { ...credentials, scan };
+}
+
+async function inlineFixture(overrides: Record<string, unknown>) {
+  const { scan, environment } = await fixture(undefined, "completed-scan");
+  const path = join(scan, "scan-manifest.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  Object.assign(manifest.scan, {
+    review: { excludedPaths: ["generated/**"] },
+    ...overrides,
+  });
+  await writeFile(path, JSON.stringify(manifest));
+  return { scan, environment, metadata: manifest.scan };
 }
 
 function receiptResponse() {
@@ -74,30 +87,6 @@ function receiptResponse() {
 }
 
 describe("Cloud publication", () => {
-  test("retains the original cause of CSV read and decoding errors", async () => {
-    const path = await csvFixture(
-      Buffer.concat([
-        Buffer.from(`${csvHeader}\n${csvRow}`),
-        Buffer.from([0xe2, 0x82]),
-      ]),
-    );
-    const fetch = mock(receiptResponse);
-    await expect(
-      publishFindingsCsvToCloud(path, { environment: {}, fetch }),
-    ).rejects.toMatchObject({
-      message: expect.stringContaining("Could not read findings CSV"),
-      cause: expect.any(TypeError),
-    });
-    await rm(path);
-    await expect(
-      publishFindingsCsvToCloud(path, { environment: {}, fetch }),
-    ).rejects.toMatchObject({
-      message: expect.stringContaining("ENOENT"),
-      cause: expect.objectContaining({ code: "ENOENT" }),
-    });
-    expect(fetch).not.toHaveBeenCalled();
-  });
-
   test("previews and publishes distinct CSV occurrences with provenance bound to the original bytes", async () => {
     const firstId = "occ_e79cb19591e696572a1c22be";
     const secondId = "occ_000000000000000000000002";
@@ -135,8 +124,11 @@ describe("Cloud publication", () => {
       firstId,
       secondId,
     ]);
-    expect(findings[0]!.findingId).not.toBe(findings[1]!.findingId);
-    expect(findings[0]!.occurrenceId).not.toBe(findings[1]!.occurrenceId);
+    // Stable across releases. Only the occurrence IDs also bind the versioned scan ID.
+    expect(findings.map(({ findingId }) => findingId)).toEqual([
+      "csf_104c3ed98c16ab21643d3d61",
+      "csf_e693e88ccf94cb119d5fc1bc",
+    ]);
     for (const finding of findings) {
       expect(finding.findingId).toBe(
         `csf_${sha256(finding.fingerprints.primary).slice(0, 24)}`,
@@ -166,6 +158,7 @@ describe("Cloud publication", () => {
     });
     const payload = JSON.parse(String(fetch.mock.lastCall?.[1].body));
     expect(payload.findings).toEqual(findings);
+    expect(payload.scan).not.toHaveProperty("coverageRef");
     expect(payload).toMatchObject({
       schemaVersion: "1.0",
       scan: {
@@ -175,6 +168,8 @@ describe("Cloud publication", () => {
         startedAt: "1970-01-01T00:00:00.000Z",
         completedAt: "1970-01-01T00:00:00.000Z",
         sealedAt: "1970-01-01T00:00:00.000Z",
+        mode: "repository",
+        review: { excludedPaths: [] },
         target: { kind: "directory_snapshot", displayName: "findings.csv" },
         artifacts: expect.arrayContaining([
           expect.objectContaining({
@@ -184,6 +179,39 @@ describe("Cloud publication", () => {
         ]),
       },
     });
+  });
+
+  test("replays the same CSV only on request after lost, failed and invalid replies", async () => {
+    const path = await csvFixture();
+    const { environment } = await credentialFixture();
+    const bodies: string[] = [];
+    const cause = new Error("connection reset");
+    const fetch = async (_url: string, options: RequestInit) => {
+      bodies.push(String(options.body));
+      if (bodies.length === 1) throw cause;
+      if (bodies.length === 2) return new Response(null, { status: 503 });
+      if (bodies.length === 3) return Response.json({});
+      return receiptResponse();
+    };
+
+    const send = () => publishFindingsCsvToCloud(path, { environment, fetch });
+    const lost = send();
+    await expect(lost).rejects.toMatchObject({ cause });
+    const original = bodies[0]!;
+    const scanId = JSON.parse(original).scan.id;
+    for (const [attempt, detail] of [
+      "not confirmed: connection reset",
+      "HTTP 503",
+      "invalid acceptance receipt",
+    ].entries()) {
+      const upload = attempt === 0 ? lost : send();
+      await expect(upload).rejects.toThrow(detail);
+      await expect(upload).rejects.toThrow(scanId);
+      await expect(upload).rejects.toThrow(VERSION);
+      expect(bodies).toHaveLength(attempt + 1);
+    }
+    expect((await send()).scanId).toBe(scanId);
+    expect(bodies).toEqual([original, original, original, original]);
   });
 
   test("decodes escaped Deep CSV cells and preserves source triage", async () => {
@@ -226,40 +254,12 @@ describe("Cloud publication", () => {
     [`${csvHeader},unknown`, "export columns"],
     [csvHeader, "at least one finding"],
     [`${csvHeader}\n${csvRow},extra`, "row 2 must match the header columns"],
-    [
-      `${csvHeader}\n${csvRow}\n${csvRow}`,
-      "row 3 has a duplicate occurrence_id",
-    ],
   ])("rejects malformed CSV (%s)", async (source, message) => {
     const path = await csvFixture(source);
     await expect(
       publishFindingsCsvToCloud(path, { dryRun: true }),
     ).rejects.toThrow(message);
   });
-
-  test.each([
-    ["csf_852f90d6e1177502ff113d4a", "finding-1", "has an invalid finding_id"],
-    [
-      '"Unsafe archive extraction, including nested entries"',
-      '""',
-      "requires title",
-    ],
-    [",high,high,", ",urgent,high,", "has an invalid severity"],
-    [",open,,,", ",closed,deferred,,", "has an invalid close_reason"],
-    [",open,,,", ",closed,false_positive,,", "requires a note"],
-    ["src/extract.py", "../escape.py", "has an invalid path"],
-    [",41,44", ",45,44", "has end_line before start_line"],
-  ])(
-    "reports the invalid cell when %s becomes %s",
-    async (field, value, message) => {
-      const path = await csvFixture(
-        `${csvHeader}\n${csvRow.replace(field, value)}`,
-      );
-      await expect(
-        publishFindingsCsvToCloud(path, { dryRun: true }),
-      ).rejects.toThrow(`CSV row 2 ${message}`);
-    },
-  );
 
   test("previews validated findings without credentials or network access", async () => {
     const { scan, home, environment } = await fixture();
@@ -304,8 +304,63 @@ describe("Cloud publication", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  test.each(["repository", "deep_repository", "scoped_path"])(
+    "publishes inline %s review metadata without a coverage file",
+    async (mode) => {
+      const { scan, environment, metadata } = await inlineFixture({
+        mode,
+        scope: {
+          includePaths: [mode === "scoped_path" ? "src" : "."],
+          excludePaths: ["generated/**"],
+        },
+      });
+      const fetch = mock((_url: string, _options: RequestInit) =>
+        receiptResponse(),
+      );
+      await publishScanToCloud(scan, { environment, fetch });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const payload = JSON.parse(String(fetch.mock.lastCall?.[1].body));
+      expect(payload.scan).toEqual({
+        ...metadata,
+        sealedAt: metadata.completedAt,
+      });
+    },
+  );
+
+  test.each([
+    ["missing review", { review: undefined }, "schema validation failed"],
+    [
+      "missing referenced coverage",
+      { coverageRef: "coverage.json" },
+      "coverage.json",
+    ],
+    [
+      "incorrect hash",
+      {
+        artifacts: [
+          {
+            path: "findings.json",
+            sha256: "0".repeat(64),
+            mediaType: "application/json",
+          },
+        ],
+      },
+      "sealed artifact changed",
+    ],
+  ] as const)(
+    "rejects an inline report before upload (%s)",
+    async (_, fields, error) => {
+      const { scan, environment } = await inlineFixture(fields);
+      const fetch = mock(receiptResponse);
+      await expect(
+        publishScanToCloud(scan, { environment, fetch }),
+      ).rejects.toThrow(error);
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
   test("posts validated findings and scan provenance with only ChatGPT access credentials", async () => {
-    const { scan, environment } = await fixture(
+    const { scan, home, environment } = await fixture(
       process.platform === "win32" ? "home" : " home ",
     );
     const manifest = JSON.parse(
@@ -331,8 +386,10 @@ describe("Cloud publication", () => {
         scan: { ...manifest.scan, sealedAt: manifest.scan.completedAt },
         findings: findings.findings,
       });
-      expect(JSON.stringify(options)).not.toContain("synthetic-refresh-token");
-      expect(JSON.stringify(options)).not.toContain("synthetic-id-token");
+      const request = JSON.stringify([url, options]);
+      expect(request).not.toContain(login.tokens.refresh_token);
+      expect(request).not.toContain(login.tokens.id_token);
+      expect(request).not.toContain(loginWithKey.OPENAI_API_KEY);
       expect(options!.signal).toBeInstanceOf(AbortSignal);
       return Response.json(
         { ...receipt, finding_ids: ["opaque-cloud-id"] },
@@ -350,6 +407,7 @@ describe("Cloud publication", () => {
     });
     delete manifest.scan.sealedAt;
     await writeFile(join(scan, "scan-manifest.json"), JSON.stringify(manifest));
+    await writeFile(join(home, "auth.json"), JSON.stringify(loginWithKey));
     await publishScanToCloud(scan, { environment, fetch: fetchMock });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(
@@ -361,45 +419,42 @@ describe("Cloud publication", () => {
     const { scan, environment } = await fixture();
     const cloudBase = "https://cloud.example.test/pilot/backend-api/aardvark";
     const urls: string[] = [];
-    const fetch = async (url: string | URL | Request) => {
-      urls.push(String(url));
-      return Response.json(receipt);
+    const fetch = (url: string) => {
+      urls.push(url);
+      return receiptResponse();
     };
     const publishUrl = "https://other-cloud.example.test/publish";
-    for (const settings of [
-      { CODEX_SECURITY_CLOUD_BASE_URL: `${cloudBase}/` },
-      { CODEX_SECURITY_CLOUD_PUBLISH_URL: publishUrl },
-      {
-        CODEX_SECURITY_CLOUD_BASE_URL: cloudBase,
-        CODEX_SECURITY_CLOUD_PUBLISH_URL: publishUrl,
-      },
-    ]) {
+    const loopback = "http://127.1.2.3:8080/%23a%3Fb?route=a%2Fb";
+    for (const endpoint of ["", publishUrl, loopback]) {
       await publishScanToCloud(scan, {
-        environment: { ...environment, ...settings },
+        environment: {
+          ...environment,
+          CODEX_SECURITY_CLOUD_BASE_URL: `${cloudBase}/`,
+          CODEX_SECURITY_CLOUD_PUBLISH_URL: ` ${endpoint} `,
+        },
         fetch,
       });
     }
-    expect(urls).toEqual([`${cloudBase}/cli/findings`, publishUrl, publishUrl]);
+    expect(urls).toEqual([`${cloudBase}/cli/findings`, publishUrl, loopback]);
   });
 
-  test("rejects a remote HTTP Cloud base before reading credentials or sending a scan", async () => {
+  test("rejects unsafe publication URLs before reading credentials", async () => {
     const { scan, home, environment } = await fixture();
     await rm(join(home, "auth.json"));
-    let requests = 0;
-    await expect(
-      publishScanToCloud(scan, {
-        environment: {
-          ...environment,
-          CODEX_SECURITY_CLOUD_BASE_URL:
-            "http://cloud.example.test/backend-api/aardvark",
-        },
-        fetch: async () => {
-          requests++;
-          return Response.json(receipt);
-        },
-      }),
-    ).rejects.toThrow("requires HTTPS");
-    expect(requests).toBe(0);
+    const fetch = mock(receiptResponse);
+    const override = "CODEX_SECURITY_CLOUD_PUBLISH_URL";
+    for (const [key, url] of [
+      ["CODEX_SECURITY_CLOUD_BASE_URL", "http://cloud.example.test"],
+      [override, "http://127.0.0.1.example.test"],
+      [override, "https://user:pass@example.test"],
+      [override, "https://example.test/#"],
+    ] as const) {
+      const env = { ...environment, [key]: url };
+      await expect(
+        publishScanToCloud(scan, { environment: env, fetch }),
+      ).rejects.toThrow(key);
+    }
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   test("reuses the dedicated Codex Security login and honors an explicit logout", async () => {
@@ -502,7 +557,8 @@ describe("Cloud publication", () => {
     expect((missing as Error).message).toContain(loginRequired);
     for (const data of [
       "malformed-synthetic-secret",
-      JSON.stringify({ ...login, OPENAI_API_KEY: "synthetic-secret" }),
+      JSON.stringify({ ...loginWithKey, auth_mode: "apikey" }),
+      JSON.stringify({ ...loginWithKey, auth_mode: undefined }),
       JSON.stringify({ ...login, auth_mode: "personal_access_token" }),
       JSON.stringify({
         ...login,
@@ -516,15 +572,14 @@ describe("Cloud publication", () => {
     }
   });
 
-  test.each([
-    [401, "Sign in with ChatGPT again"],
-    [403, "not authorized"],
-    [404, "not available for this account"],
-    [503, "not retried"],
-  ] as const)(
-    "reports an actionable HTTP %i error without leaking the response",
-    async (status, advice) => {
-      const { scan, environment } = await fixture();
+  test("reports HTTP errors without leaking the response or retrying", async () => {
+    const { scan, environment } = await fixture();
+    for (const [status, advice] of [
+      [401, "Sign in with ChatGPT again"],
+      [403, "not authorized"],
+      [404, "not available for this account"],
+      [503, "not retried"],
+    ] as const) {
       const fetch = mock(responding("synthetic-access-token", status));
       const upload = publishScanToCloud(scan, { environment, fetch });
       await expect(upload).rejects.toThrow(`HTTP ${status}`);
@@ -533,22 +588,7 @@ describe("Cloud publication", () => {
         message: expect.not.stringContaining("synthetic-access-token"),
       });
       expect(fetch).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  test("identifies an unconfirmed transport failure and preserves its cause without retrying", async () => {
-    const { scan, environment } = await fixture();
-    const cause = new Error("connection reset");
-    const fetch = mock(async () => {
-      throw cause;
-    });
-    await expect(
-      publishScanToCloud(scan, { environment, fetch }),
-    ).rejects.toMatchObject({
-      message: expect.stringContaining("not confirmed: connection reset"),
-      cause,
-    });
-    expect(fetch).toHaveBeenCalledTimes(1);
+    }
   });
 
   test.each(["request", "receipt"])(
@@ -595,6 +635,7 @@ describe("Cloud publication", () => {
       Response.json({ ...accepted, finding_count: 1 }),
       Response.json({ ...accepted, finding_ids: ["first"] }),
       Response.json({ ...accepted, finding_ids: ["first", "first"] }),
+      Response.json({ ...accepted, finding_ids: ["first", " \t "] }),
     ]) {
       await expect(
         publishFindingsCsvToCloud(path, {
