@@ -404,12 +404,25 @@ async function extractDocx(
       endnotes: new Set<string>(),
     };
     const text = parseDocxXml(path, document, undefined, references);
+    if (!references.footnotes.size && !references.endnotes.size) return text;
     const extras: string[] = [];
     for (const part of ["word/footnotes.xml", "word/endnotes.xml"] as const) {
+      const accepted = {
+        footnotes: new Set<string>(),
+        endnotes: new Set<string>(),
+      };
       try {
         const notes = await readDocxPart(bytes, part, signal);
         signal?.throwIfAborted();
-        const content = parseDocxXml(path, notes, part, references).trim();
+        const content = parseDocxXml(
+          path,
+          notes,
+          part,
+          references,
+          accepted,
+        ).trim();
+        for (const id of accepted.footnotes) references.footnotes.add(id);
+        for (const id of accepted.endnotes) references.endnotes.add(id);
         if (content) extras.push(content);
       } catch (error) {
         signal?.throwIfAborted();
@@ -428,10 +441,17 @@ function parseDocxXml(
   path: string,
   document: Buffer,
   notesPart?: string,
-  references = {
+  references: {
+    footnotes: Set<string>;
+    endnotes: Set<string>;
+  } = {
     footnotes: new Set<string>(),
     endnotes: new Set<string>(),
   },
+  accepted: {
+    footnotes: Set<string>;
+    endnotes: Set<string>;
+  } = references,
 ): string {
   try {
     const xml = decodeText(path, document, xmlEncoding(document));
@@ -472,12 +492,14 @@ function parseDocxXml(
     const elements: {
       wordName?: string;
       hidden?: boolean;
+      deletedRow?: boolean;
       deletedBreak?: boolean;
       ignored?: boolean;
       layout: boolean;
     }[] = [];
     let documentElement = false;
     let instructionText = false;
+    let noteDepth = 0;
     // Content controls mark unfilled prompt text with w:showingPlcHdr.
     const placeholders: boolean[] = [];
     const local = (name: string) => name.slice(name.lastIndexOf(":") + 1);
@@ -498,6 +520,7 @@ function parseDocxXml(
     const isEnabled = (value: string) =>
       !["0", "false", "off"].includes(value.trim());
     const append = (value: string) => {
+      if (notesPart !== undefined && noteDepth === 0) return;
       const scope = scopes.at(-1)!;
       if ("story" in scope) scope.story.push(value);
       else if (scope.result) scope.result.push(value);
@@ -556,6 +579,20 @@ function parseDocxXml(
         hidden: parent?.hidden,
         layout: drawingLayout.get(uri)?.has(localName) ?? false,
       });
+      // w:trPr/w:del marks the enclosing row as deleted in the body.
+      const row = elements.at(-3);
+      if (
+        wordName === "del" &&
+        parent?.wordName === "trPr" &&
+        row?.wordName === "tr"
+      )
+        row.deletedRow = true;
+      if (
+        notesPart !== undefined &&
+        (wordName === "footnote" || wordName === "endnote") &&
+        !ignored
+      )
+        noteDepth++;
       // Hidden wrappers can contain field markers that delimit visible results.
       if (ignored || (parent?.hidden && wordName !== "fldChar")) return;
       if (localName === "sdt") placeholders.push(false);
@@ -589,10 +626,20 @@ function parseDocxXml(
       } else if (localName === "br" || localName === "cr") append("\n");
       else if (localName === "tab" || localName === "ptab") append("\t");
       else if (localName === "noBreakHyphen") append("-");
-      if (wordName === "footnoteReference")
-        references.footnotes.add(wordAttribute(attributes, "id", true));
-      if (wordName === "endnoteReference")
-        references.endnotes.add(wordAttribute(attributes, "id", true));
+      const captured = notesPart === undefined ? references : accepted;
+      if (wordName === "footnoteReference" || wordName === "endnoteReference") {
+        const scope = scopes.at(-1)!;
+        if (
+          ("story" in scope || scope.result !== undefined) &&
+          !elements.some(
+            (element) =>
+              element.hidden || element.ignored || element.deletedRow,
+          )
+        )
+          captured[
+            wordName === "footnoteReference" ? "footnotes" : "endnotes"
+          ].add(wordAttribute(attributes, "id", true));
+      }
     });
     parser.on("closetag", ({ name, attributes, isSelfClosing }) => {
       const element = elements.pop();
@@ -602,24 +649,36 @@ function parseDocxXml(
         bindings.pop();
         if (!bindings.length) declarations.delete(key);
       }
-      if (element?.ignored || element?.hidden) return;
+      const closingNote =
+        notesPart !== undefined &&
+        (element?.wordName === "footnote" || element?.wordName === "endnote") &&
+        !element.ignored;
+      if (element?.ignored || element?.hidden) {
+        if (closingNote) noteDepth--;
+        return;
+      }
       const localName = local(name);
       if (localName === "sdt") placeholders.pop();
       if (localName === "txbxContent") append(finishStory());
       if (localName === "instrText") instructionText = false;
       if (
         !isSelfClosing &&
-        (localName === "p" ||
-          (notesPart !== undefined &&
-            (localName === "footnote" || localName === "endnote"))) &&
+        (localName === "p" || closingNote) &&
         !element?.deletedBreak
       )
         append("\n");
+      if (closingNote) noteDepth--;
     });
     // Word stores drawing positions and relative sizes as character data.
     const appendCharacters = (value: string) => {
       const element = elements.at(-1);
-      if (!element || element.layout || element.ignored || element.hidden)
+      if (
+        !element ||
+        element.layout ||
+        element.ignored ||
+        element.hidden ||
+        (notesPart !== undefined && noteDepth === 0)
+      )
         return;
       // Pretty-printing between runs must not split words or add blank lines.
       if (

@@ -614,6 +614,44 @@ test("extracts visible DOCX notes and ignores unusable optional note parts", asy
     await writeFile(path, variant);
     expect(await documents(path)).toEqual(["Body text.\n\n"]);
   }
+
+  const extraBody =
+    `<w:document ${ns}><w:body><w:p><w:r><w:t>Body.</w:t>` +
+    `<w:footnoteReference w:id="1"/><w:footnoteReference w:id="9"/></w:r></w:p>` +
+    `<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>` +
+    `<w:r><w:instrText> NOTE </w:instrText></w:r>` +
+    `<w:r><w:footnoteReference w:id="7"/></w:r>` +
+    `<w:r><w:fldChar w:fldCharType="separate"/></w:r>` +
+    `<w:r><w:t>Result</w:t></w:r>` +
+    `<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>` +
+    `<w:tbl><w:tr><w:trPr><w:del/></w:trPr><w:tc><w:p><w:r>` +
+    `<w:footnoteReference w:id="8"/></w:r></w:p></w:tc></w:tr></w:tbl>` +
+    `</w:body></w:document>`;
+  const notes =
+    `<w:footnotes ${ns}><w:r><w:t>Loose.</w:t></w:r>` +
+    `<w:footnote w:id="1"><w:p><w:r><w:t>Foot.</w:t>` +
+    `<w:endnoteReference w:id="2"/></w:r></w:p></w:footnote>` +
+    `<w:footnote w:type="normal" w:id="9"><w:p><w:r><w:t>Second foot.</w:t></w:r></w:p></w:footnote>` +
+    `<w:footnote w:id="7"><w:p><w:r><w:t>Field note.</w:t></w:r></w:p></w:footnote>` +
+    `<w:footnote w:id="8"><w:p><w:r><w:t>Deleted row note.</w:t></w:r></w:p></w:footnote>` +
+    `</w:footnotes>`;
+  const ends = `<w:endnotes ${ns}><w:endnote w:id="2"><w:p><w:r><w:t>End via footnote.</w:t></w:r></w:p></w:endnote></w:endnotes>`;
+  const extraArchive = (footnotes: string) =>
+    zipSync(
+      {
+        "word/document.xml": strToU8(extraBody),
+        "word/footnotes.xml": strToU8(footnotes),
+        "word/endnotes.xml": strToU8(ends),
+      },
+      { level: 0 },
+    );
+  await writeFile(path, extraArchive(notes));
+  expect(await documents(path)).toEqual([
+    "Body.\nResult\n\nFoot.\n\nSecond foot.\n\nEnd via footnote.",
+  ]);
+  // A rejected footnote part must not pull in its referenced endnote.
+  await writeFile(path, extraArchive(notes + "<broken>"));
+  expect(await documents(path)).toEqual(["Body.\nResult\n\n"]);
 });
 
 test("rejects inconsistent DOCX sizes and truncated central directories", async () => {
