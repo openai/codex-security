@@ -74,7 +74,7 @@ try {
     ] : [node, ...args];
     const result = await runProcess(command, actual, {cwd:repository, env, timeoutMs:120_000});
     assert.equal(result.exitCode, 0, result.stderr + result.stdout);
-    const report = JSON.parse(result.stdout);
+    const {data: report} = JSON.parse(result.stdout);
     assert.equal(report.turn.mock, true);
     const analyzed = await analyzeResults({stdout:result.stdout, resultsDirectory:output, exitCode:0, publishable:true, scannedSha:sha});
     assert.equal(analyzed.sarifUploadReady, true, analyzed.errors.join('\n'));

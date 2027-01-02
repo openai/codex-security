@@ -99625,7 +99625,8 @@ function scanArguments(inputs, target, resultsDirectory) {
     "--output-dir",
     resultsDirectory,
     "--format",
-    "json"
+    "json",
+    "--full-output"
   ];
   args.push(
     "--codex",
@@ -100429,14 +100430,15 @@ async function analyzeResults(options) {
     result.errors.push(message);
     return result;
   }
-  let value;
+  let output;
   try {
-    value = asRecord(JSON.parse(options.stdout));
+    output = asRecord(JSON.parse(options.stdout));
   } catch {
     return fail();
   }
-  if (!value) return fail();
-  if (value.status === "failed") return fail(typeof value.message === "string" ? value.message : void 0);
+  const { ok, error: cliError, data: value } = output ?? {};
+  if (isRecord(cliError) && typeof cliError.message === "string") result.errors.push(cliError.message);
+  if (!isRecord(value)) return result.errors.length ? result : fail();
   const { manifest, findings, coverage, warnings = [] } = value;
   if (!isRecord(manifest) || !isRecord(manifest.scan) || !isRecord(manifest.scan.target) || typeof manifest.scan.status !== "string" || !isRecord(findings) || !Array.isArray(findings.findings) || !isRecord(value.review ?? coverage) || coverage != null && !isRecord(coverage) || !Array.isArray(warnings) || !warnings.every((item) => typeof item === "string")) return fail();
   if (value.scanDir !== options.resultsDirectory) return fail("CLI report directory does not match the private output directory.");
@@ -100467,10 +100469,10 @@ async function analyzeResults(options) {
     result.estimatedCostRange = { ...range2, min: range2.min, max: range2.max };
   result.reportIdentity = { id, status, target };
   result.paths = reportPaths(options.resultsDirectory, coverage != null);
-  if (!options.executionFailed && status === "completed" && !warnings.length && (options.exitCode === 0 || options.exitCode === 1)) {
+  if (ok === true && !options.executionFailed && status === "completed" && !warnings.length && (options.exitCode === 0 || options.exitCode === 1)) {
     result.scanStatus = "completed";
     result.policyStatus = options.exitCode === 1 ? "failed" : "passed";
-  } else result.errors.push("CLI did not complete successfully. See the CLI diagnostics.");
+  } else if (!result.errors.length) result.errors.push("CLI did not complete successfully. See the CLI diagnostics.");
   for (const warning2 of warnings) result.errors.push(warning2);
   const sarifPath = (0, import_node_path5.join)(options.resultsDirectory, "exports/results.sarif");
   if (value.sarifPath != null) {

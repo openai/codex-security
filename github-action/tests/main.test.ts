@@ -125,7 +125,9 @@ async function harness(t: TestContext, scenario: Scenario = 'schedule', serverUr
     if (value.coverage) await writeFile(join(runtime.resultsDirectory, 'coverage.json'), JSON.stringify(value.coverage));
     await writeFile(join(runtime.resultsDirectory, 'scan-manifest.json'), JSON.stringify(manifest));
     if (configuration.missingReport) await rm(join(runtime.resultsDirectory, configuration.missingReport));
-    return JSON.stringify(value);
+    if (configuration.scanProcess?.exitCode !== 2) return JSON.stringify({ok: true, data: value});
+    const {sarifPath: _, ...retained} = value;
+    return JSON.stringify({ok: false, error: {code: 'SCAN_FAILED', message: 'Synthetic cost limit reached.'}, data: retained});
   }
   return {
     repository, base, sha, git,
@@ -474,8 +476,12 @@ test('exit 2 fails the step even when finalized reports were retained', async (t
   assert.equal(result.outputs['exit-code'], '2');
   assert.match(result.logs, /::error::Scan could not complete/);
   assert.equal(result.outputs['policy-status'], 'not-evaluated'); assert.equal(result.outputs['sarif-upload-ready'], 'false');
+  assert.equal(result.outputs['report-status'], 'partial');
   assert.equal(result.outputs['high-count'], '1'); assert.ok(result.outputs['json-path']);
+  assert.match(result.logs, /^::warning .*title=HIGH/m);
+  assert.ok(result.args.includes('--full-output'));
   assert.match(result.summary, /absence of findings is inconclusive/);
+  assert.match(result.summary, /Synthetic cost limit reached/);
   assert.doesNotMatch(result.logs, /Provisional/);
 });
 
@@ -803,7 +809,7 @@ test('Bedrock CLI authentication failure leaves findings unavailable', async (t)
   delete process.env.OPENAI_API_KEY;
   const result = await app.run({scanProcess: {
     exitCode: 2,
-    stdout: JSON.stringify({status: 'failed', code: 'SCAN_FAILED', message: 'Synthetic API authentication failure.'}),
+    stdout: JSON.stringify({ok: false, error: {code: 'SCAN_FAILED', message: 'Synthetic API authentication failure.'}}),
   }});
   assert.equal(result.exitCode, 1); assert.equal(result.processes, 1); assert.equal(result.outputs['scan-status'], 'failed');
   assert.equal(result.outputs['policy-status'], 'not-evaluated'); assert.equal(result.outputs['sarif-upload-ready'], 'false');
