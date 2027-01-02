@@ -139,10 +139,14 @@ export const isPythonVersion = (version: string) => !!parse(version);
 
 function unrelatedSourceTag(name: string, candidate: Version) {
   if (name === "trunk" || name === "nightly-binary") return true;
-  const core = name.replace(/^py[23]-|(?:-git|\.fix\d+|\.svn\.r\d+)$/u, "");
-  if (core === name) return false;
-  const tag = parse(core);
-  return !!tag && compareParts(tag.release, candidate.release) !== 0;
+  // Keep numbers out of package names and labels except for known forms
+  // like py3-0.8.0 and v4.49.0-SigLIP-2. Keep -x wildcards ambiguous.
+  const core = name
+    .replace(/^(?:py[23]-|@?[a-z][a-z/_-]*[@-])/i, "")
+    .replace(/(?:-(?!x$)[a-z]+(?:-\d+)?|\.fix\d+|\.svn\.r\d+)$/i, "");
+  const tag = core !== name && parse(core);
+  if (!tag || tag.local || tag.release.length < 2) return false;
+  return compareParts(tag.release, candidate.release) !== 0;
 }
 
 export function pythonListMatches(
@@ -152,19 +156,18 @@ export function pythonListMatches(
 ) {
   const candidate = parse(version);
   if (!candidate) return;
-  let comparable = false;
-  let unknown = false;
+  // Tags alone leave this unset. One unknown version prevents exclusion.
+  let canExclude: boolean | undefined;
   for (const name of listed) {
     const bound = parse(name);
     if (bound) {
       if (matches(candidate, "==", bound)) return true;
-      comparable = true;
+      canExclude ??= true;
     } else if (!publicRange || !unrelatedSourceTag(name, candidate)) {
-      unknown = true;
+      canExclude = false;
     }
   }
-  // Source tags alone can never rule out a match.
-  if (comparable && !unknown) return false;
+  if (canExclude) return false;
 }
 
 export function pythonRangeMatches(
