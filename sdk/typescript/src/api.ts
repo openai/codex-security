@@ -343,6 +343,7 @@ export interface ScanOptions extends ScanSettings {
 export interface DependencyCalculationOptions extends Pick<
   ScanOptions,
   | "auth"
+  | "safetyIdentifier"
   | "target"
   | "outputDir"
   | "archiveExisting"
