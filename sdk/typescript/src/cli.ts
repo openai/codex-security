@@ -381,7 +381,7 @@ import {
   type ScanTokenUsage,
 } from "./cost-model.js";
 import {
-  readRegularInputFile,
+  readTextInputFile,
   readUtf8InputFile,
   resolveScanPrompts,
 } from "./prompt-files.js";
@@ -7408,7 +7408,7 @@ export async function main(
             directory,
           );
           const findings = await parseImportedFindings(
-            await readRegularInputFile(
+            await readTextInputFile(
               resolveCliPath(directory, args.findings),
               repository,
             ),
@@ -7803,12 +7803,10 @@ export async function main(
               ? options.component.map((path) => ({ name: path, paths: [path] }))
               : componentPlanSchema.parse(
                   JSON.parse(
-                    (
-                      await readRegularInputFile(
-                        resolveCliPath(directory, options.componentsFile),
-                        repository,
-                      )
-                    ).replace(/^\uFEFF/u, ""),
+                    await readTextInputFile(
+                      resolveCliPath(directory, options.componentsFile),
+                      repository,
+                    ),
                   ),
                 ).components;
           if (
@@ -11227,7 +11225,7 @@ async function readFindingFile(input: string, directory: string) {
   try {
     return {
       path,
-      contents: await readRegularInputFile(path, directory, metadata),
+      contents: await readTextInputFile(path, directory, metadata),
     };
   } catch {
     throw new CodexSecurityError(unreadable);

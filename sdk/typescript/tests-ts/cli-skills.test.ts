@@ -890,7 +890,7 @@ describe("CLI skill commands", () => {
   });
 
   test.each(["validate", "patch", "verify-fix"])(
-    "%s rejects missing JSON files and accepts escaped filenames",
+    "%s handles literal, missing and saved finding inputs",
     async (command) => {
       const directory = await skillState.temporaryDirectory();
       let prompt = "";
@@ -905,6 +905,11 @@ describe("CLI skill commands", () => {
         const { stderr } = await expectCliExit(2, [command, path], deps);
         expect(stderr).toMatch(/finding\.json/i);
       }
+      const file = join(directory, "finding.md");
+      const text = "# Überlauf in parse()\r\n";
+      const utf16 = Buffer.from("\uFEFF" + text, "utf16le");
+      await writeFile(file, utf16.subarray(0, -1));
+      await expectCliExit(2, [command, file], deps);
       expect(onCodex).not.toHaveBeenCalled();
       await expectCliExit(0, [command, "text:finding.json"], deps);
       expect(prompt).toContain("finding.json");
@@ -914,6 +919,18 @@ describe("CLI skill commands", () => {
       });
       await expectCliExit(0, [command, "finding.json"], deps);
       expect(prompt).toContain("Example issue");
+
+      // Only XML infers UTF-16 from a leading '<' without a byte-order mark.
+      const utf8 = "<\0AB";
+      for (const [bytes, expected] of [
+        [utf16, text],
+        [utf8, utf8],
+        [Buffer.from(utf16).swap16(), text],
+      ] as const) {
+        await writeFile(file, bytes);
+        await expectCliExit(0, [command, file], deps);
+        expect(prompt).toContain(JSON.stringify([expected]));
+      }
     },
   );
 

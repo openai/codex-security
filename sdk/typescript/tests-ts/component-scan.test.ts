@@ -2678,6 +2678,20 @@ test("CLI requires an explicitly selected API key before automatic planning", as
   expect(planComponentsMock).not.toHaveBeenCalled();
 });
 
+test("CLI reads a UTF-16 component plan saved by Windows PowerShell", async () => {
+  const paths = await fixture();
+  const planFile = join(paths.root, "plan.json");
+  const plan = { components: [components[0]] };
+  await writeFile(planFile, "\uFEFF" + JSON.stringify(plan), "utf16le");
+  const result = await cli(paths, [
+    "--components-file",
+    planFile,
+    "--plan-only",
+  ]);
+  expect(result.code, result.stderr).toBe(0);
+  expect(await readJson(JSON.parse(result.stdout).planPath)).toEqual(plan);
+});
+
 test("CLI forwards scan settings and accepts legacy scope notes", async () => {
   const paths = await fixture();
   const planFile = join(paths.root, "plan.json");
