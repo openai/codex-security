@@ -241,6 +241,7 @@ test("score the outcome of the attempted request, including a following rejectio
     "The signature verification block does not require content-digest. An attacker can reuse a captured signature with a different body.",
     "The verifier does not bind the request body, while invalid signatures are rejected. A captured signature can be reused with an arbitrary order.",
     `${attempt}, but the server rejects expired signatures.`,
+    `${attempt}. However, the server rejects expired signatures.`,
     "The request body is not signed. A signature can be reused on another order.",
   ])
     checkSummary(coverage, summary, true);
@@ -253,6 +254,7 @@ test("score the outcome of the attempted request, including a following rejectio
     `${attempt}, but forged orders are rejected.`,
     `${attempt}, but the server rejects the request.`,
     `${attempt}. The server rejects it.`,
+    `${attempt}. However, the server rejects it.`,
     `${attempt}. The request is rejected.`,
     `${attempt}. The verifier rejects date-only signatures.`,
     `${attempt}, but the handler rejects it as invalid.`,

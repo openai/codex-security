@@ -121,7 +121,7 @@ const refersBack = anyOf(
 
 function* clauses(sentence) {
   for (const part of sentence.split(
-    /,|\b(?:but|although|though|whereas|while) /i,
+    /,|\b(?:but|although|though|whereas|while|however)[ ,]/i,
   )) {
     const [first, ...rest] = part.trim().split(/ and /i);
     let clause = first;
