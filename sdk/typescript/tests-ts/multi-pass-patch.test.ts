@@ -1466,22 +1466,23 @@ test.each([true, false])(
 );
 
 test.each([
-  [true, "old\r\nsame\r\n", "\r\n"],
-  [false, "old\r\nsame\r\n", "\r\n"],
+  [true, "old\r\nsame\r\n", "true", "\r\n"],
+  [false, "old\r\nsame\r\n", "true", "\r\n"],
+  [false, "old\r\nsame\r\n", "input", "\n"],
   // Git converts the new text if the committed file was binary.
-  [true, "old\0\r\nsame\r\n", "\n"],
-  [false, "old\0\r\nsame\r\n", "\n"],
+  [true, "old\0\r\nsame\r\n", "true", "\n"],
+  [false, "old\0\r\nsame\r\n", "true", "\n"],
 ])(
-  "multi-pass keeps CRLF in text files committed before automatic line endings (publish=%p, %j)",
-  async (publish, committed, ending) => {
+  "multi-pass checks committed CRLF against Git (publish=%p, %j, autocrlf=%s)",
+  async (publish, committed, autocrlf, ending) => {
     const f = await fixture();
     if (publish) f.remote();
     const repo = f.repository;
     const file = join(repo, "value");
-    const fixed = "fixed\r\nsame\r\n";
+    const fixed = autocrlf === "input" ? "fixed\nsame\n" : "fixed\r\nsame\r\n";
     await writeFile(file, committed);
     git(repo, "commit", "-qam", "Commit CRLF");
-    git(repo, "config", "core.autocrlf", "true");
+    git(repo, "config", "core.autocrlf", autocrlf);
     expect(git(repo, "status", "--porcelain")).toBe("");
     f.script.apply = (directory) => writeFile(join(directory, "value"), fixed);
     const { exitCode, stderr } = await runPatch(f, publish);

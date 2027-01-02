@@ -148,16 +148,20 @@ async function matchesPatchPaths(
   paths: string[],
   expected: string,
 ) {
-  await worktree(
-    [
-      "--literal-pathspecs",
-      "add",
-      "--force",
-      "--pathspec-from-file=-",
-      "--pathspec-file-nul",
-    ],
-    paths.join("\0") + "\0",
-  );
+  const update = (...args: string[]) =>
+    worktree(
+      [
+        "--literal-pathspecs",
+        ...args,
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+      ],
+      paths.join("\0") + "\0",
+    );
+  // Automatic CRLF conversion depends on the indexed blob. Compare each
+  // side against its own index, retaining absent paths as intent-to-add.
+  await update("reset", "--no-refresh", "-N", expected);
+  await update("add", "--force");
   return (await worktree(["write-tree"])) === expected;
 }
 
