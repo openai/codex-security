@@ -345,17 +345,16 @@ blame/history for the affected source. Omit the hint when ownership is unclear.
 The scan collects hints within its session and budget. Findings take priority
 over optional hints.
 
+Use the original author email or its alias in the scan revision's committed
+`.mailmap`. The report shows the original author. The SDK ignores uncommitted
+and separately configured mailmaps.
+
 After sealing the scan, the SDK builds `owner-suggestions.json` without inference.
 CODEOWNERS declarations take precedence. Other hints must match an observed Git
-identity and supporting commit in the finding's evidence. For that commit, the
-SDK accepts the original author email or the one mapped by the scan revision's
-committed `.mailmap`. The report keeps the original author identity. Uncommitted
-and separately configured mailmaps do not supply evidence.
-
-The SDK abstains when a hint is missing and reports per-finding owner errors for
-invalid hints. Neither invalid hints nor report failures invalidate sealed
-findings. A completed receipt includes the artifact when available, or
-`ownerSuggestionsError` if finalization fails.
+identity and supporting commit in the finding's evidence. Missing hints abstain;
+invalid hints produce per-finding owner errors. Neither invalid hints nor report
+failures invalidate sealed findings. A completed receipt includes the artifact
+when available, or `ownerSuggestionsError` if finalization fails.
 
 Read the owner report at the path in the receipt. Validate its JSON and
 revision before use. Finalization uses `suggestOwnersFromScan` and can run
