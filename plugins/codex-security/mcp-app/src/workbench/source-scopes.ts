@@ -27,6 +27,7 @@ export interface SourceScopes {
   scopes: SourceScope[];
   targetTree?: string;
   diffPaths?: string[];
+  resumeDigest?: string;
 }
 
 function parts(path: string) {

@@ -111,6 +111,7 @@ async function attemptLaunch<T extends SyncValue>(
   const { binding, identity } = selected;
   const previousSnapshot = await selected.previousDigest(terminal, ...match);
   const instructions = instructionDigest();
+  await selected.captureResumeDigest();
   await recheckScanTarget(db, selected, async () =>
     launchTarget(db, await inspect(), before),
   );

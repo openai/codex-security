@@ -264,11 +264,16 @@ for (const expired of [false, true]) {
       const after = { model: "gpt-6.1-sol", reasoning_effort: "low" };
       const git = (...args: string[]) =>
         exec("git", ["-C", fixture.targetPath, ...args]);
+      const marker = path.join(fixture.targetPath, ".git", "filter-ran");
       if (!expired) {
         await git("init", "-q");
         const dirty = path.join(fixture.targetPath, "other.py");
         await writeFile(dirty, "# clean");
-        await git("add", "fixture.py", "other.py");
+        await writeFile(
+          path.join(fixture.targetPath, ".gitattributes"),
+          "fixture.py filter=check\n",
+        );
+        await git("add", "fixture.py", "other.py", ".gitattributes");
         await git(
           "-c",
           "user.name=Fixture",
@@ -344,6 +349,15 @@ for (const expired of [false, true]) {
           (await git("status", "--porcelain", "--", "fixture.py")).stdout,
           "",
         );
+        await git(
+          "config",
+          "filter.check.clean",
+          "echo invoked > .git/filter-ran && cat",
+        );
+        // Positive control. Plain Git would invoke the checkout's filter.
+        await git("hash-object", "fixture.py");
+        assert.ok(existsSync(marker));
+        await rm(marker);
         assert.match(
           toolError(
             await next.call(startTool, resume, { [turnMetadata]: after }),
@@ -351,6 +365,7 @@ for (const expired of [false, true]) {
           /checkout/i,
         );
         assert.deepEqual(settings(), before);
+        assert.equal(existsSync(marker), false);
         await writeFile(file, original);
       }
       assert.equal((await fixture.starts()).length, 2);
@@ -366,6 +381,7 @@ for (const expired of [false, true]) {
           turn_id: "resumed",
         },
       });
+      assert.equal(existsSync(marker), false);
       assert.equal(finished.scanId, scanId);
       if (expired) assert.match(finished.instructions, /deadline expired/);
       assert.equal(finished.completedAudits, expired ? 1 : 2);

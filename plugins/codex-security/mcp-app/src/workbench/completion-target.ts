@@ -1,4 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
+import { parseJson } from "../helpers/json";
+import { asRecord } from "../record";
 import { sourceReferenceWarnings } from "../finding-source";
 import type {
   FindingScope,
@@ -56,17 +58,27 @@ export async function findingSourceWarnings(
 export async function targetWarning(
   db: DatabaseSync,
   scan: CompletionScan,
-  fullCheckout = false,
+  resuming = false,
 ) {
   const working = scan.diff_target_kind === "working_tree";
   if (!working && !scan.target_snapshot_digest) return null;
   const revision = String(
     working ? scan.diff_head_revision : scan.target_revision,
   );
-  const expected = String(
-    working ? scan.diff_content_digest : scan.target_snapshot_digest,
-  );
   try {
+    const scopes =
+      scan.mode === "deep" && scan.source_scopes_json
+        ? asRecord(parseJson(String(scan.source_scopes_json)))
+        : undefined;
+    const resume = resuming || !!scopes?.quotaPausedAt;
+    const expected =
+      resume && revision !== "unversioned"
+        ? scopes?.resumeDigest
+        : String(
+            working ? scan.diff_content_digest : scan.target_snapshot_digest,
+          );
+    if (typeof expected !== "string" || !expected)
+      return unverifiable("Missing saved checkout digest.");
     // Verify the original binding again after hashing. Completion, validation
     // and remediation must agree on the file selection and HEAD.
     const capture = prepareCheckoutSnapshot(
@@ -89,7 +101,7 @@ export async function targetWarning(
       },
       revision,
       expected,
-      { headChanged: drift.head, fullCheckout },
+      { headChanged: drift.head, resume },
     );
     if (!capture)
       return revision === "unversioned"

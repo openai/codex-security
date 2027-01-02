@@ -712,7 +712,12 @@ async function appendUntracked(
   }
 }
 
-export function checkSubmodules(git: string, root: string, pathspec: string) {
+export function checkSubmodules(
+  git: string,
+  root: string,
+  pathspec: string,
+  resume?: Hash,
+) {
   const query = gitlinkQuery(
     root,
     pathspec,
@@ -723,6 +728,10 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
   for (const { id, child } of query.entries(
     gitRecords(git, root, query.args),
   )) {
+    if (resume) {
+      field(resume, "path", encodeGitPath(child));
+      field(resume, "gitlink", id);
+    }
     if (!readdirSync(fsPath(child)).length) continue;
     const name = relative(join(root, pathspec), child);
     const gitInfo = (field: string) => {
@@ -739,22 +748,34 @@ export function checkSubmodules(git: string, root: string, pathspec: string) {
         "Initialized Git submodules must be checked out at the revision recorded by the parent repository: " +
           name,
       );
-    const status = checkoutGit(git, child, [
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "--untracked-files=all",
-      "--ignore-submodules=dirty",
-    ]);
-    if (status.status !== 0)
-      throw new Error("Could not inspect Git submodule contents: " + name);
-    if (status.stdout.length)
-      throw new Error(
-        "Dirty Git submodules are not supported for remediation integrity checks: " +
-          name,
-      );
-    checkSubmodules(git, child, ".");
+    if (!resume) {
+      const status = checkoutGit(git, child, [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=dirty",
+      ]);
+      if (status.status !== 0)
+        throw new Error("Could not inspect Git submodule contents: " + name);
+      if (status.stdout.length)
+        throw new Error(
+          "Dirty Git submodules are not supported for remediation integrity checks: " +
+            name,
+        );
+    }
+    checkSubmodules(git, child, ".", resume);
   }
+}
+
+// Bind the bytes workers read, including assumed-unchanged files and nested
+// checkouts. Git supplies only metadata here. A staged gitlink and its HEAD
+// can move together without changing any of the files.
+export async function resumeCheckoutDigest(target: string, git: string) {
+  const resume = createHash("sha256");
+  checkSubmodules(git, target, ".", resume);
+  const contents = await directoryContentDigest(target, [], "checkout", git);
+  if (contents) return resume.update(contents).digest("hex");
 }
 
 /** Git must already have been selected outside every protected checkout. */

@@ -1,4 +1,5 @@
 import { asRecord } from "../record";
+import { resumeCheckoutDigest } from "./checkout-digest";
 import { instructionDigest } from "./instruction-digest";
 import { isDeepStrictEqual } from "node:util";
 import { matchesGeneration, setupTools } from "./repository-scope";
@@ -129,7 +130,22 @@ export async function launchTarget(
       .get(...params, identity.revision, digest);
     if (row) return checkoutSnapshot(checkout, "component")?.digest();
   };
-  return { binding, identity, scope, summary, previousDigest };
+  // Unversioned scans already use the raw directory snapshot. Git scans
+  // need one alongside the diff used by history and remediation.
+  const captureResumeDigest = async () => {
+    if (identity.revision === "unversioned") return;
+    const digest = await resumeCheckoutDigest(target.targetPath, tools.git);
+    if (!digest) throw new Error(targetChanged);
+    identity.scopes.resumeDigest = digest;
+  };
+  return {
+    binding,
+    identity,
+    scope,
+    summary,
+    previousDigest,
+    captureResumeDigest,
+  };
 }
 
 type Selection = Pick<ScanRequest, "binding" | "scope" | "identity">;
@@ -404,6 +420,7 @@ async function start(
         )
       : undefined;
   const instructions = instructionDigest();
+  if (mode === "deep") await selected.captureResumeDigest();
   await recheckScanTarget(db, selected, inspect);
   let scanDir: string | undefined;
   try {
