@@ -3184,11 +3184,11 @@ export class CodexSecurity {
           : registration["threadId"];
       const pendingBudgetStop =
         resumeRegistration?.["pendingBudgetStop"] === true;
+      const savedRecipe = asRecord(resumeRegistration?.["recipe"]);
       if (options.resumeScanId !== undefined) {
-        const savedRecipe = registration["recipe"];
         if (
           scanId !== options.resumeScanId ||
-          !isRecord(savedRecipe) ||
+          !savedRecipe ||
           savedRecipe["repository"] !== repo ||
           (savedRecipe["mode"] !== undefined && savedRecipe["mode"] !== mode) ||
           typeof resumeThreadId !== "string" ||
@@ -4348,14 +4348,12 @@ export class CodexSecurity {
           };
           let snapshot = await tracker.stop(usage).catch(trackingFailed);
           throwIfAborted(signal, scanDir);
-          // The usage index may lag the final receipt. Recheck before ending
-          // a resumed Deep Scan. A recovery-only limit must remain retryable.
+          // A lagging usage index can catch up with the final receipt.
           if (
             mode === "deep" &&
             maxCostUsd !== undefined &&
             snapshot.cost === null &&
-            asRecord(resumeRegistration?.["recipe"])?.["maxCostUsd"] !==
-              undefined
+            savedRecipe?.["maxCostUsd"] !== undefined
           ) {
             snapshot = await tracker.refresh().catch(trackingFailed);
             throwIfAborted(signal, scanDir);
@@ -4736,9 +4734,8 @@ export class CodexSecurity {
           runPostScan = null;
         }
       }
-      // A resumed Deep Scan normally owns its terminal status. Retain its
-      // findings only if cleanup still cannot verify the saved limit. A
-      // recovered total or a failed read leaves the scan resumable.
+      // End a resumed Deep Scan only if cleanup confirms incomplete usage
+      // under its saved limit. Failed reads and recovery-only limits can retry.
       if (
         activeScan !== null &&
         (options.resumeScanId === undefined ||

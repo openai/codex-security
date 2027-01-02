@@ -1931,69 +1931,60 @@ test("bulk Deep resume stages campaign knowledge after its source is removed", a
   });
 });
 
-test.each([
-  {
-    limit: "saved",
-    options: { settings: { maxCostUsd: 6 } },
-    flags: [],
-    status: "failed",
-    findingCount: 1,
-  },
-  {
-    // A later recovery without this limit can still complete the scan.
-    limit: "recovery",
-    options: { bulk: true },
-    flags: ["--max-total-cost", "10", "--max-attempts", "1"],
-    status: "running",
-    findingCount: 0,
-  },
-])(
-  "a $limit cost limit that cannot be verified leaves a resumed Deep Scan $status",
-  async ({ options, flags, status, findingCount }) => {
-    const f = await interruptedScan(options);
-    indexSession(f);
-    const append = (row: object) =>
-      appendRecord(f.sessionPath, {
-        timestamp: new Date().toISOString(),
-        ...row,
-      });
-    const turn = (type: string, turn_id: string) =>
-      append({ type: "event_msg", payload: { type, turn_id } });
-    // The interrupted turn has no end and no final usage.
-    await turn("task_started", "interrupted");
-    const { code, error } = await f.resume(
-      resumeTurn(f, async () => {
-        await turn("task_started", "resumed");
-        await append(legacyUsageRecord(ownedSdkUsage));
-        await turn("task_complete", "resumed");
-        await finishDiscovery(f, true);
-        return completed(f);
-      }),
-      ...flags,
-    );
-    expect(code, error).toBe(2);
-    expect(error).toContain("Could not verify the requested scan cost limit");
-    expect((await f.scanCommand("get-scan"))["scan"]).toMatchObject({
-      progress: { status },
-      findingCount,
+async function resumeWithLostUsage(f: Scan, ...flags: string[]) {
+  indexSession(f);
+  const append = (row: object) =>
+    appendRecord(f.sessionPath, {
+      timestamp: new Date().toISOString(),
+      ...row,
     });
-    if (status === "failed") {
-      const listed = async () =>
-        (await f.scanCommand("list-findings"))["findingsPage"];
-      const retained = await listed();
-      expect(retained).toMatchObject({
-        total: 1,
-        findings: [
-          { findingId: expect.any(String), occurrenceId: expect.any(String) },
-        ],
-      });
-      const retry = await f.resume(noLaunch(f));
-      expect(JSON.parse(retry.output).code).toBe("SCAN_RESUME_UNAVAILABLE");
-      await f.scanCommand("recover-scan-results");
-      expect(await listed()).toEqual(retained);
-    }
-  },
-);
+  const turn = (type: string, turn_id: string) =>
+    append({ type: "event_msg", payload: { type, turn_id } });
+  // The interrupted turn has no end and no final usage.
+  await turn("task_started", "interrupted");
+  const { code, error } = await f.resume(
+    resumeTurn(f, async () => {
+      await turn("task_started", "resumed");
+      await append(legacyUsageRecord(ownedSdkUsage));
+      await turn("task_complete", "resumed");
+      await finishDiscovery(f, true);
+      return completed(f);
+    }),
+    ...flags,
+  );
+  expect(code, error).toBe(2);
+  expect(error).toContain("Could not verify the requested scan cost limit");
+  return (await f.scanCommand("get-scan"))["scan"];
+}
+
+test("a saved cost limit that cannot be verified leaves a resumed Deep Scan failed", async () => {
+  const f = await interruptedScan({ settings: { maxCostUsd: 6 } });
+  expect(await resumeWithLostUsage(f)).toMatchObject({
+    progress: { status: "failed" },
+    findingCount: 1,
+  });
+  const retained = await f.scanCommand("list-findings");
+  expect(retained["findingsPage"]).toMatchObject({
+    total: 1,
+    findings: [
+      { findingId: expect.any(String), occurrenceId: expect.any(String) },
+    ],
+  });
+  const retry = await f.resume(noLaunch(f));
+  expect(JSON.parse(retry.output).code).toBe("SCAN_RESUME_UNAVAILABLE");
+  await f.scanCommand("recover-scan-results");
+  expect(await f.scanCommand("list-findings")).toEqual(retained);
+});
+
+test("a recovery cost limit that cannot be verified leaves a resumed Deep Scan running", async () => {
+  const f = await interruptedScan({ bulk: true });
+  const flags = ["--max-total-cost", "10", "--max-attempts", "1"];
+  const scan = await resumeWithLostUsage(f, ...flags);
+  expect(scan).toMatchObject({
+    progress: { status: "running" },
+    findingCount: 0,
+  });
+});
 
 test.each([
   { staleReads: 1, code: 0, status: "complete", findingCount: 1 },
@@ -2002,14 +1993,13 @@ test.each([
   "a resumed Deep Scan with $staleReads stale usage reads stays $status",
   async ({ staleReads, code, status, findingCount }) => {
     const f = await interruptedScan({ settings: { maxCostUsd: 6 } });
-    let finished = false;
-    let reads = 0;
+    let readsAfterReview: number | undefined;
     const deps = resumeDependencies(
       f,
       () =>
         resumingCodex(f.threadId, async () => {
           await finishDiscovery(f, true);
-          finished = true;
+          readsAfterReview = 0;
           return completed(f);
         }),
       {},
@@ -2017,8 +2007,8 @@ test.each([
         runWorkbench: async (options, args, input) => {
           if (args[0] !== "read-scan-usage")
             return runWorkbench(options, args, input);
-          if (!finished) return measuredScanUsage(0, 0, 0);
-          return ++reads <= staleReads
+          if (readsAfterReview === undefined) return measuredScanUsage(0, 0, 0);
+          return ++readsAfterReview <= staleReads
             ? measuredScanUsage(1, 0, 1)
             : measuredScanUsage(10, 2, 3, 1);
         },
