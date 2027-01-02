@@ -5,6 +5,7 @@ import { bedrockOssPricing } from "./bedrock-oss-pricing.js";
 // the source regions of the request (not cross-region routing destinations).
 type Route = "regional" | "us" | "us-gov" | "in" | "global";
 type Origins = Partial<Record<Route, readonly string[]>>;
+type Card = ReturnType<typeof card> & { asOf?: string };
 
 const usEast = ["us-east-1", "us-east-2"];
 const usMantle = [...usEast, "us-west-2"];
@@ -12,7 +13,6 @@ const usGeo = [...usMantle, "us-west-1", "ca-central-1", "ca-west-1"];
 const gov = ["us-gov-east-1", "us-gov-west-1"];
 const india = ["ap-south-1", "ap-south-2"];
 const mantleAndIndia = { regional: usMantle, us: usGeo, in: india };
-const usEast1AndGeo = { regional: ["us-east-1"], us: usGeo };
 const astraGlobal = [
   ...usGeo,
   "eu-central-1",
@@ -66,13 +66,7 @@ function offer(
   return { origins, ...contextPrices(short, longOutput), source };
 }
 
-type Card = {
-  source: string;
-  offers: ReturnType<typeof offer>[];
-  asOf?: string;
-};
-
-function card(slug: string, ...offers: Card["offers"]) {
+function card(slug: string, ...offers: ReturnType<typeof offer>[]) {
   return {
     source: `https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-${slug}.html`,
     offers,
@@ -91,7 +85,7 @@ function daybreak6(short: Prices, longOutput: number) {
 
 function gpt6(us: Prices, usLong: number, global: Prices, globalLong: number) {
   return [
-    offer(usEast1AndGeo, us, usLong),
+    offer({ regional: ["us-east-1"], us: usGeo }, us, usLong),
     offer({ global: gpt6Global }, global, globalLong),
   ];
 }

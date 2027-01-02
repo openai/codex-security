@@ -94,6 +94,11 @@ for (const [model, [short, long], min, max, source, asOf = "2026-12-04"] of [
   ["global.openai.gpt-5.6-sol", gpt56, 7.475, 13.45, aws],
   ["openai.gpt-6-sol", aws6Sol, 3.069, 5.588, card + "6-sol.html"],
   ["openai.gpt-6.1-sol", aws61Sol, 3.047, 5.544, card + "6-1-sol.html"],
+  ["openai.gpt-6.2-sol", aws61Sol, 3.047, 5.544, card + "6-2-sol.html", dec26],
+  ["openai.gpt-6.2-astra", awsAstra, 12.188, 22.176, astra62Card, dec26],
+  ["openai.gpt-6.3-astra", awsAstra, 12.188, 22.176, astra63Card, dec26],
+  ["openai.gpt-6.2-cyber", aws62Cyber, 60.94, 110.88, cyber62Card, dec26],
+  ["global.openai.gpt-6.2-cyber", gpt62Cyber, 55.4, 100.8, cyber62Card, dec26],
   ["global.openai.gpt-6-sol", gpt6Sol, 2.79, 5.08, card + "6-sol.html"],
   [
     "openai.gpt-daybreak-blue-5.6-sol",
@@ -106,11 +111,6 @@ for (const [model, [short, long], min, max, source, asOf = "2026-12-04"] of [
   ["openai.gpt-daybreak-blue-6-sol", aws6Sol, 3.069, 5.588, aws],
   ["openai.gpt-daybreak-blue-6-luna", awsBlue6Luna, 0.15345, 0.2794, aws],
   ["openai.gpt-6-cyber", aws6Cyber, 30.69, 55.88, aws],
-  ["openai.gpt-6.2-sol", aws61Sol, 3.047, 5.544, card + "6-2-sol.html", dec26],
-  ["openai.gpt-6.2-astra", awsAstra, 12.188, 22.176, astra62Card, dec26],
-  ["openai.gpt-6.3-astra", awsAstra, 12.188, 22.176, astra63Card, dec26],
-  ["openai.gpt-6.2-cyber", aws62Cyber, 60.94, 110.88, cyber62Card, dec26],
-  ["global.openai.gpt-6.2-cyber", gpt62Cyber, 55.4, 100.8, cyber62Card, dec26],
 ] as const) {
   test(`quotes Standard rates and mixed token charges for ${model}`, () => {
     const cost = estimateScanCost(model, mixedUsage);
