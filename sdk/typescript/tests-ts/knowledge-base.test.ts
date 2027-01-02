@@ -747,23 +747,15 @@ test.each(["relative", "linked parent"])(
 
 test("reads UTF-16 text documents with a byte order mark", async () => {
   const root = await temporaryDirectory();
-  const little = Buffer.from("\uFEFFcafé 🌲\r\n", "utf16le");
+  const text = "café 🌲\r\n";
+  const little = Buffer.from("\uFEFF" + text, "utf16le");
   await source(root, "guide.md", "guide");
   await source(root, "little.txt", little);
   await source(root, "big.custom", Buffer.from(little).swap16());
-  // An XML-like prefix on a binary file is not a UTF-16 byte order mark.
-  await source(root, "sample.bin", new Uint8Array([0x3c, 0, 0x41, 0x42]));
-  // The UTF-32LE byte order mark starts with the UTF-16LE one.
-  await source(
-    root,
-    "utf32",
-    new Uint8Array([0xff, 0xfe, 0, 0, 0x61, 0, 0, 0]),
-  );
-  expect(await documents(root)).toEqual([
-    "café 🌲\r\n",
-    "café 🌲\r\n",
-    "guide",
-  ]);
+  // A leading < code unit and a UTF-32LE BOM can both look like UTF-16.
+  await source(root, "sample.bin", "<\0AB");
+  await source(root, "utf32", Buffer.from("fffe000061000000", "hex"));
+  expect(await documents(root)).toEqual([text, text, "guide"]);
 });
 
 test("rejects empty, missing, and binary-only selections", async () => {
@@ -788,6 +780,7 @@ test("rejects empty, missing, and binary-only selections", async () => {
 test.each([
   ["truncated.txt", new Uint8Array([0xff, 0xfe, 0x61]), "not valid UTF-16LE"],
   ["zero.md", Buffer.from("\uFEFFa\0b", "utf16le"), "contains binary data"],
+  ["utf32be", Buffer.from("0000feff00000061", "hex"), "contains binary data"],
   ["invalid.md", new Uint8Array([0xc3, 0x28]), "not valid UTF-8"],
   ["invalid.pdf", "not PDF", "Cannot extract text from knowledge base PDF"],
   [
