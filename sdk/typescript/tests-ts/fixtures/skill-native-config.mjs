@@ -65,6 +65,8 @@ await Promise.all([
         send({ id: request.id, result: { exitCode: 0 } });
       } else if (request.method === "turn/start") {
         turnRequest = request;
+        observations.turnPermissions = request.params.permissions;
+        observations.turnSandbox = request.params.sandboxPolicy;
         child.stdin.write(
           JSON.stringify({
             id: "inspect-config",
@@ -129,6 +131,11 @@ await Promise.all([
             program: turnRequest.params.cyberAccessProgram ?? null,
             providerKey: process.env.SYNTHETIC_PROVIDER_KEY,
             providerHeader: process.env.SYNTHETIC_PROVIDER_HEADER,
+            privateAdapterToken:
+              !!process.env.CODEX_SECURITY_XAI_ADAPTER_TOKEN &&
+              !process.argv.some((arg) =>
+                arg.includes(process.env.CODEX_SECURITY_XAI_ADAPTER_TOKEN),
+              ),
           }),
         threadId,
       );

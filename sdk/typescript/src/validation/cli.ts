@@ -1,4 +1,5 @@
 import { dirname } from "node:path";
+import { buffer } from "node:stream/consumers";
 import { text, filePath } from "./schemas.js";
 import { endpointScope } from "./caller-scope.js";
 import { investigationSubject } from "./package.js";
@@ -25,9 +26,8 @@ import {
 import { checkReportSchema } from "./report/schema.js";
 import { synthesizeVulnerabilityResult } from "./report/synthesis.js";
 import { formatSecurityPolicyText } from "../security-policy.js";
-import { prepareDependencyReport } from "./report/model.js";
 import {
-  summarizeDependencyReport,
+  renderDependencyReportSummary,
   renderDependencyReportMarkdown,
 } from "./report/text.js";
 import { CodexSecurityError } from "../errors.js";
@@ -174,7 +174,7 @@ function presentDependencyResult<T>(
     context.htmlReportRequested?.() ||
     (format === "md" && options.savedPath)
   ) {
-    const summary = summarizeDependencyReport(prepareDependencyReport(result));
+    const summary = renderDependencyReportSummary(result);
     // A blocked investigation has no completed artifact to link.
     return options.savedPath
       ? summary + "\n\n" + formatSecurityPolicyText(options.savedPath)
@@ -182,7 +182,7 @@ function presentDependencyResult<T>(
   }
   if (format === "md") return renderDependencyReportMarkdown(result).trimEnd();
   if (options.summary && format === "toon")
-    return summarizeDependencyReport(prepareDependencyReport(result));
+    return renderDependencyReportSummary(result);
   return result;
 }
 
@@ -513,10 +513,9 @@ export function createValidationSessionCli(
           const dir = context.currentDirectory();
           let input: unknown;
           if ("jsonStdin" in opts && opts.jsonStdin) {
-            const chunks: Buffer[] = [];
-            for await (const data of context.recordsInput)
-              chunks.push(Buffer.from(data));
-            input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            const json = (await buffer(context.recordsInput)).toString("utf8");
+            // PowerShell can prefix piped input with a BOM; 5.1 can add two.
+            input = JSON.parse(json.replace(/^\uFEFF+/u, ""));
           } else if (needsInput && tool.name !== "init") {
             throw new CodexSecurityError(
               "Use --json-stdin to provide input for " + tool.name + ".",

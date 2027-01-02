@@ -1,4 +1,6 @@
 import {
+  InvalidWorkerDraft,
+  toolMessages,
   WORKER_DRAFT_TOOL,
   writerSettings,
   unavailableWriterError,
@@ -34,25 +36,28 @@ import {
   preflightProviderDefinitions,
   profileConfigOverrides,
 } from "../../../scripts/codex_profile.mjs";
+import { providerEnvironmentNames } from "../launch-profile-files.js";
 import { DEEP_SCAN_SETTINGS } from "../deep-scan-settings.js";
 import {
   configuredExecutableValue,
   executablePathForSpawn,
   isExecutableFile,
 } from "../executable-path.js";
-import { writePrivateFile } from "./artifacts.js";
+import { finishWorkerDrafts, writePrivateFile } from "./artifacts.js";
 import { exclusionReference, inlineExclusions } from "../exclusion-alias.js";
 import { jsonForPrompt } from "../codex-prompt.js";
 import {
   mergeConfigTables,
   takePrivateProfile,
   createTemporaryProfile,
+  sdkWorkerProfileDirectory,
 } from "./private-profile.js";
 import { workerTokenUsage } from "./usage-receipt.js";
 import {
   classifyCodexWorkerError,
   codexWorkerStartupError,
   codexWorkerTurnError,
+  deepScanErrorMessage,
   DeepScanNonRetryableError,
 } from "./errors.js";
 import {
@@ -97,12 +102,17 @@ interface BoundCodexExecutable {
   readonly sha256?: string;
 }
 
+const accountKeys = ["OPENAI_API_KEY", "CODEX_API_KEY"];
+
 interface CodexSdkWorkerRuntimeSettings {
+  artifactEnvironmentId?: string;
+  providerKeys?: string[];
   hasProviderEnvKey?: boolean;
   environment?: Record<string, string>;
   config: Record<string, unknown>;
   preflightProviderOverrides?: string[];
   nativeProfile?: string;
+  profileDirectory?: string;
   profileOverlay?: Record<string, unknown>;
   profileMcpServerNames?: string[];
   profileWriterSettings?: ReturnType<typeof writerSettings>;
@@ -136,6 +146,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         this.runtimeSettings = undefined;
         throw error;
       }));
+    // In an SDK snapshot even an absent credential is intentional. A
+    // coordinator can still have a peer's key or a value from a prior turn.
+    if (runtimeSettings.profileDirectory && runtimeSettings.providerKeys) {
+      const normalize = (name: string) =>
+        process.platform === "win32" ? name.toUpperCase() : name;
+      const keys = new Set(runtimeSettings.providerKeys.map(normalize));
+      for (const name of Object.keys(childEnv))
+        if (keys.has(normalize(name))) delete childEnv[name];
+    }
     for (const [name, value] of Object.entries(
       runtimeSettings.environment ?? {},
     )) {
@@ -240,7 +259,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     const includePaths = artifactContext?.includePaths;
     let deepConfigFile: string | undefined;
     let includePathsFile: string | undefined;
-    let overlayPath: string | undefined;
+    let removeOverlay: (() => Promise<void>) | undefined;
     try {
       request.signal.throwIfAborted();
       const parentSandbox = this.modelSettings.parentSandbox;
@@ -344,6 +363,19 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
       }
       const configOverrides = profileConfigOverrides({
         ...inherited,
+        // Codex needs credentials for inference. Its shell must not inherit
+        // them, including through explicit shell assignments in an overlay.
+        shell_environment_policy: {
+          ...(isRecord(inherited.shell_environment_policy)
+            ? inherited.shell_environment_policy
+            : {}),
+          set: Object.fromEntries(
+            (runtimeSettings.providerKeys ?? accountKeys).map((name) => [
+              name,
+              "",
+            ]),
+          ),
+        },
         responses_api_metadata: {
           codex_security_surface: "plugin",
           codex_security_command: "scan",
@@ -463,7 +495,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         verifyBoundCodexExecutable(executable, request.signal);
       const artifactServer =
         discovery &&
-        this.compactArtifactServer(discovery, includePaths && includePathsFile);
+        this.compactArtifactServer(
+          discovery,
+          runtimeSettings.artifactEnvironmentId,
+          includePaths && includePathsFile,
+          deepConfigFile,
+        );
       const preflight = await preflightDeepScanWorkerPermissionProfile({
         ...launchOptions(),
         worker: { model: this.modelSettings.model },
@@ -536,21 +573,23 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           workerCodexHome(childEnv),
           runtimeSettings.profileOverlay,
           "worker",
+          runtimeSettings.profileDirectory,
         );
         nativeProfile = profile.name;
-        overlayPath = profile.path;
+        removeOverlay = profile.cleanup;
       }
-      const codex =
-        nativeProfile === undefined
-          ? new Codex(codexOptions)
-          : createCodexProfileClient({
-              ...codexOptions,
-              profileName: nativeProfile,
-            });
-      // The pinned SDK defaults missing cache writes to zero; native profiles
-      // preserve field presence before defaulting in our profile adapter.
-      const readUsage = (value: unknown) =>
-        workerTokenUsage(value, nativeProfile === undefined);
+      const limit = artifactServer && config?.stopAfterConsecutiveErrors;
+      // The SDK iterator sends SIGTERM without waiting. A capped worker must
+      // exit before another attempt can resume its thread and reuse its output.
+      const useSdk = nativeProfile === undefined && !limit;
+      const codex = useSdk
+        ? new Codex(codexOptions)
+        : createCodexProfileClient({
+            ...codexOptions,
+            profileName: nativeProfile,
+          });
+      // Only the SDK defaults missing cache writes to zero without marking them.
+      const readUsage = (value: unknown) => workerTokenUsage(value, useSdk);
       const threadOptions = {
         ...(this.modelSettings.model
           ? { model: this.modelSettings.model }
@@ -597,6 +636,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         let draftCall: CodexWorkerResult["draftCall"] = artifactServer
           ? "unobserved"
           : undefined;
+        let failures = 0;
+        let draftSubmissionFailure: CodexWorkerResult["draftSubmissionFailure"];
         let turnId: string | undefined;
         const turn = await readCodexSessionTurn({
           thread,
@@ -612,6 +653,15 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
               event.item.tool === WORKER_DRAFT_TOOL
             ) {
               draftCall = event.item.status;
+              if (event.type === "item.completed" && limit) {
+                if (draftCall === "completed") failures = 0;
+                if (draftCall === "failed" && ++failures === limit) {
+                  draftSubmissionFailure = InvalidWorkerDraft.classify(
+                    event.item,
+                  );
+                  await events.return(undefined);
+                }
+              }
             }
             if (
               (event.type === "turn.started" ||
@@ -641,10 +691,8 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             if (event.type === "thread.started") {
               // Codex has loaded the profile. Discard the copy before a long
               // turn so a coordinator crash cannot strand it during inference.
-              if (overlayPath !== undefined) {
-                await fs.rm(overlayPath, { force: true });
-                overlayPath = undefined;
-              }
+              await removeOverlay?.();
+              removeOverlay = undefined;
               await request.onThreadStarted?.(event.thread_id);
             } else if (event.type === "item.completed") {
               appendItemDiagnostic(diagnostics, event.item);
@@ -672,7 +720,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
             }
           },
         });
-        if (turn.status !== "completed") {
+        if (turn.status !== "completed" && !draftSubmissionFailure) {
           const detail = turn.lastStreamError
             ? `: ${turn.lastStreamError}`
             : "";
@@ -685,7 +733,10 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
           ...(draftCall && { draftCall }),
           threadId: turn.threadId ?? thread.id ?? undefined,
           turnId,
-          usage: readUsage(turn.usage),
+          // A stopped turn has no final usage. Preserve any usage already observed.
+          ...(draftSubmissionFailure
+            ? { draftSubmissionFailure }
+            : { usage: readUsage(turn.usage) }),
           ...(diagnostics.length > 0 && { diagnostics }),
         };
       } catch (error) {
@@ -705,15 +756,22 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         throw error;
       throw classifyCodexWorkerError(error);
     } finally {
-      for (const path of [overlayPath, includePathsFile, deepConfigFile]) {
-        if (path !== undefined) await fs.rm(path, { force: true });
-      }
+      // A failed revocation must not leave provider credentials behind.
+      // Wait for every cleanup before the coordinator can reuse this output.
+      const cleanup = await Promise.allSettled([
+        removeOverlay?.(),
+        deepConfigFile && finishWorkerDrafts(deepConfigFile),
+        includePathsFile && fs.rm(includePathsFile, { force: true }),
+      ]);
+      checkWorkerCleanup(cleanup);
     }
   }
 
   private compactArtifactServer(
     request: CodexWorkerRequest,
+    environmentId?: string,
     includePathsFile?: string,
+    attemptFile?: string,
   ) {
     const scan = this.modelSettings.artifactContext;
     if (!scan) return;
@@ -727,6 +785,12 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
     return {
       // Keep every qualified worker tool within Codex's existing name limit.
       cs_artifacts: {
+        // The shared Windows executor has no local stdio fallback. Route the
+        // writer and its preflight to the same executor as the worker.
+        ...(environmentId && {
+          environment_id: environmentId,
+          cwd: scan.pluginRoot,
+        }),
         command: process.execPath,
         args: [
           join(scan.pluginRoot, "mcp", "server.mjs"),
@@ -735,6 +799,7 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         ],
         env: {
           CODEX_SECURITY_ARTIFACT_ROOT: assigned.root,
+          ...(attemptFile && { CODEX_SECURITY_DRAFT_ATTEMPT: attemptFile }),
           CODEX_SECURITY_REPO_ROOT: scan.repoRoot,
           CODEX_SECURITY_ARTIFACT_LAYOUT: assigned.layout,
           CODEX_SECURITY_SCAN_ID: scan.scanId,
@@ -755,6 +820,17 @@ export class CodexSdkWorkerExecutor implements CodexWorkerExecutor {
         tool_timeout_sec: 86_400,
       },
     };
+  }
+}
+
+// A cleanup failure must prevent a retry with unsafe state.
+function checkWorkerCleanup(cleanup: PromiseSettledResult<unknown>[]) {
+  for (const result of cleanup) {
+    if (result.status === "rejected")
+      throw new DeepScanNonRetryableError(
+        `Worker cleanup failed. ${deepScanErrorMessage(result.reason)}`,
+        { cause: result.reason },
+      );
   }
 }
 
@@ -883,17 +959,7 @@ export function appendItemDiagnostic(
       item.server === "codex_security_artifacts") &&
     typeof item.tool === "string"
   ) {
-    const messages = [
-      ...(isRecord(item.error) ? [item.error.message] : []),
-      ...(isRecord(item.result) && Array.isArray(item.result.content)
-        ? item.result.content.flatMap((content) =>
-            isRecord(content) && content.type === "text" ? [content.text] : [],
-          )
-        : []),
-    ].filter(
-      (message): message is string =>
-        typeof message === "string" && message.length > 0,
-    );
+    const messages = toolMessages(item.result, item.error);
     const reason = isRecord(item.result)
       ? "returned an error"
       : isRecord(item.error)
@@ -1034,7 +1100,9 @@ export async function codexExecutableDigest(
     pipeline(createReadStream(path), digest, { signal }),
     signal,
   );
-  return digest.read().toString("hex");
+  // The hash stream emits a single Buffer when the pipeline finishes.
+  const bytes = digest.read() as Buffer;
+  return bytes.toString("hex");
 }
 
 // Neither stat nor a closing stream can interrupt an outstanding filesystem read.
@@ -1145,11 +1213,14 @@ export async function workerRuntimeSettings(
     ? parseToml(await fs.readFile(workerConfigPath, "utf8")).worker_runtime
     : undefined;
   const {
+    artifact_environment_id: artifactEnvironmentId,
     environment: workerEnvironment,
     native_profile: nativeProfile,
     model_providers: legacyProviders,
     ...workerConfig
   } = isRecord(snapshot) ? snapshot : {};
+  if (typeof artifactEnvironmentId === "string")
+    settings.artifactEnvironmentId = artifactEnvironmentId;
   if (workerEnvironment !== undefined) {
     if (!isStringEnvironment(workerEnvironment))
       throw new DeepScanNonRetryableError(
@@ -1182,6 +1253,10 @@ export async function workerRuntimeSettings(
       );
     }
     if (isRecord(nativeProfileConfig.model_providers)) {
+      settings.providerKeys = [
+        ...accountKeys,
+        ...providerEnvironmentNames(nativeProfileConfig.model_providers),
+      ];
       const providerId = workerConfig.model_provider ?? selected.model_provider;
       const provider =
         typeof providerId === "string"
@@ -1250,6 +1325,9 @@ export async function workerRuntimeSettings(
     settings.config,
     nativeProfileConfig,
   );
+  if ((settings.profileOverlay || settings.providerKeys) && workerConfigPath)
+    settings.profileDirectory =
+      await sdkWorkerProfileDirectory(workerConfigPath);
   const parentScanDirectory = environmentVariable(
     environment,
     "CODEX_SECURITY_SCAN_DIR",
@@ -1406,7 +1484,8 @@ function environmentVariable(
 ): string | undefined {
   const value = env[name];
   if (value !== undefined || platform !== "win32") return value;
-  return Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1];
+  const upper = name.toUpperCase();
+  return Object.entries(env).find(([key]) => key.toUpperCase() === upper)?.[1];
 }
 
 function isBareCommandName(value: string): boolean {

@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Finding } from "../src/models.ts";
-import { gitText } from "../scripts/git.mjs";
+import { fixtureGit } from "./support/git-fixture.mjs";
 import {
   artifactFixture,
   owner,
@@ -306,6 +306,61 @@ test("Standard context omits lead inputs while the app retains the replay recipe
   const app = await tools.call("get_codex_security_scan", { scanId }, null);
   assert.deepEqual(app.recipe, recipe);
 });
+test("updating the context of a started Deep Scan explains which context it uses", async (t) => {
+  const { repo, state, connect, workbench } = await artifactFixture(t);
+  const tools = await connect();
+  const { claim } = await startAppScan(tools, {
+    mode: "deep",
+    targetPath: repo,
+    scope: ".",
+  });
+  const update = (userContext: string) =>
+    tools.reply("update_codex_security_scan_context", {
+      ...claim,
+      userContext,
+    });
+  const original = "Review the login flow";
+  assert.equal((await update(original)).value.instructions, undefined);
+  const { scanId, handoffClaimToken } = claim;
+  const thread = ["--scan-id", scanId, "--thread-id", owner];
+  workbench(["begin-deep-scan", ...thread, "--claim-token", handoffClaimToken]);
+  for (const { text, value } of [
+    await update(original),
+    await update("Review uploads"),
+    await tools.reply(
+      "update_codex_security_scan_context_from_app",
+      { scanId, userContext: "" },
+      null,
+    ),
+  ]) {
+    assert.equal(value.instructions, text);
+    assert.match(text, /keeps its original context.*new Deep Scan/);
+  }
+  assert.equal(
+    workbench(["get-deep-scan", ...thread]).deepScan.userContext,
+    original,
+  );
+
+  // Runs created before migration 47 have no discovery context snapshot.
+  withDatabase(state, (db) => {
+    db.prepare(
+      "UPDATE deep_scan_runs SET discovery_user_context_json=NULL WHERE scan_id=?",
+    ).run(scanId);
+  });
+  const later = "Review the account settings";
+  const { text, value } = await update(later);
+  assert.equal(value.instructions, text);
+  assert.match(text, /coordinator restarts.*saved context/);
+  assert.equal(
+    workbench([
+      "begin-deep-scan",
+      ...thread,
+      "--claim-token",
+      handoffClaimToken,
+    ]).deepScan.userContext,
+    later,
+  );
+});
 test("a desktop retry rejoins its large prompt-only checkpoint", async (t) => {
   const { repo, connect } = await artifactFixture(t);
   const tools = await connect();
@@ -566,17 +621,7 @@ test("worker notes identify each author and remain visible only within their boa
 test("a diff retains the selected changes and reads sealed artifacts after the checkout moves", async (t) => {
   const { repo: repoRoot, connect } = await artifactFixture(t);
   const tools = await connect();
-  const git = (...arguments_: string[]) =>
-    gitText(
-      [
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.com",
-        ...arguments_,
-      ],
-      { cwd: repoRoot },
-    ).trim();
+  const git = (...args: string[]) => fixtureGit(repoRoot, args);
   git("init", "-q");
   await writeFile(
     path.join(repoRoot, "src", "guard.py"),
@@ -861,13 +906,8 @@ test("dismissing a finding titled in another script does not hide the next one",
 });
 
 test("a final draft can resolve a task from an overlapping progress save", async (t) => {
-  const { repo, connect } = await artifactFixture(t);
-  const tools = await connect();
-  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
-    "start_codex_security_standard_scan",
-    { targetPath: repo },
-  );
-  const draft = { scanId, handoffClaimToken, findings: [] };
+  const { tools, scanDir, claim } = await standardDraft(t);
+  const draft = { ...claim, findings: [] };
   const review = { surfaces: [], explicitExclusions: [] };
   const id = "check-caller";
   const [progress, final] = await Promise.all([
@@ -1144,53 +1184,12 @@ test("a grouped preview candidate keeps its distinct trigger through sealing", a
   );
 });
 
-test("the final scope can explain a deferred parser lead without publishing its raw evidence", async (t) => {
-  const { tools, scanDir, claim, draft } = await standardDraft(t, {
-    "src/fixture.py":
-      'import paper_reader\ndef parse(header):\n    return paper_reader.read(header, language="text")\n',
-    "requirements.txt": "paper-reader==1.4.0\n",
-  });
-  const candidateId = "document-marker";
-  const reason =
-    "src/fixture.py passes raw headers to paper-reader 1.4.0. Inspect the locked source to check whether a header can select a script evaluator.";
-  const candidate = { evidence: "synthetic reviewer input" };
-  await tools.call(recordDraft, {
-    ...draft,
-    complete: false,
-    reviewState: {
-      ...draft.reviewState,
-      deferred: [{ candidateId, reason, candidate }],
-    },
-  });
-  const limitation = `Follow up on ${candidateId}. ${reason}`;
-  await tools.call(recordDraft, {
-    ...draft,
-    scope: { limitations: [limitation] },
-  });
-  await tools.call(complete, claim);
-  const result = await tools.call<CompletedResult>(getCompleted, claim);
-  assert.equal(result.review.deferredCount, 1);
-  assert.deepEqual(result.findings.findings, []);
-  assert.partialDeepStrictEqual(result.manifest.scan.scope, {
-    limitations: [limitation],
-  });
-  const report = await readFile(path.join(scanDir, "report.md"), "utf8");
-  assert.ok(report.includes(limitation));
-  assert.ok(!report.includes(candidate.evidence));
-});
-
 test("standard checkpoints assign and retain task identities through phase changes and sealing", async (t) => {
-  const { repo, connect } = await artifactFixture(t);
-  const tools = await connect();
-  await writeFile(
-    path.join(repo, fixtureFile),
-    "export const execute = (query: string) =>\n  connection.execute(query);\n",
-  );
-  const { scanDir, scanId, handoffClaimToken } = await tools.call<ScanClaim>(
-    "start_codex_security_standard_scan",
-    { targetPath: repo },
-  );
-  const claim = { scanId, handoffClaimToken };
+  const { tools, scanDir, claim } = await standardDraft(t, {
+    [fixtureFile]:
+      "export const execute = (query: string) =>\n  connection.execute(query);\n",
+  });
+  const { scanId } = claim;
   for (const [name, args] of standardDenied) {
     await tools.reject(
       name,

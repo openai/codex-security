@@ -1,9 +1,10 @@
-import { comparePythonVersions } from "./python-version.js";
+import { compareDotted } from "./numeric-version.js";
 
-// Dotted numeric core with at most one qualifier, such as Final, jre8 or M1.
-const release = /^([0-9]+(?:\.[0-9]+)*)(?:[.-]?([A-Za-z]+)([0-9]+)?)?$/u;
-// Maven gives 1.0-rc-1 and 1.0-rc1 the same order.
-const hyphenatedSerial = /(-(?:alpha|beta|milestone|rc|cr|sp))-(?=[0-9]+$)/iu;
+// One optional qualifier with a numeric suffix, as in Final, jre8 or Q1.13.
+const suffix = /^(?:([.-]?)([A-Za-z]+)(?:([.-]?)(\d+(?:\.\d+)*))?)?$/u;
+// Stop only at a qualifier or the end. Empty dotted components and non-ASCII
+// digits can extend Maven's numeric core beyond what we can parse.
+const leadingNumbers = /^\d+(?:\.\d+)*(?=$|-|\.?[A-Za-z])/u;
 const qualifiers = ["alpha", "beta", "milestone", "rc", "snapshot", "", "sp"];
 const aliases = new Map([
   ["a", "alpha"],
@@ -15,33 +16,64 @@ const aliases = new Map([
   ["release", ""],
 ]);
 
-function parse(version: string) {
-  const parts = release.exec(version.replace(hyphenatedSerial, "$1"));
+function parseQualifier(text: string) {
+  const parts = suffix.exec(text);
   if (!parts) return;
-  // Maven 3 switches integer types at ten digits. An all-zero component
-  // can then sort above 1 even though its canonical value is 0.
-  if (/(?:^|\D)0{10,}(?!\d)/u.test(version)) return;
-  let qualifier = parts[2]?.toLowerCase() ?? "";
+  const [, prefix, label, separator, serial = ""] = parts;
+  let qualifier = label?.toLowerCase() ?? "";
+  if (
+    separator &&
+    (prefix !== "-" || !/^(alpha|beta|milestone|rc|cr|sp)$/u.test(qualifier))
+  )
+    return;
   // Maven expands the single letters a, b and m only when a digit follows.
-  if (qualifier.length > 1 || parts[3] !== undefined)
+  if (qualifier.length > 1 || serial)
     qualifier = aliases.get(qualifier) ?? qualifier;
-  const serial = parts[3] ?? "0";
+  // Only attached numbers form a dotted list. Final1.2 loses the qualifier.
+  if (serial.includes(".") && (separator || !qualifier)) return;
+  const nonzero = /[1-9]/u.test(serial);
   let rank = qualifiers.indexOf(qualifier);
   if (rank < 0) rank = qualifiers.length;
   // In Final1 the alias disappears, leaving a number. Maven sorts that
   // after all named qualifiers. A trailing zero disappears as well.
-  if (!qualifier && /[1-9]/u.test(serial)) rank = qualifiers.length + 1;
-  return { numeric: parts[1]!, qualifier, serial, rank };
+  if (!qualifier && nonzero) rank = qualifiers.length + 1;
+  // A zero serial disappears, so 1.0-rc.0 is the same release as 1.0-rc.
+  const dotted = separator === "." && nonzero;
+  return { qualifier, serial: serial || "0", rank, dotted };
+}
+
+function numbers(version: string) {
+  // Maven 3 switches integer types at ten digits. An all-zero component
+  // can then sort above 1 even though its canonical value is 0.
+  if (/(?:^|\D)0{10,}(?!\d)/u.test(version)) return;
+  return leadingNumbers.exec(version)?.[0];
+}
+
+export function mavenVersionParts(version: string) {
+  const numeric = numbers(version);
+  if (numeric)
+    return {
+      numeric,
+      qualifier: parseQualifier(version.slice(numeric.length)),
+    };
 }
 
 export function compareMavenVersions(left: string, right: string) {
-  const a = parse(left);
-  const b = parse(right);
+  const x = numbers(left);
+  const y = numbers(right);
+  if (!x || !y) return;
+  // Maven zero-pads dotted numeric release components. A different
+  // number settles the order before Maven reads the rest of either version,
+  // as in the Jenkins releases 1183.v774b_0b_0a_a_451 and 1184.v85d16b_d851b_3.
+  const numeric = compareDotted(x, y);
+  if (numeric !== 0 || left === right) return numeric;
+  const a = parseQualifier(left.slice(x.length));
+  const b = parseQualifier(right.slice(y.length));
   if (!a || !b) return;
-  // Both ecosystems zero-pad dotted numeric release components.
-  const numeric = comparePythonVersions(a.numeric, b.numeric);
-  if (numeric !== 0) return numeric;
   if (a.rank !== b.rank) return a.rank - b.rank;
   if (a.qualifier !== b.qualifier) return a.qualifier < b.qualifier ? -1 : 1;
-  return comparePythonVersions(a.serial, b.serial);
+  // Maven orders -rc-9 like -rc9, but -rc.1 sorts after both.
+  if (a.dotted !== b.dotted) return a.dotted ? 1 : -1;
+  // Zero-padded like the numeric core, so Q1.0 is Q1 and Q3 precedes Q3.5.
+  return compareDotted(a.serial, b.serial);
 }

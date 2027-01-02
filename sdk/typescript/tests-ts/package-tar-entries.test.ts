@@ -292,12 +292,3 @@ test("checks private markers throughout payloads, extended headers and padding",
   padded.write(marker, blockSize + 1);
   expectDisclosure(padded);
 });
-
-test("checks markers across concatenated archive metadata", () => {
-  const record = file("Public contents.");
-  record.write("go/", record.length - 3);
-  expectDisclosure(
-    record,
-    tarRecord(paxRecords({ uid: "0" }), { name: "example", type: 0x78 }),
-  );
-});

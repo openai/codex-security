@@ -32,6 +32,23 @@ async function checkout() {
   return { ...f, fileAt, locate };
 }
 
+test("rejects contradictory ModelScan counts even with confirmed coverage", async () => {
+  await using f = await checkout();
+  const summary = { ...example.summary, scanned: { total_scanned: 1 } };
+  for (const counts of [
+    { total_issues: 1 },
+    { total_issues_by_severity: { CRITICAL: 1 } },
+    { scanned: { total_scanned: 1, scanned_files: [] } },
+    { skipped: { total_skipped: 0, skipped_files: ["file"] } },
+    { scanned: { total_scanned: "1" } },
+    { scanned: { total_scanned: -1 } },
+    { skipped: { total_skipped: 0.5 } },
+  ]) {
+    await f.writeJson({ summary: { ...summary, ...counts }, issues: [] });
+    await expect(f.prepare()).rejects.toThrow(/total_\w+ (must|disagrees)/u);
+  }
+});
+
 test("checkout, directory and file imports update one finding for repeated layers", async () => {
   await using f = await checkout();
   const path = "models/encoder.keras";

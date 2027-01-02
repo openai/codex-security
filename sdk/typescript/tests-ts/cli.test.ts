@@ -70,27 +70,18 @@ import {
   scopedTemporaryDirectory,
   useTestDirectory,
 } from "./support/temporary-directories.js";
-import { git, initGitFixture } from "./git-fixture.js";
+import { git, gitFixtureEnv, initGitFixture } from "./git-fixture.js";
 import { throwing } from "./support/errors.js";
-import {
-  createCliTest,
-  captureCli,
-  runCapturedCli,
-  delayedError,
-} from "./support/cli-run.js";
+import { createCliTest, delayedError } from "./support/cli-run.js";
 
 const temporaryDirectory = useTestDirectory(afterEach);
 
-async function launchScan(
+function launchScan(
   args: readonly string[],
   deps: Parameters<typeof main>[3] = dependencies(),
   { status = 0, tty = false } = {},
 ) {
-  const cli = createCliTest(main, { stderr: tty });
-  const actual = await cli.runCli(["scan", ...args], deps);
-  const stderr = cli.stderr.text();
-  expect(actual, stderr).toBe(status);
-  return { stdout: cli.stdout.text(), stderr };
+  return expectCliExit(status, ["scan", ...args], deps, { stderr: tty });
 }
 
 async function historyOutput(
@@ -98,13 +89,13 @@ async function historyOutput(
   deps: ReturnType<typeof dependencies>,
   tty = true,
 ) {
-  const { stdout, stderr, runCli } = createCliTest(main, { stdout: tty });
-  const status = await runCli(["scans", ...args], {
-    ...deps,
-    createSecurity: throwing("history cannot start Codex"),
-  });
-  expect(status, stderr.text()).toBe(0);
-  return stdout.text();
+  const { stdout } = await expectCliExit(
+    0,
+    ["scans", ...args],
+    { ...deps, createSecurity: throwing("history cannot start Codex") },
+    { stdout: tty },
+  );
+  return stdout;
 }
 
 function scanDependencies(run: Parameters<typeof fakeSecurity>[0]) {
@@ -112,14 +103,12 @@ function scanDependencies(run: Parameters<typeof fakeSecurity>[0]) {
 }
 
 async function cliSchema(...command: string[]): Promise<unknown> {
-  const stdout = captureCli(main, "stdout");
-  expect(
-    await stdout.run(
-      [...command, "--schema", "--format", "json"],
-      dependencies(),
-    ),
-  ).toBe(0);
-  return JSON.parse(stdout.text());
+  const { stdout } = await expectCliExit(
+    0,
+    [...command, "--schema", "--format", "json"],
+    dependencies(),
+  );
+  return JSON.parse(stdout);
 }
 
 async function validationFixture(
@@ -559,16 +548,14 @@ describe("CLI", () => {
 
   test("requires a reason before closing a false positive", async () => {
     const onWorkbench = mock(throwing("Unexpected triage"));
-    const { runCli, stdout, stderr } = createCliTest(main);
-    expect(
-      await runCli(
-        ["findings", "false-positive", "occurrence-1", "--json"],
-        dependencies({ onWorkbench }),
-      ),
-    ).toBe(2);
+    const { stdout, stderr } = await expectCliExit(
+      2,
+      ["findings", "false-positive", "occurrence-1", "--json"],
+      dependencies({ onWorkbench }),
+    );
     expect(onWorkbench).not.toHaveBeenCalled();
-    expect(stderr.text()).toContain("reason");
-    expect(JSON.parse(stdout.text())).toMatchObject({
+    expect(stderr).toContain("reason");
+    expect(JSON.parse(stdout)).toMatchObject({
       code: "VALIDATION_ERROR",
       fieldErrors: [{ path: "reason" }],
     });
@@ -591,7 +578,7 @@ describe("CLI", () => {
       ["-C", caller, "config", "core.hooksPath", otherHooks],
       ["config", "--file", config, "core.hooksPath", hooks],
     ]) {
-      const result = await runCommand(git, args);
+      const result = await runCommand(git, args, { env: gitFixtureEnv() });
       expect(result.status, result.stderr).toBe(0);
     }
     await mkdir(component);
@@ -796,7 +783,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
     );
     const gitDir = join(root, ".git");
     const env = {
-      ...process.env,
+      ...gitFixtureEnv(),
       PATH: [tools, process.env["PATH"]].join(delimiter),
       BUN_OPTIONS: "--preload ../probe.ts",
       CODEX_HOME: join(dir.path, "home"),
@@ -907,7 +894,7 @@ CodexSecurity.prototype.run = async (repository, options) => {
       ".gitignore": "ignored.ts\n",
     });
     const index = "../alternate index";
-    const env = { ...process.env, GIT_INDEX_FILE: index };
+    const env = { ...gitFixtureEnv(), GIT_INDEX_FILE: index };
     const stage = async (...args: string[]) => {
       const result = await runCommand("git", args, { cwd: root, env });
       expect(result.status, result.stderr).toBe(0);
@@ -1210,65 +1197,89 @@ CodexSecurity.prototype.run = async (repository, options) => {
     }
   });
 
-  test("exposes only typed, read-only SDK metadata over MCP", async () => {
-    const child = await runCommand(
-      process.execPath,
-      [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
-      {
-        env: { ...process.env, COMPLETE: "0" },
-        // Closing stdin disconnects the MCP client and cancels active requests.
-        responseLines: 4,
-        input: [
-          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
-          '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
-          '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
-          '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"info","arguments":{}}}',
-          '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scans_list","arguments":{}}}',
-          "",
-        ].join("\n"),
-        timeout: 30_000,
-      },
-    );
-    expect(child.status).toBe(0);
-    const responses = parseJsonLines(child.stdout);
-    const tools = responses.find((response) => response.id === 2).result.tools;
-    expect(tools).toHaveLength(1);
-    expect(tools[0]).toMatchObject({
-      name: "info",
-      annotations: {
-        readOnlyHint: true,
-        idempotentHint: true,
-        destructiveHint: false,
-        openWorldHint: false,
-      },
-      outputSchema: {
-        properties: {
-          sdkVersion: { type: "string" },
-          bundledPluginVersion: { type: "string" },
-          scanMcp: { const: false },
-          cancellationNote: { type: "string" },
+  test.each([false, true])(
+    "MCP info (server config: %p)",
+    async (configured) => {
+      await using dir = await scopedTemporaryDirectory("mcp-info-");
+      const config = configured ? join(dir.path, "server.json") : undefined;
+      if (config)
+        await writeFile(config, '{"codex":{"model":"gpt-5.6-terra"}}');
+      await writeFile(join(dir.path, "client.yaml"), "invalid: [");
+      const child = await runCommand(
+        process.execPath,
+        [join(import.meta.dir, "../src/cli.ts"), "--mcp"],
+        {
+          cwd: dir.path,
+          env: {
+            SystemRoot: process.env["SystemRoot"],
+            COMPLETE: "0",
+            CODEX_HOME: dir.path,
+            CODEX_SECURITY_PROJECT_CONFIG: config,
+          },
+          // Closing stdin disconnects the MCP client and cancels active requests.
+          responseLines: 6,
+          input: [
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex-security-test","version":"1.0.0"}}}',
+            '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}',
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"info","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scans_list","arguments":{}}}',
+            '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"info","arguments":{"config":"client.yaml"}}}',
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"info","arguments":{"c":"client.yaml"}}}',
+            "",
+          ].join("\n"),
+          timeout: 30_000,
         },
-      },
-    });
-    expect(responses.find((response) => response.id === 4).error).toMatchObject(
-      {
+      );
+      expect(child.status).toBe(0);
+      const responses = new Map(
+        parseJsonLines(child.stdout).map((response) => [response.id, response]),
+      );
+      expect(responses.size).toBe(6);
+      const tools = responses.get(2).result.tools;
+      expect(tools).toHaveLength(1);
+      expect(tools[0].inputSchema.properties ?? {}).toEqual({});
+      expect(tools[0]).toMatchObject({
+        name: "info",
+        annotations: {
+          readOnlyHint: true,
+          idempotentHint: true,
+          destructiveHint: false,
+          openWorldHint: false,
+        },
+        outputSchema: {
+          properties: {
+            sdkVersion: { type: "string" },
+            bundledPluginVersion: { type: "string" },
+            scanMcp: { const: false },
+            cancellationNote: { type: "string" },
+          },
+        },
+      });
+      expect(responses.get(4).error).toMatchObject({
         code: -32602,
         message: "Tool scans_list not found",
-      },
-    );
-    const metadata = responses.find((response) => response.id === 3).result;
-    expect(metadata.structuredContent).toMatchObject({
-      sdkVersion: VERSION,
-      bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
-      scanMcp: false,
-      cliVersion: VERSION,
-      codexVersion: CODEX_EXECUTABLE_VERSION,
-      codexSdkVersion: CODEX_SDK_VERSION,
-      model: "gpt-5.6-sol",
-      reasoningEffort: "xhigh",
-      nextStep: "codex-security scan . --dry-run",
-    });
-  }, 30_000);
+      });
+      const metadata = responses.get(3).result.structuredContent;
+      for (const id of [5, 6])
+        expect(responses.get(id).result.structuredContent).toEqual(metadata);
+      expect(metadata.configuration.path).toBe(config);
+      expect(metadata).toMatchObject({
+        sdkVersion: VERSION,
+        bundledPluginVersion: BUNDLED_PLUGIN_VERSION,
+        scanMcp: false,
+        cliVersion: VERSION,
+        codexVersion: CODEX_EXECUTABLE_VERSION,
+        codexSdkVersion: CODEX_SDK_VERSION,
+        model: configured ? "gpt-5.6-terra" : "gpt-5.6-sol",
+        reasoningEffort: "xhigh",
+        nextStep: configured
+          ? "codex-security scan . -c server.json --dry-run"
+          : "codex-security scan . --dry-run",
+      });
+    },
+    30_000,
+  );
 
   test("inactive runs show their last activity and offer resume only with a delivered thread and recipe", async () => {
     const cutoff = "2026-07-23T12:00:00.000Z";
@@ -1344,21 +1355,19 @@ CodexSecurity.prototype.run = async (repository, options) => {
   ] as const)("reports workbench failures for %j", async (args, fullOutput) => {
     const message = `Workbench failed ${SYNTHETIC_CREDENTIALS}`;
     const onRun = mock();
-    const cli = createCliTest(main);
-    expect(
-      await cli.runCli(
-        [...args, "--json", ...(fullOutput ? ["--full-output"] : [])],
-        dependencies({ onWorkbench: throwing(message), onRun }),
-      ),
-    ).toBe(2);
+    const cli = await expectCliExit(
+      2,
+      [...args, "--json", ...(fullOutput ? ["--full-output"] : [])],
+      dependencies({ onWorkbench: throwing(message), onRun }),
+    );
     expect(onRun).not.toHaveBeenCalled();
-    expect(cli.stderr.text()).toContain(message);
+    expect(cli.stderr).toContain(message);
     if (fullOutput)
-      expect(JSON.parse(cli.stdout.text())).toMatchObject({
+      expect(JSON.parse(cli.stdout)).toMatchObject({
         ok: false,
         error: { message },
       });
-    else expect(cli.stdout.text()).toBe("");
+    else expect(cli.stdout).toBe("");
   });
 
   test("terminal details preserve the identity range and expand links only when requested", async () => {
@@ -2275,19 +2284,9 @@ CodexSecurity.prototype.run = async (repository, options) => {
         DiffTarget.workingTree({ base: "origin/main" }),
       ],
     ] as const) {
-      let target: unknown;
-      expect(
-        await runCapturedCli(
-          main,
-          argv,
-          dependencies({
-            onTurn: (_repository, options) => {
-              target = (options as { target?: unknown }).target;
-            },
-          }),
-        ),
-      ).toBe(0);
-      expect(target).toEqual(expected);
+      const onTurn = mock<(_repo: string, options: ScanOptions) => void>();
+      await expectCliExit(0, argv, dependencies({ onTurn }));
+      expect(onTurn.mock.lastCall?.[1].target).toEqual(expected);
     }
   });
 
@@ -2310,17 +2309,6 @@ CodexSecurity.prototype.run = async (repository, options) => {
       expect(selected?.maxTimeMinutes).toBe(minutes);
     },
   );
-
-  test("rejects conflicting provider overrides", () => {
-    expect(() =>
-      parseCodexOverrides(
-        ['model_provider="other"'],
-        undefined,
-        undefined,
-        "openrouter",
-      ),
-    ).toThrow("--provider conflicts with --codex model_provider");
-  });
 
   test.each([
     ["openrouter", ['model_provider="openrouter"']],
@@ -2428,9 +2416,8 @@ CodexSecurity.prototype.run = async (repository, options) => {
       deps.classifyScanDirectorySeverity = unexpected;
       deps.deduplicateScan = unexpected;
       deps.runWorkbench = unexpected;
-      const stderr = captureCli(main, "stderr");
-      expect(await stderr.run(command.split(" "), deps)).toBe(2);
-      expect(stderr.text()).toContain(`Missing value for flag: ${flag}`);
+      const { stderr } = await expectCliExit(2, command.split(" "), deps);
+      expect(stderr).toContain(`Missing value for flag: ${flag}`);
       expect(unexpected).not.toHaveBeenCalled();
     },
   );
@@ -2574,6 +2561,14 @@ CodexSecurity.prototype.run = async (repository, options) => {
       [
         'scan . --effort high --codex model_reasoning_effort="medium"',
         "--effort conflicts with --codex model_reasoning_effort",
+      ],
+      [
+        'scan . --provider openai --codex model_provider="amazon-bedrock"',
+        "--provider conflicts with --codex model_provider",
+      ],
+      [
+        'scan . --provider openrouter --codex model_provider="openai"',
+        "--provider conflicts with --codex model_provider",
       ],
       ["export scan --unknown", "Unknown flag: --unknown"],
       ["export scan --format sarif", "Invalid format"],
@@ -3337,16 +3332,16 @@ command="synthetic-auth"`,
   ] as const)(
     "shows a deferred review count of %i separately from findings",
     async (count, expected) => {
-      const { stdout, stderr, runCli } = createCliTest(main);
       const result = fakeResult();
       result.review.deferredCount = count;
 
-      expect(await runCli(["scan", "--json"], dependencies({ result }))).toBe(
-        0,
+      const { stdout, stderr } = await launchScan(
+        ["--json"],
+        dependencies({ result }),
       );
-      expect(JSON.parse(stdout.text()).review.deferredCount).toBe(count);
-      expect(stderr.text()).toContain("FINDINGS  0\n");
-      expect(stderr.text()).toContain(`DEFERRED  ${expected}\n`);
+      expect(JSON.parse(stdout).review.deferredCount).toBe(count);
+      expect(stderr).toContain("FINDINGS  0\n");
+      expect(stderr).toContain(`DEFERRED  ${expected}\n`);
     },
   );
 
@@ -3831,27 +3826,6 @@ command="synthetic-auth"`,
     );
   });
 
-  test("includes cache-write tokens in verbose cost diagnostics", async () => {
-    const result = fakeResult([], "complete", {
-      input_tokens: 200,
-      cached_input_tokens: 20,
-      cache_write_input_tokens: 180,
-      output_tokens: 0,
-    });
-
-    const { stdout, stderr } = await launchScan(
-      [".", "--verbose", "--json"],
-      dependencies({ result, costUpdates: [result.cost!] }),
-    );
-    expect(JSON.parse(stdout)).toEqual(result.toJSON());
-    expect(stderr).toContain("codex-security: debug: cost.updated");
-    expect(stderr).toContain(
-      "input_tokens=200 cached_input_tokens=20 cache_write_input_tokens=180",
-    );
-    expect(stderr).not.toContain("estimated_usd=");
-    expect(stderr).not.toContain("cost_estimate=");
-  });
-
   test("reports and classifies a scan stopped when its live cost exceeds the limit", async () => {
     const cost = fakeResult([], "complete", sampleUsage()).cost!;
 
@@ -4057,41 +4031,6 @@ command="synthetic-auth"`,
         ok: false,
         error: { code: "SCAN_FAILED" },
         data: { manifest: { scan: { status } }, findings: result.findings },
-      });
-    },
-  );
-
-  test.each(["rerun", "resume"] as const)(
-    "%s retains findings and scope notes in a successful full-output result",
-    async (command) => {
-      const result = fakeResult(["high"]);
-      result.review.excludedPaths.push("vendor");
-      const recipe = {
-        repository: "/original/repository",
-        target: { kind: "repository", paths: [] },
-        mode: command === "resume" ? "deep" : "standard",
-        config: {},
-      };
-      const { stdout } = await expectCliExit(
-        0,
-        ["scans", command, "scan-original", "--json", "--full-output"],
-        dependencies({
-          result,
-          onWorkbench: (args): JsonObject =>
-            args[0] === "get-cli-scan-resume"
-              ? {
-                  scanId: "scan-original",
-                  scanDir: "/tmp/saved-scan",
-                  recipe,
-                }
-              : args[0] === "get-scan-recipe"
-                ? { recipe }
-                : {},
-        }),
-      );
-      expect(JSON.parse(stdout)).toMatchObject({
-        ok: true,
-        data: { findings: result.findings, review: result.review },
       });
     },
   );

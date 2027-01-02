@@ -23,6 +23,7 @@ import {
   DAYBREAK_FEATURES,
   CODEX_AUTH_CONFIG_KEYS,
   inlineToml,
+  jsonCodexConfig,
   writeCodexConfig,
   type JsonObject,
   type JsonValue,
@@ -529,8 +530,10 @@ async function discover(
           signal,
           context: "scan-catalog",
         },
-        (client: { request: AppServerRequest }) =>
-          operation(client.request.bind(client)),
+        (client) =>
+          operation(async (method, params) =>
+            jsonCodexConfig(await client.request(method, params)),
+          ),
       );
 
     // Native startup requires a nonempty catalog. This offline file lets the

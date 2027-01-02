@@ -18,6 +18,7 @@ import {
 } from "./github-dependabot-findings.js";
 import { asRecord } from "./record.js";
 import {
+  calendarTimestampSeconds,
   exclusionReason,
   parseJsonOrJsonl,
   readScannerText,
@@ -45,8 +46,8 @@ function sourceUrl(value: string): {
 }
 
 function sourceTimestamp(value: unknown): number | null {
-  if (value === undefined || value === null) return null;
-  const seconds = typeof value === "string" ? Date.parse(value) / 1000 : NaN;
+  if (value == null) return null;
+  const seconds = calendarTimestampSeconds(value);
   if (!Number.isFinite(seconds) || seconds < 0)
     throw new Error("GitHub updated_at is not a valid timestamp.");
   return Math.floor(seconds);
@@ -412,7 +413,7 @@ export async function readGitHubFindings(
     return normalizeGitHubRecords(rows, target);
   } catch (cause) {
     throw new CodexSecurityError(
-      `Could not read GitHub findings as UTF-8 JSON or JSONL: ${errorMessage(cause)}`,
+      `Could not read GitHub findings as JSON or JSONL (UTF-8 or BOM-marked UTF-16): ${errorMessage(cause)}`,
       { cause },
     );
   }
