@@ -96,7 +96,7 @@ export type FileUrl = string | null;
  */
 export type Items = FindingImportItem[];
 export type Id3 = string;
-export type Object = "security.finding_import";
+export type Object1 = "security.finding_import";
 export type Actor = string;
 export type CreatedAt = number;
 export type ItemCount = number;
@@ -114,9 +114,9 @@ export type Code =
   "version_conflict" | "scope_conflict" | "stale_source_snapshot";
 export type Message = string;
 export type Results = FindingImportResult[];
-export type Object1 = "page";
+export type Object2 = "page";
 export type Id4 = string;
-export type Object2 = "security.repository";
+export type Object3 = "security.repository";
 export type RepoConnectorId1 = string;
 export type Url2 = string;
 export type DefaultBranch = string | null;
@@ -126,7 +126,7 @@ export type Data = ImportRepository[];
 export type HasMore = boolean;
 export type Next = string | null;
 export type Id5 = string;
-export type Object3 = "security.source_report";
+export type Object4 = "security.source_report";
 export type Origin = "imported";
 export type RepoId = string;
 export type RepoConnectorId2 = string;
@@ -141,9 +141,9 @@ export type Actor1 = string;
 export type CreatedAt1 = number;
 export type CreatedAt2 = number;
 export type UpdatedAt = number;
-export type Object4 = "page";
+export type Object5 = "page";
 export type Id7 = string;
-export type Object5 = "security.source_report_summary";
+export type Object6 = "security.source_report_summary";
 export type Origin1 = "imported";
 export type RepoId1 = string;
 export type RepoConnectorId3 = string;
@@ -285,7 +285,7 @@ export interface ImportedConfigurationDetails {
 }
 export interface FindingImportReceipt {
   id: Id3;
-  object?: Object;
+  object?: Object1;
   repository: ImportDestination;
   source: ImportSource;
   actor: Actor;
@@ -314,14 +314,14 @@ export interface ImportItemError {
   message: Message;
 }
 export interface ImportRepositoryPage {
-  object?: Object1;
+  object?: Object2;
   data: Data;
   has_more: HasMore;
   next: Next;
 }
 export interface ImportRepository {
   id: Id4;
-  object?: Object2;
+  object?: Object3;
   repo_connector_id: RepoConnectorId1;
   url: Url2;
   default_branch?: DefaultBranch;
@@ -330,7 +330,7 @@ export interface ImportRepository {
 }
 export interface SourceReport {
   id: Id5;
-  object?: Object3;
+  object?: Object4;
   origin?: Origin;
   repo_id: RepoId;
   repo_connector_id: RepoConnectorId2;
@@ -355,14 +355,14 @@ export interface LastImport {
   created_at: CreatedAt1;
 }
 export interface SourceReportPage {
-  object?: Object4;
+  object?: Object5;
   data: Data1;
   has_more: HasMore1;
   next: Next1;
 }
 export interface SourceReportSummary {
   id: Id7;
-  object?: Object5;
+  object?: Object6;
   origin?: Origin1;
   repo_id: RepoId1;
   repo_connector_id: RepoConnectorId3;
