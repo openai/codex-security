@@ -819,6 +819,38 @@ function savedScan(root: string, count: number) {
   };
 }
 
+test("a stopped batch rechecks the saved decision before continuing", async () => {
+  const f = await fixture();
+  const run = () =>
+    f.cli(["--scan", "example"], {
+      ...savedScan(f.repository, 2),
+      async runCodex(args, output) {
+        if (output!.appServer!.prompt.includes("Sealed evidence 1"))
+          throw new Error("Usage limit reached.");
+        return f.codex(args, output);
+      },
+    });
+  const stopped = await run();
+  expect(stopped.result.patches, stopped.stderr).toHaveLength(1);
+  const dir = join(f.environment.CODEX_SECURITY_STATE_DIR, "multi-pass-patch");
+  for (const entry of await readdir(dir)) {
+    const path = join(dir, entry, "state.json");
+    if (!existsSync(path)) continue;
+    const state = JSON.parse(await readFile(path, "utf8"));
+    if (state.status === "accepted")
+      await writeFile(
+        path,
+        JSON.stringify({ ...state, accepted_patch_id: null }),
+      );
+  }
+  f.turns.length = 0;
+  const retry = await run();
+  expect(retry.exitCode).toBe(2);
+  expect(retry.stderr).toContain("differs from the reviewed candidate");
+  expect(f.turns).toHaveLength(0);
+  expect(await readFile(join(f.repository, "value"), "utf8")).toBe("fix 1\n");
+});
+
 test.each([
   ["fixed", 0, 2],
   ["still_vulnerable", 1, 1],

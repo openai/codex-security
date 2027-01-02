@@ -13851,6 +13851,21 @@ async function runMultiPassPatches(
     findings.length > 1 || publication
       ? () => snapshotPatchTree(repository, local, privateGit)
       : undefined;
+  const worker = {
+    repository,
+    signal,
+    candidates,
+    allowNoPatch: options.allowNoPatch,
+    maxRounds,
+    autocrlf,
+  };
+  const issues = findings.map((finding) => {
+    const issue =
+      typeof finding === "string" ? finding : JSON.stringify(finding);
+    return hasValidationAssessment(finding)
+      ? issue
+      : STANDALONE_REMEDIATION_EVIDENCE + "\n\n" + issue;
+  });
   const batch =
     snapshot && !publication
       ? await withPatchIndex(
@@ -13858,20 +13873,11 @@ async function runMultiPassPatches(
           local,
           (git, worktree) =>
             openPatchBatch(
-              repository,
+              { ...worker, findings: issues, runtimeDigest: digest },
+              environment,
               git,
               worktree,
               snapshot,
-              {
-                findings,
-                digest,
-                candidates,
-                allowNoPatch: options.allowNoPatch,
-                maxRounds,
-                autocrlf,
-              },
-              environment,
-              signal,
             ),
           privateGit,
         )
@@ -13884,8 +13890,6 @@ async function runMultiPassPatches(
   let rejected = 0;
   for (const [i, finding] of findings.entries()) {
     signal.throwIfAborted();
-    const issue =
-      typeof finding === "string" ? finding : JSON.stringify(finding);
     const id =
       typeof finding === "string" ? {} : { occurrenceId: finding.occurrenceId };
     const progress = findingProgress(
@@ -13907,20 +13911,14 @@ async function runMultiPassPatches(
           publication.parent,
           signal,
         );
+      if (batch) batch.commits[i] = commit;
       const result = await runMultiPassWorker(
         {
-          repository,
-          signal,
+          ...worker,
           commit,
           submodules,
-          candidates,
-          allowNoPatch: options.allowNoPatch,
-          maxRounds,
           snapshotObjects: snapshots.directory,
-          autocrlf,
-          finding: hasValidationAssessment(finding)
-            ? issue
-            : STANDALONE_REMEDIATION_EVIDENCE + "\n\n" + issue,
+          finding: issues[i]!,
           onCheckpoint: (path) => progress.note(`  Checkpoint ${path}`),
           onProgress: (event) => progress.repair(event),
         },
@@ -13954,7 +13952,6 @@ async function runMultiPassPatches(
           ),
         privateGit,
       );
-      if (batch) batch.results[i] = result;
       if (result.status === "accepted") {
         changed = await patchTreePaths(
           repository,
@@ -14015,7 +14012,7 @@ async function runMultiPassPatches(
     Object.assign(output, { applied: true, filesChanged: files.length, files });
     const { summary, limitations } = candidate.report;
     notify(() => progress.reportRepair(summary, limitations));
-    if (!saved) await batch?.save(after);
+    if (!saved) await batch?.save(after, result.submodules.fingerprint);
 
     if (publication) {
       descriptions.push({ patch, body: candidate.output.pr_desc_md });

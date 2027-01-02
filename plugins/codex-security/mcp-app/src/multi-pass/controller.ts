@@ -393,7 +393,7 @@ function verifyCheckpoint(
 /** One caller holds the checkpoint lock until all workers and writes have drained. */
 export async function runController(
   input: RunInput,
-  backend: Backend,
+  workers: Backend | undefined,
 ): Promise<MultiPassPatchResult> {
   // An explicit count, even one, selects the parallel first-round policy.
   const serial = input.candidates === undefined;
@@ -472,6 +472,10 @@ export async function runController(
   const completed = verifyCheckpoint(state, input, used, actionFor);
   for (const record of state.rounds) progress(record, undefined, true);
   if (completed) return completed;
+  // Replaying an applied batch must never generate a replacement patch.
+  if (!workers)
+    throw new CodexSecurityError("Missing completed multi-pass checkpoint.");
+  const backend = workers;
 
   // Serialize writes so a slow reviewer cannot replace a newer checkpoint.
   let writing = Promise.resolve();

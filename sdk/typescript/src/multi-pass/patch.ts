@@ -9,7 +9,7 @@ import { CodexSecurityError } from "../errors.js";
 import { canonicalDigest } from "../record.js";
 import { commandGitProtectionRoots } from "../local-git-metadata.js";
 import { runController, type MultiPassProgress } from "./controller.js";
-import { patchResultSchema, type MultiPassPatchResult } from "./contracts.js";
+import type { MultiPassPatchResult } from "./contracts.js";
 import { createBackend } from "./workers.js";
 import {
   fingerprintSubmodules,
@@ -33,19 +33,22 @@ import { readRegularInputFile } from "../prompt-files.js";
 import { writeAtomicJson } from "../publication-state.js";
 import { nullIfMissingFile, trustedGitCommand } from "../targets.js";
 
-export interface MultiPassPatchInput {
+interface PatchSettings {
   repository: string;
-  snapshotObjects?: string;
   autocrlf?: string;
+  candidates?: number;
+  allowNoPatch?: boolean;
+  maxRounds?: number;
+  signal: AbortSignal;
+}
+
+export interface MultiPassPatchInput extends PatchSettings {
+  snapshotObjects?: string;
   commit: string;
   submodules: SubmoduleSnapshot;
   finding: string;
   onProgress?: (event: MultiPassProgress) => void;
   onCheckpoint?: (path: string) => void;
-  candidates?: number;
-  allowNoPatch?: boolean;
-  maxRounds?: number;
-  signal: AbortSignal;
 }
 
 type PatchGit = (args: string[], input?: string) => Promise<string>;
@@ -346,7 +349,7 @@ export async function runMultiPassWorker(
   input: MultiPassPatchInput,
   runtimeDigest: string,
   environment: NodeJS.ProcessEnv,
-  run: RunPatchTurn,
+  run: RunPatchTurn | undefined,
 ): Promise<MultiPassPatchResult> {
   const { signal, repository } = input;
   signal.throwIfAborted();
@@ -382,6 +385,16 @@ export async function runMultiPassWorker(
   );
   let root: string | undefined;
   try {
+    const controller = {
+      checkpoint,
+      fingerprint,
+      candidates,
+      allowNoPatch,
+      maxRounds,
+      signal,
+      onProgress: input.onProgress,
+    };
+    if (!run) return await runController(controller, undefined);
     root = await host.openRoot();
     const workspace = {
       repository,
@@ -395,15 +408,7 @@ export async function runMultiPassWorker(
       signal,
     };
     return await runController(
-      {
-        checkpoint,
-        fingerprint,
-        candidates,
-        allowNoPatch,
-        maxRounds,
-        signal,
-        onProgress: input.onProgress,
-      },
+      controller,
       createBackend(workspace, finding, run),
     );
   } finally {
@@ -412,64 +417,84 @@ export async function runMultiPassWorker(
   }
 }
 
-const savedBatch = z
-  .object({ tree: z.string(), results: z.array(patchResultSchema) })
-  .nullable();
+// Keep only the pins needed to find the original decisions. The worker
+// checkpoints own the reviewed patches and validate them again on resume.
+const savedBatch = z.object({
+  tree: z.string(),
+  submodules: z.string(),
+  commits: z.array(z.string()),
+});
 
-/** Continue a stopped local batch after the patches it already applied.
- * Checkpoints depend on the tree that a finding started from, and every patch
- * changes it. Keep the results so far together with the tree they lead to. */
 export async function openPatchBatch(
-  repository: string,
+  input: PatchSettings & { findings: string[]; runtimeDigest: string },
+  environment: NodeJS.ProcessEnv,
   git: PatchGit,
   worktree: PatchGit,
   snapshot: () => Promise<string>,
-  options: Record<string, unknown>,
-  environment: NodeJS.ProcessEnv,
-  signal: AbortSignal,
 ) {
+  const { signal, ...settings } = input;
+  const { repository, findings, runtimeDigest } = settings;
   const host = await patchHost(repository, environment, signal);
-  const current = await snapshot();
-  const submodules = await snapshotSubmodules(
-    repository,
-    await git(["ls-tree", "-r", "-z", current]),
-    signal,
-  );
+  const parent = await git(["rev-parse", "--revs-only", "HEAD"]);
   const directory = await host.checkpointDirectory(
     canonicalDigest({
-      ...options,
+      ...settings,
       version: VERSION,
-      repository,
-      submodules: submodules.fingerprint,
+      parent,
       flow,
     }),
   );
   const path = join(directory, "batch.json");
-  const text = await readRegularInputFile(path, null).catch(nullIfMissingFile);
-  const saved = savedBatch.parse(JSON.parse(text ?? "null"));
+  const commits: string[] = [];
   const results: Awaited<ReturnType<typeof applyMultiPassWinner>>[] = [];
-  // The trees of the earlier run are gone. Undo its patches in the private
-  // index to recover them.
-  let after = current;
-  if (saved?.tree === current) {
-    await worktree(["read-tree", current]);
-    for (const result of saved.results.reverse()) {
-      if (result.status !== "accepted") {
-        results.unshift(result);
-        continue;
-      }
+  const batch = {
+    commits,
+    results,
+    save: (tree: string, submodules: string) =>
+      writeAtomicJson(path, { tree, submodules, commits }),
+    finish: () => rm(path, { force: true }),
+  };
+
+  const text = await readRegularInputFile(path, null).catch(nullIfMissingFile);
+  if (text === null) return batch;
+  const saved = savedBatch.parse(JSON.parse(text));
+  if (saved.tree !== (await snapshot())) return batch;
+  const submodules = await snapshotSubmodules(
+    repository,
+    await git(["ls-tree", "-r", "-z", saved.tree]),
+    signal,
+  );
+  if (saved.submodules !== submodules.fingerprint) return batch;
+
+  // Rebuild the temporary trees in the private index, leaving local edits
+  // and staging alone. Each recovered tree must match its worker's pin.
+  let after = saved.tree;
+  await worktree(["read-tree", after]);
+  for (let i = saved.commits.length - 1; i >= 0; i--) {
+    const commit = saved.commits[i]!;
+    const result = await runMultiPassWorker(
+      { ...input, commit, submodules, finding: findings[i]! },
+      runtimeDigest,
+      environment,
+      undefined,
+    );
+    if (result.status === "accepted") {
       await worktree(
         ["apply", "--reverse", "--cached", "--whitespace=nowarn", "-"],
         result.candidate.output.patch,
       );
-      const before = await worktree(["write-tree"]);
-      results.unshift({ ...result, before, after, submodules });
-      after = before;
     }
+    const before = await worktree(["write-tree"]);
+    if ((await pinTree(git, before, parent)) !== commit)
+      throw new CodexSecurityError(
+        "Saved batch differs from the reviewed tree.",
+      );
+    commits[i] = commit;
+    results[i] =
+      result.status === "accepted"
+        ? { ...result, before, after, submodules }
+        : result;
+    after = before;
   }
-  return {
-    results,
-    save: (tree: string) => writeAtomicJson(path, { tree, results }),
-    finish: () => rm(path, { force: true }),
-  };
+  return batch;
 }
