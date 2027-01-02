@@ -345,6 +345,8 @@ export function failDeepScan(
   const scan = db
     .prepare(
       `SELECT s.status, s.canceled_at, s.recipe_json IS NULL AS plugin, s.seal_manifest_digest, json_quote(s.failure_message) AS failure,
+    s.target_snapshot_digest IS NOT NULL AND (s.target_revision='unversioned'
+      OR json_type(s.source_scopes_json,'$.resumeDigest')='text') AS verifiable,
     json_quote(r.error_message) AS original FROM scans s JOIN deep_scan_runs r ON r.scan_id=s.id WHERE s.id=?`,
     )
     .get(scanId)!;
@@ -414,8 +416,9 @@ export function failDeepScan(
     !scan.seal_manifest_digest &&
     !manifestPath
   ) {
-    // A concurrent permanent worker failure takes precedence.
-    if (!original) {
+    // Older Git scans lack the raw snapshot required to resume. Publish
+    // their saved work, as for a concurrent permanent worker failure.
+    if (!original && scan.verifiable) {
       db.prepare(
         "UPDATE deep_scan_runs SET status='interrupted',error_message=?,updated_at=? WHERE scan_id=?",
       ).run(message, now, scanId);
