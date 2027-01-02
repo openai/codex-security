@@ -50,6 +50,9 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
           "https://example.org/owner/release/releases/download/v1.2.3/release-1.2.3.tgz",
       },
       "node_modules/range": { version: "^1.2.3" },
+      "node_modules/url": {
+        version: "https://example.org/url/-/url-1.0.0.tgz",
+      },
     },
     dependencies: version === 2 ? { alias: { version: "1.2.3" } } : undefined,
   });
@@ -61,6 +64,102 @@ test.each([2, 3])("npm v%i reads aliases and nested bundles", (version) => {
     { ecosystem: "npm", name: "@lib/decoder", version: "3.1.0" },
   ]);
 });
+
+function tarball(path: string, resolved?: string | false) {
+  return { version: "https://example.org/" + path, resolved };
+}
+
+test("npm v1 reads a release from a registry tarball URL in the version", () => {
+  const lock = JSON.stringify({
+    lockfileVersion: 1,
+    dependencies: {
+      esprima: tarball("esprima/-/esprima-4.0.0.tgz"),
+      "@lib/codec": {
+        version: "http://example.org/npm/@lib/codec/-/codec-2.0.0-rc.1.tgz",
+      },
+      fetch: tarball("@lib/fetch/-/fetch-2.6.7.tgz"),
+      "@lib/cdn": {
+        version:
+          "https://cdn.npmmirror.com/packages/@lib%2Fcdn/1.2.3/cdn-1.2.3.tgz",
+      },
+      "@lib/mirror": tarball("@lib/mirror/download/@lib/mirror-1.2.3.tgz"),
+      scoped: tarball("@lib/%2e/parser/-/parser-1.0.0.tgz"),
+      repeated: tarball("@lib/tool/-/@lib/tool-1.2.3.tgz"),
+      encoded: tarball("%40scope%2Fmod/-/%40scope%2Fmod-1.2.3.tgz"),
+      same: tarball(
+        "@lib%2Fcodec/-/codec-1.2.3.tgz",
+        "https://example.org/@lib%2Fcodec/-/codec-1.2.3.tgz",
+      ),
+      prefix: tarball("@tenant%2Froot/mod/-/mod-1.2.3.tgz"),
+      wrongScope: tarball("%40scope%2Fmod/-/%40fork%2Fmod-1.2.4.tgz"),
+      conflicting: tarball("@lib/tool/-/@fork/tool-1.2.4.tgz"),
+      traversal: tarball("mod/@fork%2F../-/mod-1.0.0.tgz"),
+      malformed: tarball("%%34%30lib/tool/-/tool-1.2.5.tgz"),
+      ambiguous: tarball("@fork//codec/-/codec-1.0.0.tgz"),
+      invalid: { version: "https://bad host/invalid/-/invalid-1.0.0.tgz" },
+      remote: tarball("remote-1.0.0.tgz"),
+      other: tarball("build/-/other-1.0.0.tgz"),
+      archive: tarball("build/download/archive-1.0.0.tgz"),
+    },
+  });
+  expect(lockfileParser("package-lock.json")!(lock)).toEqual([
+    { ecosystem: "npm", name: "esprima", version: "4.0.0" },
+    { ecosystem: "npm", name: "@lib/codec", version: "2.0.0-rc.1" },
+    { ecosystem: "npm", name: "@lib/fetch", version: "2.6.7" },
+    { ecosystem: "npm", name: "@lib/cdn", version: "1.2.3" },
+    { ecosystem: "npm", name: "@lib/mirror", version: "1.2.3" },
+    { ecosystem: "npm", name: "@lib/parser", version: "1.0.0" },
+    { ecosystem: "npm", name: "@lib/tool", version: "1.2.3" },
+    { ecosystem: "npm", name: "@scope/mod", version: "1.2.3" },
+    { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
+  ]);
+});
+
+test("npm v1 uses the same registry layouts as resolved tarballs", () => {
+  const parse = lockfileParser("package-lock.json")!;
+  for (const [name, path] of [
+    ["mod", "%6Dod/-/%6Dod-1.2.3.tgz"],
+    ["mod", "mod/-/mod-1.%32.3.tgz"],
+    ["@scope/mod", "%40scope%2Fmod/-/1.2.3/mod-1.2.3.tgz"],
+    ["@scope/mod", "@scope/mod/-/1.2.4/mod-1.2.3.tgz"],
+    ["mod", "mod/%252D/mod-1.2.3.tgz"],
+  ] as const) {
+    const alias = tarball(path);
+    const legacy = { dependencies: { alias } };
+    const packages = {
+      "node_modules/alias": { name, version: "1.2.3", resolved: alias.version },
+    };
+    expect(parse(JSON.stringify(legacy)), path).toEqual(
+      parse(JSON.stringify({ packages })),
+    );
+  }
+});
+
+test.each(["package-lock.json", "npm-shrinkwrap.json"])(
+  "npm v1 recovers nested tarball versions with empty resolutions in %s",
+  (filename) => {
+    const lock = JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: {
+        bundle: {
+          version: "1.0.0",
+          dependencies: {
+            alias: tarball("%40lib/codec/-/codec-1.2.3.tgz", false),
+            other: tarball("@lib%2fcodec/-/codec-1.2.4.tgz", ""),
+          },
+        },
+        git: tarball("git/-/git-1.0.0.tgz", "git+https://example.org/fork"),
+        file: tarball("file/-/file-1.0.0.tgz", "file:local.tgz"),
+        build: tarball("build/-/artifacts/build-1.0.0.tgz", false),
+      },
+    });
+    expect(lockfileParser(filename)!(lock)).toEqual([
+      { ecosystem: "npm", name: "bundle", version: "1.0.0" },
+      { ecosystem: "npm", name: "@lib/codec", version: "1.2.3" },
+      { ecosystem: "npm", name: "@lib/codec", version: "1.2.4" },
+    ]);
+  },
+);
 
 test("npm and pnpm require the npmmirror CDN host and the locked release", () => {
   const cdn = "https://cdn.npmmirror.com/packages";

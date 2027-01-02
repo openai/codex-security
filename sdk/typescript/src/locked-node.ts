@@ -5,22 +5,25 @@ import { packageRelease } from "./installed-metadata.js";
 import { asRecord, isRecord } from "./record.js";
 
 // Decode unreserved characters and npm's scope marker in one pass.
-// Leave separators and percent signs encoded to preserve path boundaries.
-function registryPath(path: string) {
-  return path.replace(/%[0-9a-f]{2}|%/giu, (escape) => {
+function registryPath(path: string, name?: string) {
+  const decoded = path.replace(/%[0-9a-f]{2}|%/giu, (escape) => {
     // Keep a stray percent literal so %%32f cannot become a scope separator.
     if (escape === "%") return "%25";
     const char = String.fromCharCode(parseInt(escape.slice(1), 16));
     return /[a-z0-9._~@-]/iu.test(char) ? char : escape;
   });
+  // Only expand the locked name. Splitting a mirror prefix can hide a scope.
+  if (!name?.startsWith("@")) return decoded;
+  return decoded
+    .replaceAll(name.replace("/", "%2f"), name)
+    .replaceAll(name.replace("/", "%2F"), name);
 }
 
 // Private tarball servers can use the same generic packages/ layout.
-function matchesNpmmirror(url: string, { name, version }: PackagePin) {
-  const cdn = URL.parse(url);
+function matchesNpmmirror(cdn: URL | null, { name, version }: PackagePin) {
   return (
     cdn?.host === "cdn.npmmirror.com" &&
-    registryPath(cdn.pathname) ===
+    registryPath(cdn.pathname, name) ===
       `/packages/${name}/${version}/${posix.basename(name)}-${version}.tgz`
   );
 }
@@ -33,8 +36,9 @@ function registryTarball(url: unknown, pin: PackagePin) {
   // URL parsing resolves dot segments (including %2e) before checking the scope.
   const parsed = URL.parse(url);
   if (!parsed) return false;
-  const path = registryPath(parsed.pathname);
-  if (path.startsWith("/packages/") && matchesNpmmirror(url, pin)) return true;
+  const path = registryPath(parsed.pathname, pin.name);
+  if (path.startsWith("/packages/") && matchesNpmmirror(parsed, pin))
+    return true;
   const { name, version } = pin;
   const start = path.lastIndexOf(`/${name}/-/`);
   if (start < 0) return matchesCnpmTarball(path.slice(1), pin);
@@ -45,6 +49,26 @@ function registryTarball(url: unknown, pin: PackagePin) {
   return [version, version.split("+", 1)[0]!].some((release) =>
     matchesNpmTarball(tarball, name, release),
   );
+}
+
+// Old npm lockfiles can hold a registry tarball URL where the version
+// belongs. npm reads the release from the file name.
+function tarballRelease(key: string, url: unknown) {
+  if (typeof url !== "string" || !/^https?:\/\/[^?#]+$/u.test(url)) return;
+  const parsed = URL.parse(url);
+  if (!parsed || /%(?![0-9a-f]{2})/iu.test(parsed.pathname)) return;
+  // Infer a candidate without writing the decoded path back to the URL.
+  // A second URL parse could resolve new dot segments from an encoded slash.
+  const path = registryPath(parsed.pathname).replace(
+    /(\/@[^/]+?)%2f/giu,
+    "$1/",
+  );
+  const name =
+    /\/((?:@[^/]+\/)?[^/]+)\/-\/(?:[^/]+\/)?[^/]+$/u.exec(path)?.[1] ?? key;
+  const prefix = posix.basename(name) + "-";
+  const version = posix.basename(path, ".tgz").slice(prefix.length);
+  const [pin] = packageRelease("npm", { name, version });
+  if (pin && registryTarball(url, pin)) return pin;
 }
 
 export function npmPackages(text: string) {
@@ -67,10 +91,12 @@ export function npmPackages(text: string) {
           typeof version === "string"
             ? /^npm:(.+)@([^@]+)$/u.exec(version)
             : null;
-        const [pin] = packageRelease("npm", {
+        const [declared] = packageRelease("npm", {
           name: alias?.[1] ?? pkg["name"] ?? name,
           version: alias?.[2] ?? version,
         });
+        const pin =
+          declared ?? (legacy ? tarballRelease(name, version) : undefined);
         // npm 6 can write false when there is no tarball URL.
         const url = pkg["resolved"];
         if (pin && (!url || registryTarball(url, pin))) pins.push(pin);
@@ -107,7 +133,7 @@ function pnpmCdnPin(id: string, records: unknown[]) {
   const url = id.slice(at + 1);
   const version = asRecord(records[0])?.["version"];
   const [pin] = packageRelease("npm", { name, version });
-  if (!pin || !matchesNpmmirror(url, pin)) return;
+  if (!pin || !matchesNpmmirror(URL.parse(url), pin)) return;
   for (const record of records) {
     if (
       !isRecord(record) ||
