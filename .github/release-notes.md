@@ -1,37 +1,15 @@
-<!-- release-version: 0.17.0 -->
+<!-- release-version: 0.18.0 -->
 
 <!-- release-section: highlights:start -->
 
 ## Highlights
 
-`cs patch --mode multi-pass` now applies the best reviewed patch even if every candidate scores below 7/10. The CLI shows the score and the judge’s full feedback in the terminal and in draft pull or merge requests. The [multi-pass skill](https://github.com/openai/codex-security/blob/npm-v0.17.0/docs/multi-pass.md#propose-a-patch-in-the-plugin) returns the reviewed diff and leaves your checkout unchanged.
+If you run `cs patch` in standard mode (the default) or use `cs scan --patch`, check your installation before upgrading. The patch worker must be unable to overwrite its tools or configuration.
 
-- **Saved findings.** Run `cs findings show OCCURRENCE_ID` in a terminal to preview the validation method, outcome, evidence and limitations. Check the scan report for the full details.
-- **Dependency investigations.** Validation instructions now tell agents to follow multiline imports and distinguish runtime aliases from type-only imports. Resuming an investigation preserves pending service lookups and the project each file belongs to.
-- **Finding evidence.** Standard and Deep scans now ask reviewers to trace distinct inputs to the same operation, verify each claimed effect and flag unresolved parser behavior in the report. A grouped finding should explain how each input reaches the reported effect.
-- **Scan scope and recovery.** New local scans recognize exclusions when the same file has a different spelling on disk. Deep Scan respects Git ignore rules in selected directories and preserves worker errors during recovery. Stopped scans retain findings with non-Latin identifiers.
-- **Progress and cost.** Worker events count once as saved logs catch up. Component costs use recorded usage, and token totals too large to report accurately are omitted.
-
-<details>
-<summary>How version checks changed for NuGet, RubyGems and Packagist</summary>
-
-`cs validate` now uses each ecosystem’s version rules to check OSV advisory ranges and lists of affected releases.
-
-**Before and after.** In this example, the OSV advisory saved in `run.sqlite` covers every release of `NuGet:Example.Codec` before `6.0.0`. The command is unchanged.
-
-```sh
-echo '{"package":"NuGet:Example.Codec","version":"6.0.0-rc.1"}' |
-  cs validate session is-version-affected --state run.sqlite --json-stdin
-```
-
-| Version checked | `affected` in 0.16.0  | `affected` in 0.17.0 |
-| --------------- | --------------------- | -------------------- |
-| `6.0.0-rc.1`    | `null` (inconclusive) | `true`               |
-| `6.0.0`         | `null` (inconclusive) | `false`              |
-
-To assess exposure, verify which build ran and whether your application can reach the vulnerable code.
-
-</details>
+- **Patch results.** Snapshots use the selected Git worktree, even from a subdirectory. Patching stops if Git points to another checkout. If a batch stops before overlapping fixes can be rechecked, they’re marked `failed`.
+- **Dependency alerts.** Rerun `cs dependency alerts` for RubyGems or NuGet projects. OSV matching now catches affected platform-specific gems and NuGet prereleases that 0.17.0 could miss.
+- **Dependency findings.** The default severity rubric for Standard and Deep scans now asks reviewers to trace attacker input through the application and verify the impact on the affected build. A crash alone doesn’t establish control of the process or disruption of a shared service.
+- **Scan costs.** Slow progress updates no longer delay `--max-cost` checks when indexed usage is available. If Deep Scan hits the limit and saving is interrupted, `cs scans resume SCAN_ID` saves partial findings and reports the original failure without another model turn.
 
 <!-- release-section: highlights:end -->
 
@@ -39,10 +17,28 @@ To assess exposure, verify which build ran and whether your application can reac
 
 ## Upgrade notes
 
-**Breaking change for multi-pass automation.** In 0.16.0, the CLI withheld patches below 7/10. In 0.17.0, `accepted` can include a lower score. If your workflow depends on the old threshold, run [multi-pass patching](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/cli.md#choose-a-patch-mode) in a clean, disposable checkout with `--json` and omit `--create-pr`. Check each accepted patch’s `score` and `feedback` before keeping or publishing the edits. To review a diff before applying it, use the plugin skill or the [resumable workflow](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/hosted-remediation.md#resumable-patches).
+**Breaking change for standard patches.** Install Codex Security, its bundled Codex and Node outside the checkout and any other directory the worker can write to, including shared `/tmp` when enabled. In Git checkouts, keep Git and its helpers outside writable directories too. If set, `CODEX_CLI_PATH` must resolve to the bundled native Codex executable directly or through its npm launcher. Scan-only and multi-pass runs are unaffected.
 
-- **Validation in CI.** Package reports distinguish a `blocked` investigation from `pending` checks that never started. Treat both as unresolved. The blocked advisory shows the reason and, when available, the affected scope and evidence.
-- **Automated patches.** `cs patch --create-pr` stops before pushing if GitHub or GitLab returns incomplete review data or a full page of 100 results without a match for the source project and commit. Inspect the branch’s open pull or merge requests before publishing the saved commit manually.
-- **GitHub Enterprise Server.** If you use `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN` for [draft patch reviews](https://github.com/openai/codex-security/blob/npm-v0.17.0/sdk/typescript/docs/cli.md#create-or-resume-a-draft-pull-request), set `GH_HOST` to the push host and HTTPS port or use a host-qualified `GH_REPO`.
+On Unix, switch from `./node_modules/.bin/cs` to a global installation. Set `VERSION` to the release you’re deploying and run this from the checkout.
+
+```sh
+npm install -g --include=optional "@openai/codex-security@${VERSION:?}" &&
+  prefix=$(npm prefix -g) &&
+  unset CODEX_CLI_PATH &&
+  "$prefix/bin/cs" patch ./finding.md
+```
+
+- **Patch runners.** Keep Codex homes and operator configuration outside writable directories. Use the built-in `workspace-write` policy. List extra directories in `sandbox_workspace_write.writable_roots` before starting a batch. A later request for broader access stops the batch. `TMPDIR`, `TEMP` and `TMP` alone no longer grant writes. See [sandbox setup for stored logins, CI, Windows and containers](https://github.com/openai/codex-security/blob/31a2670cf56183d064b06a4a704995d3781e2ec0/sdk/typescript/docs/cli.md#standard-patch).
+- **File inputs.** Pass external findings, prompts, context and schemas by their direct paths. Directory links that lead outside an enclosing checkout are rejected even when you run from a subdirectory.
+
+**Breaking change for MCP clients.** The CLI’s `info` tool now ignores client-supplied `config` and `c` arguments. Send `"arguments": {}`. To load a project file, set `CODEX_SECURITY_PROJECT_CONFIG` to its absolute path in the server environment and restart the server. Local `cs info --config FILE` and `cs info -c FILE` still work.
+
+**Breaking change for TypeScript SDK users.** Code that omits a target’s identity or accepts only some callback inputs may no longer type-check.
+
+- When calling `new DiffTarget`, supply both `base` and `head` for `refs` and omit `head` for `working_tree`. The factory methods keep their defaults.
+- For sealed scan targets and fixtures, check `target.kind`. Use `revision` for `git_revision` and `snapshotDigest` for snapshots.
+- Type executor, review runner and validation provider callbacks from their interfaces. Accept the full input union and narrow it inside the callback. Validation providers handle both strings and objects. Batch callbacks receive readonly arrays.
+
+See the [TypeScript migration guide](https://github.com/openai/codex-security/blob/33fa4bf03baa3d02a50eccc5427b46b5d51d8cf3/sdk/typescript/docs/sdk.md#migrating-typescript-targets-and-callbacks) for examples.
 
 <!-- release-section: upgrades:end -->
