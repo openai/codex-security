@@ -820,6 +820,20 @@ test.each(["C:/checkout", "//host/share/checkout"])(
       expect(at(access + member).source_finding_id).not.toBe(
         at(file, path + "!/lib/a.jar").source_finding_id,
       );
+
+      // Java metadata proves that a renamed symlink contains a repeated member.
+      const fullPath = path + member;
+      const locations = [
+        { path, fullPath, accessPath: access + member + member },
+      ];
+      const nested = {
+        virtualPath:
+          fullPath.replace("C:", "c:").replace("//host/share", "//HOST/SHARE") +
+          member,
+      };
+      expect(
+        project({ locations, metadata: nested }, root).source_finding_id,
+      ).toBe(at(file, fullPath + member).source_finding_id);
     }
     for (const outside of [root + "-other", root + "/.."])
       expect(at(outside + file).evidence.locations).toEqual([]);
@@ -1019,6 +1033,7 @@ test("aliased paths retain nested members beyond the known parent", () => {
     ["dist/app.war", "dist/app.war", "!/a.jar", "!/a.jar"],
     ["dist/app.war", path, "!/a.jar", "!/a.jar"],
     ["dist!/app.war", path, "!/a.jar", "!/b.jar"],
+    ["dist!/a.jar.bak!/alias.war", path, "!/a.jar", "!/b.jar"],
     ["dist/app.war", path, ":lib/a.jar", "!/b.jar"],
   ] as const) {
     const accessPath = "/" + outer + member + nested;
@@ -1032,6 +1047,14 @@ test("aliased paths retain nested members beyond the known parent", () => {
     expect(row.evidence.locations?.[0]?.path).toBe(outer);
     expect(row.source_finding_id).toBe(complete.source_finding_id);
   }
+  const outer = "dist!/a.jar!/alias.war";
+  const chain = "!/a.jar!/b.jar";
+  const accessPath = "/" + outer + chain;
+  const locations = [{ path, accessPath, fullPath: path + "!/a.jar" }];
+  const metadata = { virtualPath: path + chain };
+  expect(
+    project({ locations, metadata }, "/checkout").evidence.locations,
+  ).toEqual([{ path: outer, line: null }]);
 });
 
 test("Java archive paths keep drive prefixes and members out of checkout locations", () => {

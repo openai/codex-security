@@ -230,6 +230,7 @@ function parseSource(source: unknown) {
     windowsNames: boolean,
     declaredFile: string | null,
     metadata: string,
+    virtual: string,
   ) {
     const { path, accessPath, fullPath } = record(value, "Grype location");
     const physical = nativePath(text(path) ?? "", windowsNames);
@@ -266,6 +267,20 @@ function parseSource(source: unknown) {
       namesArchive(unroot(access), fullOuter)
     )
       access = unroot(access);
+    // Java metadata can prove the complete chain when a renamed alias
+    // or a nested member repeats the name of the parent archive.
+    if (
+      virtual &&
+      fullMember &&
+      accessParts.member === undefined &&
+      access.includes(fullMember + "!/")
+    ) {
+      const chain = splitArchive(virtual, windowsNames, javaBoundary, [
+        raw,
+      ]).member;
+      if (chain?.startsWith(fullMember + "!/") && access.endsWith(chain))
+        accessParts.member = chain;
+    }
     const tail = scanRelative
       ? access.slice(resolved.length + 1)
       : (accessParts.member ?? suffixOf(access, member, full));
@@ -324,7 +339,9 @@ function parseSource(source: unknown) {
         : null;
     const metadata = filesystemPath(nativePath(virtual, windowsNames));
     const rows = values
-      .map((value) => location(value, java, windowsNames, file, metadata))
+      .map((value) =>
+        location(value, java, windowsNames, file, metadata, virtual),
+      )
       .filter((v) => v !== undefined);
     // A file scan supplies its own outer path, even in a sparse SBOM.
     if (file && !rows.length)
@@ -595,6 +612,9 @@ function archivePaths(
         if (start >= 0) return name.slice(start + prefix.length);
       }
       if (sameTail) return member;
+      // An alias can rename the file itself, even below a literal "!/".
+      const start = name.indexOf(parent);
+      if (start >= 0) return name.slice(start);
     }
     // The checkout can contain a literal "!/", or the full name can
     // omit the resolved root (including in an image with no checkout).
