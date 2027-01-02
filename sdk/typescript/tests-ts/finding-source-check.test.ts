@@ -28,12 +28,12 @@ const assessment = {
   evidence: [evidence],
 };
 
-async function fixture(count = 1) {
+async function fixture(count = 1, source: string | Buffer = "lookup(id);\n") {
   const repo = await temporaryDirectory();
   const root = join(repo, service);
   initGitFixture(repo, {
     [path]: "checkOwner(id);\nlookup(id);\n",
-    [`${service}/${path}`]: "lookup(id);\n",
+    [`${service}/${path}`]: source,
     [`${service}/router.ts`]: "route(api);\n",
   });
   await writeJson(
@@ -55,8 +55,11 @@ async function fixture(count = 1) {
   return { repo, root, validate };
 }
 
-test("nested findings use the caller's source root and share one Git blob across the batch", async () => {
-  const { repo, root, validate } = await fixture(20);
+test("nested findings share one Git blob across the batch even when the cited line uses Latin-1", async () => {
+  const { repo, root, validate } = await fixture(
+    20,
+    Buffer.from("lookup(id); // café\n", "latin1"),
+  );
   // A different service's changes are outside this search.
   await writeFile(join(repo, path), "unrelated();\n");
   const assessments = Array.from({ length: 20 }, (_, index) => ({

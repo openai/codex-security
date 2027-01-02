@@ -129,7 +129,7 @@ export async function readDependencyGitSource(
 
 type SourceRange = { path: string; startLine: number; endLine: number };
 
-function sourceLines(bytes: Buffer, range: SourceRange) {
+function sourceLineOffsets(bytes: Buffer, range: SourceRange) {
   if (
     !Number.isSafeInteger(range.startLine) ||
     !Number.isSafeInteger(range.endLine) ||
@@ -139,7 +139,7 @@ function sourceLines(bytes: Buffer, range: SourceRange) {
     throw new CodexSecurityError(
       "Expected a one-based source range in ascending order.",
     );
-  // Git line boundaries are LF bytes. Other lines can use another source encoding.
+  // Git counts LF bytes regardless of the source encoding.
   let start = 0;
   let end = 0;
   let endLine = 0;
@@ -153,11 +153,7 @@ function sourceLines(bytes: Buffer, range: SourceRange) {
     throw new CodexSecurityError(
       "Source range starts past the end of the Git file.",
     );
-  const excerpt = new TextDecoder("utf-8", {
-    fatal: true,
-    ignoreBOM: true,
-  }).decode(bytes.subarray(start, end));
-  return { startLine: range.startLine, endLine, excerpt };
+  return { start, end, endLine };
 }
 
 export async function readDependencySourceCitation(
@@ -166,18 +162,20 @@ export async function readDependencySourceCitation(
   range: SourceRange,
   signal?: AbortSignal,
 ) {
-  const { bytes, path, blob } = await readDependencyGitSource(
+  const { bytes, ...source } = await readDependencyGitSource(
     repository,
     commit,
     range.path,
     signal,
   );
+  const { start, end, endLine } = sourceLineOffsets(bytes, range);
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   return {
-    path,
-    commit,
-    blob,
+    ...source,
     contentSha256: hash("sha256", bytes),
-    ...sourceLines(bytes, range),
+    startLine: range.startLine,
+    endLine,
+    excerpt: utf8.decode(bytes.subarray(start, end)),
   };
 }
 
@@ -238,7 +236,7 @@ export function createFindingSourceCheck(
             `Cited source ${path} differs from Git commit ${commit}.`,
           );
         for (const range of citations) {
-          if (sourceLines(bytes, range).endLine !== range.endLine)
+          if (sourceLineOffsets(bytes, range).endLine !== range.endLine)
             throw new CodexSecurityError(
               `Citation extends past the end of ${path}.`,
             );
