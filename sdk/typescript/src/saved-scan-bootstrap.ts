@@ -8,7 +8,7 @@ import type { JsonValue } from "./config.js";
 import { environmentEntry } from "./auth.js";
 import { inspectTrustedExecutable } from "./trusted-executable.js";
 import { access } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve, sep, toNamespacedPath } from "node:path";
 import {
   gitHistoryIdentity,
   gitMarkerRoot,
@@ -318,6 +318,24 @@ export async function readRegisteredScanAuthority(
       throw new CodexSecurityError("Invalid saved bulk scan recipe.");
     return { ...scan, recipe };
   });
+}
+
+/** Include deleted outputs and the extended paths used by older Windows scans. */
+export async function registeredScanLookup(
+  parent: string,
+  environment: ProcessEnvironment,
+) {
+  const directories = await readExistingSnapshot(environment, (database) => {
+    if (!tableColumns(database, "scans").has("scan_dir")) return [];
+    return readRows<{ scan_dir: string }>(
+      database,
+      "SELECT scan_dir FROM scans WHERE instr(scan_dir, ?) = 1 OR instr(scan_dir, ?) = 1",
+      parent + sep,
+      toNamespacedPath(parent) + sep,
+    );
+  });
+  const paths = new Set(directories?.map((row) => row.scan_dir));
+  return (dir: string) => paths.has(dir) || paths.has(toNamespacedPath(dir));
 }
 
 export type RegisteredScan = { id: string; options: WorkbenchCommandOptions };

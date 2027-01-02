@@ -5,10 +5,12 @@ import {
   cp,
   mkdir,
   readFile,
+  rename,
+  rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, toNamespacedPath } from "node:path";
 import { PLUGIN_ROOT as pluginRoot } from "./plugin-root.js";
 import {
   loadContract,
@@ -149,6 +151,61 @@ async function fixture(
     runs: () => runs,
   };
 }
+
+test("a new campaign skips only the recorded attempts of a deleted one", async () => {
+  const campaign = await fixture();
+  const { options, ledger, root } = campaign;
+  const artifacts = join(options.outputDir, "artifacts", "repo");
+  const moved = join(root, "moved");
+  for (const attempt of [1, 2, 3]) {
+    await campaign.expectCompleted();
+    expect(await results(ledger)).toMatchObject([
+      { attempt, outputDir: join(artifacts, `attempt-${attempt}`) },
+    ]);
+    await campaign.expectCompleted(1);
+    if (attempt === 1 && process.platform === "win32") {
+      using db = new Database(campaign.databasePath);
+      db.run("UPDATE scans SET scan_dir=? WHERE scan_dir=?", [
+        toNamespacedPath(campaign.scanDir),
+        campaign.scanDir,
+      ]);
+    }
+    if (attempt === 2) await rename(options.outputDir, moved);
+    else await rm(options.outputDir, { recursive: true });
+  }
+
+  // A crash after registration can leave an empty directory and no receipt.
+  await rename(moved, options.outputDir);
+  const second = join(artifacts, "attempt-2");
+  for (const empty of [false, true]) {
+    if (empty) {
+      await rm(second, { recursive: true });
+      await mkdir(second);
+    }
+    await rm(ledger);
+    expect(await runMultiscan({ ...options, maxAttempts: 2 })).toMatchObject({
+      completed: 0,
+      failed: 1,
+    });
+    expect(await results(ledger)).toMatchObject([
+      { attempt: 2, error: expect.stringContaining("--recover") },
+    ]);
+  }
+  expect(campaign.runs()).toBe(3);
+});
+
+test("a new campaign ignores inaccessible attempts from other repositories", async () => {
+  const { options, root, expectCompleted } = await fixture();
+  await expectCompleted();
+  await rm(options.outputDir, { recursive: true });
+  const other = await repository(root, "other");
+  await writeRepositoryTask(options.inputPath, "other", other);
+  const artifacts = join(options.outputDir, "artifacts");
+  await mkdir(artifacts, { recursive: true });
+  const old = join(artifacts, "repo");
+  await symlink(old, old, "junction");
+  await expectCompleted();
+});
 
 test("concurrent campaigns retain independent invocation authority during reuse and recovery", async () => {
   const ambientState = process.env["CODEX_SECURITY_STATE_DIR"];

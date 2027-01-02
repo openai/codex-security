@@ -109,6 +109,7 @@ import { workflowDigest, scanRequestDigest } from "./finding-workflow.js";
 import type { ScanResult } from "./result.js";
 import {
   readRegisteredScanAuthority,
+  registeredScanLookup,
   type RegisteredScanAuthority,
 } from "./saved-scan-bootstrap.js";
 import { explicitlyCanceled } from "./scan-executor.js";
@@ -661,6 +662,10 @@ async function runCampaign(
     return receiptTail;
   }
 
+  const isRegistered = await registeredScanLookup(
+    join(output, "artifacts"),
+    options.environment ?? process.env,
+  );
   let next = 0;
   const worker = async (
     security: Pick<CodexSecurity, "run" | "close">,
@@ -770,15 +775,14 @@ async function runCampaign(
         };
         try {
           // Looking up a sealed attempt needs no model budget.
-          const startAttempt = (saved?: ScanSettings) => {
+          const reserveBudget = (saved?: ScanSettings) => {
             const limits = saved
               ? batchScanBudget(pool && budget.maxCostUsd, saved)
               : budget;
             reservation = pool?.tryReserve(limits.maxCostUsd);
             if (pool && !reservation) throw new AttemptDeferred();
-            if (!saved) attempt = nextAttempt();
             const maxCostUsd = reservation?.maxCostUsd ?? limits.maxCostUsd;
-            progress(task.id, attempt, "started", { maxCostUsd });
+            if (saved) progress(task.id, attempt, "started", { maxCostUsd });
             return { ...limits, maxCostUsd };
           };
           const recover = async (): Promise<BulkAttemptResult | undefined> => {
@@ -795,7 +799,7 @@ async function runCampaign(
             const recovered = await options.recoverScan(scanDir, {
               ...options,
               scanId: registered.scanId,
-              startResume: startAttempt,
+              startResume: reserveBudget,
               pluginRoot:
                 options.config.pluginPath === undefined
                   ? undefined
@@ -836,13 +840,28 @@ async function runCampaign(
           if (!result) {
             resumeDir = undefined;
             options.signal?.throwIfAborted();
-            const limits = startAttempt();
+            const limits = reserveBudget();
+            attempt = nextAttempt();
             scanDir = attemptPath(attempt);
-            options.signal?.throwIfAborted();
-            if (options.recoverScan === undefined) {
-              await ensureOutputDirectory(artifactRoot);
-              await validateOutputDir(scanDir);
+            if (!options.recoverScan) await ensureOutputDirectory(artifactRoot);
+            // A new checkout cannot reuse a deleted campaign's registered path.
+            while (isRegistered(scanDir)) {
+              options.signal?.throwIfAborted();
+              // Registration can commit before the first artifact is written.
+              if (await lstat(scanDir).catch(nullIfMissingFile)) {
+                requiresRecovery = true;
+                throw new Error(
+                  `Bulk attempt directory is already registered: ${scanDir}.`,
+                );
+              }
+              attempt = nextAttempt();
+              scanDir = attemptPath(attempt);
             }
+            progress(task.id, attempt, "started", {
+              maxCostUsd: limits.maxCostUsd,
+            });
+            options.signal?.throwIfAborted();
+            if (!options.recoverScan) await validateOutputDir(scanDir);
             requireKnowledge();
             if (!options.recoverScan) {
               const destination = join(checkoutRoot, task.id);
@@ -987,10 +1006,13 @@ async function runCampaign(
             cost = error.costComplete ? error.cost : null;
             exhaustedBudget = true;
           }
-          requiresRecovery = error instanceof OutputDirectoryNotEmptyError;
-          failure = requiresRecovery
-            ? `Bulk attempt directory is not empty: ${scanDir}. Existing artifacts were preserved. Run the same bulk-scan command with --recover to recover interrupted scans or retry failed scans in new attempt directories.`
-            : errorMessage(error);
+          if (error instanceof OutputDirectoryNotEmptyError) {
+            requiresRecovery = true;
+            failure = `Bulk attempt directory is not empty: ${scanDir}. Existing artifacts were preserved.`;
+          } else failure = errorMessage(error);
+          if (requiresRecovery)
+            failure +=
+              " Run the same bulk-scan command with --recover to recover interrupted scans or retry failed scans in new attempt directories.";
         } finally {
           // A scoped receipt must durably record resolved aliases before
           // removing the checkout that resolved them.
