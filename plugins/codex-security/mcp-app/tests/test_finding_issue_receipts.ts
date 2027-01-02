@@ -91,6 +91,80 @@ for (const projectId of [null, "team-project"]) {
   );
 }
 
+test("GitHub receipts match host, owner and repository across case changes", async (t) => {
+  const { call, path, receipt, scanId } = await fixture(t);
+  const destination = {
+    type: "github-issue",
+    hostname: "GitHub.Example",
+    repository: "Team/Project",
+  };
+  const saved = {
+    ...receipt,
+    url: "https://GitHub.Example/Team/Project/issues/7",
+  };
+  const result = await call("record", { destination, receipts: [saved] });
+  assert.deepEqual(result.destination, destination);
+  const db = openRaw(t, path);
+  assert.equal(
+    db.prepare("SELECT destination_key FROM finding_issue_receipts").get()!
+      .destination_key,
+    '["github-issue","github.example","team/project"]',
+  );
+  const inspect = async (fields = {}) =>
+    (await call("inspect", { destination: { ...destination, ...fields } }))
+      .receipts;
+  assert.deepEqual(
+    await inspect({ hostname: "github.example", repository: "team/PROJECT" }),
+    [{ ...saved, scanId }],
+  );
+  assert.deepEqual(await inspect({ hostname: "other.example" }), []);
+  assert.deepEqual(await inspect({ repository: "other/project" }), []);
+  assert.deepEqual(await inspect({ repository: "team/other" }), []);
+  assert.deepEqual(await inspect({ type: "github-advisory" }), []);
+  // Unicode lowercasing also maps the Kelvin sign to ASCII k.
+  await call("record", {
+    destination: { ...destination, repository: "Team/Kit" },
+    receipts: [receipt],
+  });
+  assert.deepEqual(await inspect({ repository: "team/kit" }), []);
+});
+
+test("mixed-case GitHub receipts survive retries and enforce ownership across legacy collisions", async (t) => {
+  const { call, path, receipt, scanId } = await fixture(t);
+  const destination = {
+    type: "github-advisory",
+    hostname: "github.com",
+    repository: "team/PROJECT",
+  };
+  const record = (fields = {}) =>
+    call("record", { destination, receipts: [{ ...receipt, ...fields }] });
+  await record();
+  const db = openRaw(t, path);
+  db.exec(`UPDATE finding_issue_receipts
+    SET destination_key='["github-advisory","GitHub.com","Team/Project"]'`);
+  const inspect = async () => (await call("inspect", { destination })).receipts;
+  assert.deepEqual(await inspect(), [{ ...receipt, scanId }]);
+  const readback = { status: "verified" };
+  await record({ readback });
+  assert.deepEqual(await inspect(), [{ ...receipt, scanId, readback }]);
+
+  // Older writers could save the same receipt under both spellings.
+  await record({ operation: "reuse" });
+  db.exec(`UPDATE finding_issue_receipts SET operation='create',
+    destination_key='["github-advisory","github.com","team/PROJECT"]'
+    WHERE operation='reuse'`);
+  const failed = { status: "failed" };
+  await record({ readback: failed });
+  assert.deepEqual(await inspect(), [
+    { ...receipt, scanId, readback },
+    { ...receipt, scanId, readback: failed },
+  ]);
+
+  db.exec(`UPDATE finding_issue_receipts SET finding_id='another',
+    operation='reuse' WHERE id=1`);
+  await assert.rejects(record(), /already associated with another finding/);
+});
+
 test("invalid issue associations and unverified artifacts never create tracking state", async (t) => {
   const { call, path, receipt, scanDirectory } = await fixture(t);
   assert.equal((await call("inspect")).storeExists, false);
@@ -157,6 +231,7 @@ test("confirmed issues retain their URL and destination ownership across handoff
     { ...tracker, projectId: "another" },
     jira,
     { ...tracker, teamId: "another" },
+    { ...tracker, teamId: "équipe-EXAMPLE" },
   ]) {
     assert.deepEqual((await call("inspect", { destination })).receipts, []);
   }
@@ -184,5 +259,10 @@ test("confirmed issues retain their URL and destination ownership across handoff
     (await call("record", { destination: jira, receipts: [receipt] }))
       .receipts[0].issueIdentifier,
     receipt.issueIdentifier,
+  );
+  assert.deepEqual(
+    (await call("inspect", { destination: { ...jira, cloudId: "SITE" } }))
+      .receipts,
+    [],
   );
 });

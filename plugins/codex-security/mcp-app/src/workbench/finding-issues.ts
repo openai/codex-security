@@ -30,12 +30,6 @@ type Destination = z.infer<typeof sourceSchema>["destination"];
 type Source = Awaited<ReturnType<typeof loadSealedContract>>;
 
 function destinationKey(destination: Destination) {
-  const values = Object.values(destination);
-  if (!values.every(hasRequiredFindingText))
-    throw new Error(
-      "Finding issue destination fields must be nonempty strings.",
-    );
-  requireSqliteText(values);
   const { type } = destination;
   if (type === "linear")
     return JSON.stringify([
@@ -132,23 +126,19 @@ function storedReceipt(row: Record<string, SQLOutputValue>) {
   };
 }
 
-function inspect(
-  db: DatabaseSync,
-  destination: Destination,
-  key: string,
-  ids: Set<string>,
-) {
+function inspect(db: DatabaseSync, destination: Destination, ids: Set<string>) {
   const selection = JSON.stringify([...ids]);
   const filter =
     "AND finding_id IN (SELECT value FROM json_each(?)) ORDER BY id";
+  const collation = "hostname" in destination ? " COLLATE NOCASE" : "";
   const schema = tableColumns(db, "finding_issue_receipts");
   if (schema.size)
     return db
       .prepare(
         `SELECT ${projection(schema.has("handoff_only") ? "handoff" : "shared")}
-       FROM finding_issue_receipts WHERE destination_key=? ${filter}`,
+       FROM finding_issue_receipts WHERE destination_key=?${collation} ${filter}`,
       )
-      .all(key, selection)
+      .all(destinationKey(destination), selection)
       .map(storedReceipt);
   if (
     destination.type === "linear" &&
@@ -167,12 +157,29 @@ function inspect(
 function record(
   db: DatabaseSync,
   scanId: string,
-  key: string,
+  destination: Destination,
   receipts: z.infer<typeof receipt>[],
 ) {
   const now = timestamp();
-  const conflict = db.prepare(`SELECT 1 FROM finding_issue_receipts
-    WHERE destination_key=? AND external_id=? AND finding_id!=? LIMIT 1`);
+  const key = destinationKey(destination);
+  // SQLite lower() and NOCASE both fold ASCII. Collect GitHub spellings once
+  // per batch so ownership checks can use the case-sensitive issue index.
+  const githubKeys = `
+    SELECT lower(:key) AS canonical, json_group_array(spelling) AS selection
+    FROM (SELECT lower(:key) AS spelling UNION
+          SELECT destination_key FROM finding_issue_receipts
+          WHERE destination_key=:key COLLATE NOCASE)`;
+  const keys =
+    "hostname" in destination
+      ? db.prepare(githubKeys).get({ key })!
+      : { canonical: key, selection: JSON.stringify([key]) };
+  // Reject any conflicting owner, then prefer the exact spelling on retry.
+  const association = db.prepare(`
+    SELECT destination_key, finding_id!=? AS conflict,
+      occurrence_id=? AND operation=? AS retry
+    FROM finding_issue_receipts
+    WHERE destination_key IN (SELECT value FROM json_each(?)) AND external_id=?
+    ORDER BY conflict DESC, retry DESC, destination_key=? DESC, id LIMIT 1`);
   const save = db.prepare(`INSERT INTO finding_issue_receipts
     (scan_id, finding_id, occurrence_id, destination_key, external_id, external_url,
      operation, readback_json, handoff_only, created_at, updated_at)
@@ -184,7 +191,15 @@ function record(
       updated_at = excluded.updated_at
     RETURNING ${projection("handoff")}`);
   return receipts.map((r) => {
-    if (conflict.get(key, r.issueIdentifier, r.findingId))
+    const existing = association.get(
+      r.findingId,
+      r.occurrenceId,
+      r.operation,
+      keys.selection!,
+      r.issueIdentifier,
+      key,
+    );
+    if (existing?.conflict)
       throw new Error(
         "The issue identifier is already associated with another finding in this destination.",
       );
@@ -193,7 +208,7 @@ function record(
         scanId,
         r.findingId,
         r.occurrenceId,
-        key,
+        existing?.retry ? existing.destination_key! : keys.canonical!,
         r.issueIdentifier,
         r.url ?? null,
         r.operation,
@@ -257,7 +272,12 @@ export async function findingIssues(path: string, payload: unknown) {
   }
   const data = parsed.data;
   const { action, destination } = data;
-  const key = destinationKey(destination);
+  const values = Object.values(destination);
+  if (!values.every(hasRequiredFindingText))
+    throw new Error(
+      "Finding issue destination fields must be nonempty strings.",
+    );
+  requireSqliteText(values);
   let source: Source;
   try {
     const directory = resolvedPathText(
@@ -333,7 +353,7 @@ export async function findingIssues(path: string, payload: unknown) {
         opened = true;
         return transaction(db, "BEGIN", () => {
           if (data.requireHistory) requireHistory(db, source);
-          return { ...result, receipts: inspect(db, destination, key, ids) };
+          return { ...result, receipts: inspect(db, destination, ids) };
         });
       });
     } catch (error) {
@@ -351,9 +371,9 @@ export async function findingIssues(path: string, payload: unknown) {
   return withWorkbenchDatabase(path, {}, (db) => {
     return transaction(db, "BEGIN IMMEDIATE", () => {
       if (data.requireHistory) requireHistory(db, source);
-      return action === "prepare"
-        ? result
-        : { ...result, receipts: record(db, scanId, key, data.receipts!) };
+      if (action === "prepare") return result;
+      const receipts = record(db, scanId, destination, data.receipts!);
+      return { ...result, receipts };
     });
   });
 }
