@@ -77,7 +77,6 @@ import {
   parseDependencyDepthCounts,
   parseDependencyInventory,
   parseDependencyGraphSetup,
-  requireDependencyGraph,
   reusableDependencyGraph,
   sameDependencyGraphSetup,
   saveDependencyGraphSetup,
@@ -109,7 +108,7 @@ import {
   type ScanSettings,
   type ScanPromptSettings,
 } from "./scan-settings.js";
-import { resolveScanPrompts } from "./prompt-files.js";
+import { readRegularInputFile, resolveScanPrompts } from "./prompt-files.js";
 export { SCAN_AUTH_MODES } from "./scan-settings.js";
 export type { DeepScanOptions, ScanAuthMode } from "./scan-settings.js";
 import {
@@ -351,6 +350,7 @@ export interface ScanOptions extends ScanSettings {
 export interface DependencyCalculationOptions extends Pick<
   ScanOptions,
   | "auth"
+  | "safetyIdentifier"
   | "target"
   | "outputDir"
   | "archiveExisting"
@@ -822,11 +822,12 @@ export class CodexSecurity {
         throwIfAborted(signal);
         if (requestedGraphPath !== undefined) {
           try {
-            return await reusableDependencyGraph(
+            const { result } = await reusableDependencyGraph(
               requestedGraphPath,
               setup,
               signal,
             );
+            return result;
           } catch (error) {
             throwIfAborted(signal);
             notifyObserver(
@@ -1019,13 +1020,17 @@ export class CodexSecurity {
         }
         const depthCounts = parseDependencyDepthCounts(parsedResponse);
         const dependencies = parseDependencyInventory(parsedResponse);
-        await requireDependencyGraph(dependencyGraphPath);
+        const graph = await readRegularInputFile(
+          dependencyGraphPath,
+          setup.repository,
+        );
         const currentSetup = await inspect();
         if (sameDependencyGraphSetup(setup, currentSetup)) {
           await saveDependencyGraphSetup(
             dependencyGraphPath,
             setup,
             depthCounts,
+            graph,
             signal,
             dependencies,
           );
@@ -4717,6 +4722,9 @@ function scanPrompt(
       ? "within the selected paths"
       : "across the repository";
   const customValidation = discoveryPrompt !== undefined;
+  const instructions = additionalPrompt?.trim()
+    ? ["Additional scan instructions:", additionalPrompt]
+    : [];
   if (dependencyArtifactScan) {
     return [
       `Use the installed $codex-security:${skillName} skill at "$CODEX_SECURITY_PLUGIN_ROOT/skills/${skillName}/SKILL.md" only for static analysis.`,
@@ -4733,6 +4741,7 @@ function scanPrompt(
           ]
         : []),
       targetInstruction(target, python),
+      ...instructions,
     ].join("\n");
   }
 
@@ -4828,9 +4837,7 @@ function scanPrompt(
         : [
             "Use record_codex_security_scan_draft and complete_codex_security_scan as directed by the selected skill; the workbench owns authoritative metadata, finalization, report generation, and sealing.",
           ]),
-    ...(additionalPrompt?.trim()
-      ? ["Additional scan instructions:", additionalPrompt]
-      : []),
+    ...instructions,
   ].join("\n");
 }
 

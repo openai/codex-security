@@ -5724,9 +5724,14 @@ export async function main(
           message: "--patch cannot be combined with --dry-run.",
         })
         .refine(
-          (options) => !options.mock || (!options.dryRun && !options.patch),
+          (options) =>
+            !options.mock ||
+            (!options.dryRun &&
+              !options.patch &&
+              !options.calculateDependencies),
           {
-            message: "--mock cannot be combined with --dry-run or --patch.",
+            message:
+              "--mock cannot be combined with --dry-run, --patch, or --calculate-dependencies.",
           },
         ),
       examples: [
@@ -8308,6 +8313,7 @@ async function executeScan(
   let lastWorkerUpdate = "";
   let lastProgressUpdate = "";
   let dependencyPackageProgress: string | null = null;
+  const packageTotals = new Map<string, number>();
   let workerCapacity: { planned: number; started: number } | null = null;
   let fileProgress: ScanProgress | null = null;
   let runningCost: Readonly<ScanCost> | null = null;
@@ -8828,6 +8834,16 @@ async function executeScan(
         progress?.startTimer(runningMessage());
       },
       onActivity: (activity) => {
+        const packageProgress = activity.dependencyProgress;
+        if (packageProgress) {
+          const { jobId, packagesTotal } = packageProgress;
+          // A poll can omit packages that have not started.
+          packageProgress.packagesTotal = Math.max(
+            packagesTotal,
+            packageTotals.get(jobId) ?? 0,
+          );
+          packageTotals.set(jobId, packageProgress.packagesTotal);
+        }
         if (dashboard !== null) {
           dashboard.record(activity);
           if (activity.paths.length > 0 && phase === "preflight")
@@ -8848,12 +8864,16 @@ async function executeScan(
           progress?.startTimer(runningMessage());
           return;
         }
-        const packageProgress = activity.dependencyProgress;
         if (packageProgress === undefined) return;
         const counts = [
           `Packages: ${packageProgress.packagesCompleted.toLocaleString("en-US")}/${packageProgress.packagesTotal.toLocaleString("en-US")}`,
           `Cached: ${packageProgress.packagesCached.toLocaleString("en-US")}`,
           `Failed: ${packageProgress.packagesFailed.toLocaleString("en-US")}`,
+          ...(packageProgress.packagesPartial
+            ? [
+                `Partial: ${packageProgress.packagesPartial.toLocaleString("en-US")}`,
+              ]
+            : []),
           ...(packageProgress.packagesActive === 0
             ? []
             : [
@@ -8974,6 +8994,7 @@ async function executeScan(
       dependencyCalculation = await security.calculateDependencies(repository, {
         target,
         auth,
+        safetyIdentifier: options.safetyIdentifier,
         dependencyGraphPath: options.dependencyGraphPath,
         outputDir: options.outputDir,
         archiveExisting: options.archiveExisting,

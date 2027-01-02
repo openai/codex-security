@@ -332,20 +332,23 @@ try {
     );
   }
 
+  const dependency = {
+    ecosystem: "npm",
+    registry: "https://registry.npmjs.org",
+    package: "@example/dependency",
+    oldVersion: "1.161.9",
+    newVersion: "1.161.12",
+  };
   const submitted = await submitDependencyScan(
     {
       dependencies: [
         {
-          ecosystem: "npm",
-          registry: "https://registry.npmjs.org",
-          package: "@example/dependency",
-          oldVersion: "1.161.9",
-          newVersion: "1.161.12",
+          ...dependency,
           repositoryPath: "/private/first-party/repository",
         },
         {
           ecosystem: "pypi",
-          registry: "https://pypi.org",
+          registry: "https://pypi.org:443",
           package: "example-python-dependency",
           oldVersion: null,
           newVersion: "1.82.8",
@@ -379,7 +382,7 @@ try {
       },
       {
         ecosystem: "pypi",
-        registry: "https://pypi.org",
+        registry: "https://pypi.org:443",
         package: "example-python-dependency",
         old_version: null,
         new_version: "1.82.8",
@@ -391,6 +394,36 @@ try {
     false,
   );
   assert.equal(JSON.stringify(requests[0].body).includes("first-party"), false);
+
+  const replyWith = (body) => ({
+    codexHome,
+    fetchImplementation: async () => Response.json(body),
+  });
+  for (const registry of [
+    "http://example.org",
+    "https://example.org/project",
+    "https://example.org/project/..",
+  ]) {
+    await assert.rejects(
+      submitDependencyScan(
+        { dependencies: [{ ...dependency, registry }] },
+        replyWith(submitted),
+      ),
+      /registry origin/,
+    );
+  }
+  for (const reply of [{}, { job_id: "invalid" }]) {
+    await assert.rejects(
+      submitDependencyScan({ dependencies: [dependency] }, replyWith(reply)),
+      /invalid dependency scan response/,
+    );
+  }
+  for (const reply of [submitted, { job_id: "dps_other" }]) {
+    await assert.rejects(
+      getDependencyScan("dps_other", replyWith(reply)),
+      /invalid dependency scan status response/i,
+    );
+  }
 
   const status = await getDependencyScan("dps_123", { baseUrl, codexHome });
   assert.deepEqual(status, {
@@ -483,15 +516,7 @@ try {
 
   const submittedWithModelSettings = await submitDependencyScan(
     {
-      dependencies: [
-        {
-          ecosystem: "npm",
-          registry: "https://registry.npmjs.org",
-          package: "@example/dependency",
-          oldVersion: "1.161.9",
-          newVersion: "1.161.12",
-        },
-      ],
+      dependencies: [dependency],
       dependencyScanTarget: "malware",
       modelSettings: {
         acquisition: {
@@ -573,6 +598,7 @@ try {
   });
   await client.connect(transport);
   let boundScanId;
+  const ownerThread = "fixture-dependency-owning-thread";
   try {
     const tools = await client.listTools();
     const submit = tools.tools.find(
@@ -1146,15 +1172,7 @@ try {
     const submittedByTool = await client.callTool({
       name: "submit_codex_security_dependency_scan",
       arguments: {
-        dependencies: [
-          {
-            ecosystem: "npm",
-            registry: "https://registry.npmjs.org",
-            package: "@example/dependency",
-            oldVersion: "1.161.9",
-            newVersion: "1.161.12",
-          },
-        ],
+        dependencies: [dependency],
       },
     });
     assert.equal(submittedByTool.isError, undefined);
@@ -1171,15 +1189,7 @@ try {
     const submittedWithModelSettingsByTool = await client.callTool({
       name: "submit_codex_security_dependency_scan",
       arguments: {
-        dependencies: [
-          {
-            ecosystem: "npm",
-            registry: "https://registry.npmjs.org",
-            package: "@example/dependency",
-            oldVersion: "1.161.9",
-            newVersion: "1.161.12",
-          },
-        ],
+        dependencies: [dependency],
         dependencyScanTarget: "malware",
         modelSettings: {
           acquisition: {
@@ -1431,15 +1441,7 @@ try {
       null,
     );
 
-    const nativeDependencies = [
-      {
-        ecosystem: "npm",
-        registry: "https://registry.npmjs.org",
-        package: "@example/dependency",
-        oldVersion: "1.161.9",
-        newVersion: "1.161.12",
-      },
-    ];
+    const nativeDependencies = [dependency];
     const beforeNativeOwnership = requests.length;
     const unownedNative = await client.callTool({
       name: "submit_codex_security_dependency_scan",
@@ -1529,7 +1531,6 @@ try {
     assert.equal(nativeProgress.isError, undefined);
     assert.equal(nativeProgress.structuredContent.jobId, "dps_123");
 
-    const ownerThread = "fixture-dependency-owning-thread";
     const selectedSettings = {
       acquisition: {
         model: "fixture-acquisition-model",
@@ -1628,15 +1629,7 @@ try {
       name: "submit_codex_security_dependency_scan",
       arguments: {
         scanId: boundScanId,
-        dependencies: [
-          {
-            ecosystem: "npm",
-            registry: "https://registry.npmjs.org",
-            package: "@example/dependency",
-            oldVersion: "1.161.9",
-            newVersion: "1.161.12",
-          },
-        ],
+        dependencies: [dependency],
       },
     });
     assert.equal(missingOwner.isError, true);
@@ -1646,15 +1639,7 @@ try {
       name: "submit_codex_security_dependency_scan",
       arguments: {
         scanId: boundScanId,
-        dependencies: [
-          {
-            ecosystem: "npm",
-            registry: "https://registry.npmjs.org",
-            package: "@example/dependency",
-            oldVersion: "1.161.9",
-            newVersion: "1.161.12",
-          },
-        ],
+        dependencies: [dependency],
       },
       _meta: { "openai/threadId": "fixture-other-thread" },
     });
@@ -1669,15 +1654,7 @@ try {
         modelSettings: {
           scan: { model: "untrusted-model", reasoningEffort: "low" },
         },
-        dependencies: [
-          {
-            ecosystem: "npm",
-            registry: "https://registry.npmjs.org",
-            package: "@example/dependency",
-            oldVersion: "1.161.9",
-            newVersion: "1.161.12",
-          },
-        ],
+        dependencies: [dependency],
       },
       _meta: { "openai/threadId": ownerThread },
     });
@@ -1722,18 +1699,7 @@ try {
     ).length;
     const resumed = await client.callTool({
       name: "submit_codex_security_dependency_scan",
-      arguments: {
-        scanId: boundScanId,
-        dependencies: [
-          {
-            ecosystem: "npm",
-            registry: "https://registry.npmjs.org",
-            package: "@example/dependency",
-            oldVersion: "1.161.9",
-            newVersion: "1.161.12",
-          },
-        ],
-      },
+      arguments: { scanId: boundScanId, dependencies: [dependency] },
       _meta: { "openai/threadId": ownerThread },
     });
     assert.equal(resumed.isError, undefined);
@@ -1750,15 +1716,7 @@ try {
       name: "submit_codex_security_dependency_scan",
       arguments: {
         scanId: directFull.structuredContent.scan.scanId,
-        dependencies: [
-          {
-            ecosystem: "npm",
-            registry: "https://registry.npmjs.org",
-            package: "@example/dependency",
-            oldVersion: "1.161.9",
-            newVersion: "1.161.12",
-          },
-        ],
+        dependencies: [dependency],
       },
       _meta: { "openai/threadId": "fixture-direct-full-dependency-thread" },
     };
@@ -1788,7 +1746,7 @@ try {
       model: "fixture-acquisition-model",
       reasoningEffort: "xhigh",
     },
-    scan: { model: "fixture-acquisition-model", reasoningEffort: "xhigh" },
+    scan: { model: "changed-model", reasoningEffort: "xhigh" },
     verification: { model: "fixture-scan-model", reasoningEffort: "high" },
     history: { model: "fixture-acquisition-model", reasoningEffort: "xhigh" },
   };
@@ -1821,18 +1779,18 @@ try {
     assert.equal(restartedProgress.isError, undefined);
     assert.equal(restartedProgress.structuredContent.jobId, "dps_123");
 
+    const rejoined = await resumedClient.callTool({
+      name: "submit_codex_security_dependency_scan",
+      arguments: { scanId: boundScanId, dependencies: [dependency] },
+      _meta: { "openai/threadId": ownerThread },
+    });
+    assert.equal(rejoined.structuredContent.jobId, "dps_123");
+    assert.equal(requests.at(-1).method, "GET");
+
     const authoritative = await resumedClient.callTool({
       name: "submit_codex_security_dependency_scan",
       arguments: {
-        dependencies: [
-          {
-            ecosystem: "npm",
-            registry: "https://registry.npmjs.org",
-            package: "@example/dependency",
-            oldVersion: "1.161.9",
-            newVersion: "1.161.12",
-          },
-        ],
+        dependencies: [dependency],
         modelSettings: {
           scan: { model: "untrusted-model", reasoningEffort: "low" },
         },
@@ -1844,7 +1802,7 @@ try {
         model: "fixture-acquisition-model",
         reasoning_effort: "xhigh",
       },
-      scan: { model: "fixture-acquisition-model", reasoning_effort: "xhigh" },
+      scan: { model: "changed-model", reasoning_effort: "xhigh" },
       verification: { model: "fixture-scan-model", reasoning_effort: "high" },
       history: {
         model: "fixture-acquisition-model",
@@ -1879,15 +1837,7 @@ try {
     const invalidSettings = await invalidClient.callTool({
       name: "submit_codex_security_dependency_scan",
       arguments: {
-        dependencies: [
-          {
-            ecosystem: "npm",
-            registry: "https://registry.npmjs.org",
-            package: "@example/dependency",
-            oldVersion: "1.161.9",
-            newVersion: "1.161.12",
-          },
-        ],
+        dependencies: [dependency],
       },
     });
     assert.equal(invalidSettings.isError, true);

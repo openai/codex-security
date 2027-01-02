@@ -681,8 +681,9 @@ describe("dependency scanning CLI", () => {
     const progress = {
       jobId: "dps_fixture",
       status: "running" as const,
-      packagesTotal: 11,
-      packagesCompleted: 7,
+      packagesTotal: 10,
+      packagesCompleted: 5,
+      packagesPartial: 1,
       packagesCached: 5,
       packagesFailed: 1,
       packagesActive: 3,
@@ -707,20 +708,22 @@ describe("dependency scanning CLI", () => {
         errorOutput.stream,
         dependencies({
           activities: [
-            {
-              id: "dependency-job",
-              kind: "tool",
-              status: "completed",
-              description: "Read dependency scan status",
-              paths: [],
-              dependencyProgress: progress,
-            },
-          ],
+            { ...progress, packagesTotal: 11, packagesCompleted: 4 },
+            progress,
+          ].map((dependencyProgress, index) => ({
+            id: `poll-${index}`,
+            kind: "tool",
+            status: "completed",
+            description: "Read dependency scan status",
+            paths: [],
+            dependencyProgress,
+          })),
         }),
       ),
     ).toBe(0);
 
-    expect(errorOutput.text()).toContain("Packages: 7/11");
+    expect(errorOutput.text()).toContain("Packages: 5/11");
+    expect(errorOutput.text()).toContain("Partial: 1");
     expect(errorOutput.text()).toContain("Cached: 5");
     expect(errorOutput.text()).toContain("Failed: 1");
     expect(errorOutput.text()).toContain("Acquisition: 1");
@@ -964,7 +967,7 @@ describe("dependency scanning CLI", () => {
     expect(observedOptions).toMatchObject({
       auth: "chatgpt",
       target: DiffTarget.workingTree({ base: "origin/main" }),
-      knowledgeBasePaths: ["/shared/security-context"],
+      knowledgeBasePaths: [resolve("/shared/security-context")],
       failureSeverity: "high",
       maxCostUsd: 2,
     });
@@ -1097,6 +1100,7 @@ describe("dependency scanning CLI", () => {
       const errorOutput = capture();
       const graph = resolve("saved graphs", "dependency-resolver-output.json");
       const sdk = dependencies({
+        environment: { OPENAI_API_KEY: "fixture" },
         onRun: () => {
           scanned = true;
         },
@@ -1134,7 +1138,9 @@ describe("dependency scanning CLI", () => {
             "--max-cost",
             "2",
             "--auth",
-            "chatgpt",
+            "api-key",
+            "--safety-identifier",
+            "example-id",
             "--json",
           ],
           output.stream,
@@ -1143,7 +1149,8 @@ describe("dependency scanning CLI", () => {
         ),
       ).toBe(0);
       expect(observedOptions).toMatchObject({
-        auth: "chatgpt",
+        auth: "api-key",
+        safetyIdentifier: "example-id",
         target: ["services/api", "packages/core"],
         model: "custom-resolver",
         reasoningEffort: "medium",

@@ -1,9 +1,10 @@
-import { constants } from "node:fs";
-import { copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { hash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveCodexProfile, type JsonObject } from "./config.js";
 import { CodexSecurityError, IncompleteScanError } from "./errors.js";
+import { readRegularInputFile } from "./prompt-files.js";
 import type { NormalizedTarget } from "./targets.js";
 import {
   parseDependencyIdentities,
@@ -109,13 +110,14 @@ export async function saveDependencyGraphSetup(
   graphPath: string,
   setup: DependencyGraphSetup,
   depthCounts: number[],
+  graph: string,
   signal: AbortSignal,
   dependencies?: DependencyIdentity[],
 ): Promise<void> {
-  await requireDependencyGraph(graphPath);
+  const graphDigest = hash("sha256", graph);
   await writeFile(
     `${graphPath}.setup.json`,
-    `${JSON.stringify({ ...setup, depthCounts, ...(dependencies === undefined ? {} : { dependencies }) })}\n`,
+    `${JSON.stringify({ ...setup, depthCounts, graphDigest, dependencies })}\n`,
     {
       mode: 0o600,
       flag: "wx",
@@ -127,27 +129,31 @@ export async function saveDependencyGraphSetup(
 export async function reusableDependencyGraph(
   graphPath: string,
   setup: DependencyGraphSetup,
-  signal?: AbortSignal,
-): Promise<{
-  depthCounts: number[];
-  dependencyGraphPath: string;
-  dependencies?: DependencyIdentity[];
-}> {
+  signal: AbortSignal,
+) {
   const saved: unknown = JSON.parse(
-    await readFile(`${graphPath}.setup.json`, { encoding: "utf8", signal }),
+    await readRegularInputFile(`${graphPath}.setup.json`, setup.repository),
   );
   if (!sameDependencyGraphSetup(parseDependencyGraphSetup(saved), setup)) {
     throw new CodexSecurityError(
       "Saved dependency graph no longer matches the repository, scope, or snapshot.",
     );
   }
-  await requireDependencyGraph(graphPath);
-  signal?.throwIfAborted();
+  const graph = await readRegularInputFile(graphPath, setup.repository);
+  signal.throwIfAborted();
+  if (!isRecord(saved) || saved["graphDigest"] !== hash("sha256", graph)) {
+    throw new CodexSecurityError(
+      "Saved dependency graph does not match its setup.",
+    );
+  }
   const dependencies = parseDependencyInventory(saved);
   return {
-    ...(dependencies === undefined ? {} : { dependencies }),
-    depthCounts: parseDependencyDepthCounts(saved),
-    dependencyGraphPath: graphPath,
+    graph,
+    result: {
+      ...(dependencies === undefined ? {} : { dependencies }),
+      depthCounts: parseDependencyDepthCounts(saved),
+      dependencyGraphPath: graphPath,
+    },
   };
 }
 
@@ -188,8 +194,7 @@ export async function stageDependencyGraph(
   });
   // A repository-wide contract uses ["."]; its normalized CLI target uses [].
   if (setup.target.kind === "repository") setup.target.paths = [];
-  await reusableDependencyGraph(graphPath, setup, signal);
-  signal.throwIfAborted();
+  const { graph } = await reusableDependencyGraph(graphPath, setup, signal);
   const destination = join(
     scanDir,
     "artifacts",
@@ -198,7 +203,7 @@ export async function stageDependencyGraph(
     DEPENDENCY_GRAPH_FILE,
   );
   await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
-  await copyFile(graphPath, destination, constants.COPYFILE_EXCL);
+  await writeFile(destination, graph, { flag: "wx", mode: 0o600, signal });
   signal.throwIfAborted();
 }
 
@@ -305,14 +310,6 @@ export function dependencyCalculationConfig(
   };
   delete config["sandbox_mode"];
   return config;
-}
-
-export async function requireDependencyGraph(path: string): Promise<void> {
-  if (!(await stat(path)).isFile()) {
-    throw new IncompleteScanError(
-      "Dependency calculation did not save its native resolver output.",
-    );
-  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

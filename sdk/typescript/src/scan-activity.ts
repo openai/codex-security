@@ -13,6 +13,7 @@ export interface DependencyScanProgress {
   packagesCompleted: number;
   packagesCached: number;
   packagesFailed: number;
+  packagesPartial?: number;
   packagesActive: number;
   activePhases: Array<{ phase: DependencyScanPhase; count: number }>;
 }
@@ -218,17 +219,13 @@ function dependencyScanProgress(
   let packagesCompleted = 0;
   let packagesCached = 0;
   let packagesFailed = 0;
+  let packagesPartial = 0;
   let packagesActive = 0;
 
   for (const package_ of packages) {
     const packageStatus = package_["status"];
-    if (
-      packageStatus === "completed" ||
-      packageStatus === "partial" ||
-      packageStatus === "failed"
-    ) {
-      packagesCompleted += 1;
-    }
+    if (packageStatus === "completed") packagesCompleted += 1;
+    if (packageStatus === "partial") packagesPartial += 1;
     if (packageStatus === "failed") packagesFailed += 1;
     if (packageStatus === "running") {
       packagesActive += 1;
@@ -266,6 +263,7 @@ function dependencyScanProgress(
     packagesCompleted,
     packagesCached,
     packagesFailed,
+    ...(packagesPartial && { packagesPartial }),
     packagesActive,
     activePhases,
   };
