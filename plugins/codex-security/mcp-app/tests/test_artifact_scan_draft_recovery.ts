@@ -480,7 +480,8 @@ test("a conflicting checkpoint cannot vouch for its own revised evidence", async
 });
 
 const movedDrafts = ["relocated", "hoisted", "unsourced", "unrelated"];
-for (const variant of ["current", "legacy", "retitled", ...movedDrafts])
+const retitled = ["retitled", "reportId", "ledgerRowId"];
+for (const variant of ["current", "legacy", ...retitled, ...movedDrafts])
   test(`task reassigned to a numbered candidate: ${variant} evidence`, async (t) => {
     const f = await fixture(t, "standard");
     const task = (candidateId: string) => ({
@@ -489,7 +490,8 @@ for (const variant of ["current", "legacy", "retitled", ...movedDrafts])
     const saves = ["CAND-001", "CAND-003"];
     const moved = movedDrafts.includes(variant);
     const source = { id: "source:0", finding: findingFor("source") };
-    const revised = variant === "retitled" || moved;
+    const tracking = variant === "reportId" || variant === "ledgerRowId";
+    const revised = retitled.includes(variant) || moved;
     if (revised) saves.push("CAND-003", "CAND-001");
     const published: FixtureFinding[] = [];
     for (const [i, id] of saves.entries()) {
@@ -498,6 +500,7 @@ for (const variant of ["current", "legacy", "retitled", ...movedDrafts])
       if (variant === "hoisted" || (variant === "unsourced" && i < 2))
         row.provenance.sourceFindings = [source];
       if (moved && i >= 2) row.locations[0]!.startLine = 2;
+      if (tracking && i >= 2) row.extensions = { [variant]: "detail" };
       const review = i === 0 ? task(id) : {};
       const draft = { ...f.draft(review), findings: [row] };
       if (variant === "legacy") {
@@ -526,11 +529,11 @@ for (const variant of ["current", "legacy", "retitled", ...movedDrafts])
     }
     await f.writeReviewState(task("CAND-003"));
     const { findings } = await readJson(f.findingsPath);
-    assert.deepEqual(
-      findings.map((row: FixtureFinding) => row.title),
-      [revised ? "Missing owner check" : "Missing check"],
-    );
+    assert.equal(findings.length, 1);
+    const title = revised ? "Missing owner check" : "Missing check";
+    assert.equal(findings[0].title, title);
     assert.equal(findings[0].locations[0].startLine, moved ? 2 : 1);
+    if (tracking) assert.equal(findings[0].extensions[variant], "detail");
     if (variant === "hoisted")
       assert.deepEqual(findings[0].provenance.sourceFindings, [source]);
   });

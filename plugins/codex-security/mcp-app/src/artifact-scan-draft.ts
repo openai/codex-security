@@ -2803,6 +2803,11 @@ function candidateOrigin({ provenance, extensions }: CanonicalFinding) {
   return [provenance.workerId, extensions?.reportId, extensions?.ledgerRowId];
 }
 
+function trackingId(finding: JsonObject) {
+  const extensions = asRecord(finding.extensions);
+  return [extensions?.reportId, extensions?.ledgerRowId].find(isNonEmptyString);
+}
+
 function locationKeys(locations: Finding["locations"] = []) {
   return locations
     .map(({ path, startLine, endLine }) =>
@@ -2980,12 +2985,9 @@ function reconcileStandardCandidates(
         return true;
       // A report or ledger can have its own tracking identifier alongside
       // the original candidate. Neither identifier may be a deferred task.
-      const { extensions } = row;
       if (
         ids.length > 1 &&
-        [extensions?.reportId, extensions?.ledgerRowId].some(
-          isNonEmptyString,
-        ) &&
+        trackingId(row) &&
         !ids.some((id) => tasks.has(id)) &&
         !ids.every((id) => candidates.has(id))
       )
@@ -3069,8 +3071,8 @@ function reconcileStandardCandidates(
           !other.identity &&
           isDeepStrictEqual(new Set(ids), new Set(idsOf(other))),
       );
-      // Location and title corrections keep the first generated anchor. Verify
-      // its raw checkpoint against the projection and its retained history.
+      // Corrections can add tracking IDs. Only an untracked checkpoint
+      // could have generated a bare anchor, which its history must verify.
       const matchesAnchor = (anchor: string) =>
         isDeepStrictEqual(row.identity, {
           anchor: semanticIdentifier(anchor, wrong),
@@ -3083,8 +3085,9 @@ function reconcileStandardCandidates(
               !other.identity &&
               other.ruleId === row.ruleId &&
               findingIdentityCandidate(other) === wrong &&
-              isDeepStrictEqual(candidateOrigin(row), candidateOrigin(other)) &&
-              matchesAnchor(candidateAnchor(wrong, other)) &&
+              other.provenance.workerId === row.provenance.workerId &&
+              !trackingId(other) &&
+              matchesAnchor(candidateAnchor(other)) &&
               retainsFinding(row, other),
           ));
       if (
@@ -3377,12 +3380,9 @@ export function preserveFindingDetails(
 
 function savedRevision(active: JsonObject, previous: JsonObject) {
   const revision = withoutPreviousFindings(previous);
-  const source = asRecord(revision.provenance);
-  if (
-    source &&
-    containsSavedValue(active.sourceFindings, source.sourceFindings)
-  )
-    delete source.sourceFindings;
+  const old = asRecord(revision.provenance);
+  if (old && containsSavedValue(active.sourceFindings, old.sourceFindings))
+    delete old.sourceFindings;
   return revision;
 }
 
@@ -3910,7 +3910,9 @@ function buildScope(
 
 // Counters can refer to a different bug in the next scan, even within one
 // worker. Bind them to the evidence so an old dismissal cannot follow them.
-function candidateAnchor(id: string, row: JsonObject) {
+function candidateAnchor(row: JsonObject) {
+  const id = findingIdentityCandidate(row);
+  if (!id) return row.title as string;
   const counter =
     /^(?:\P{N}*|.*(?:candidate|cand|finding)[^\p{L}\p{N}]*)\p{N}+\s*$/iu;
   // The normalizer generates candidate-<16 hex digits>.
@@ -3929,13 +3931,9 @@ export function buildFindings<Row extends JsonObject>(
     const fallback = `finding-${index + 1}`;
     const title = finding.title as string;
     const supplied = finding.identity as Finding["identity"] | undefined;
-    const candidate = findingIdentityCandidate(finding);
     const anchor =
       supplied === undefined
-        ? semanticIdentifier(
-            candidate ? candidateAnchor(candidate, finding) : title,
-            fallback,
-          )
+        ? semanticIdentifier(candidateAnchor(finding), fallback)
         : supplied.anchor;
     const key = `${finding.ruleId}\0${anchor}`;
     counts.set(key, (counts.get(key) ?? 0) + 1);
@@ -3946,10 +3944,7 @@ export function buildFindings<Row extends JsonObject>(
     ({ finding, supplied, key, anchor, title, fallback }) => {
       if (supplied !== undefined) return { ...finding, identity: supplied };
       const identity: Finding["identity"] = { anchor };
-      const extensions = asRecord(finding.extensions);
-      const sibling = [extensions?.reportId, extensions?.ledgerRowId].find(
-        isNonEmptyString,
-      );
+      const sibling = trackingId(finding);
       if (sibling !== undefined || (counts.get(key) ?? 0) > 1)
         identity.instance = semanticIdentifier(sibling ?? title, fallback);
       return { ...finding, identity };
